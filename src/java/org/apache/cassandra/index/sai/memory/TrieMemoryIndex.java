@@ -326,7 +326,9 @@ public class TrieMemoryIndex extends MemoryIndex
         }
         else
         {
-            lowerBound = ByteComparable.EMPTY;
+            // Range queries are only supported for non-literal types, which do not index empty values, thus there can
+            // be no content for the empty key and we can leave the lower bound unspecified.
+            lowerBound = null;
             lowerInclusive = false;
         }
 
@@ -341,8 +343,17 @@ public class TrieMemoryIndex extends MemoryIndex
             upperInclusive = false;
         }
 
+        // Trie.slice does not accept bounds that are out of order, which happens for ranges that match nothing,
+        // such as x > 1 AND x < 1 or x > 2 AND x < 1.
+        if (lowerBound != null && upperBound != null)
+        {
+            int cmp = ByteComparable.compare(lowerBound, upperBound, ByteComparable.Version.OSS50);
+            if (cmp > 0 || cmp == 0 && !(lowerInclusive && upperInclusive))
+                return KeyRangeIterator.empty();
+        }
+
         Collector cd = new Collector(keyRange, lastPriorityQueueSize.get());
-        Iterator<PrimaryKeys> values = data.subtrie(lowerBound, lowerInclusive, upperBound, upperInclusive).valueIterator();
+        Iterator<PrimaryKeys> values = data.slice(lowerBound, lowerInclusive, upperBound, upperInclusive).valueIterator();
 
         while (values.hasNext())
             cd.processContent(values.next());

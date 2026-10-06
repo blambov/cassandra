@@ -33,9 +33,11 @@ import org.HdrHistogram.Histogram;
 import org.junit.Ignore;
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -130,6 +132,41 @@ public class TrieMemoryIndexTest extends SAIRandomizedTester
 
             assertEquals(expectedKeys, foundKeys);
         }
+    }
+
+    @Test
+    public void emptyRangeQueryTest()
+    {
+        TrieMemoryIndex index = newTrieMemoryIndex(Int32Type.instance);
+        for (int i = 0; i < 10; i++)
+            index.add(Murmur3Partitioner.instance.decorateKey(Int32Type.instance.decompose(i)),
+                      Clustering.EMPTY,
+                      Int32Type.instance.decompose(i));
+
+        assertEquals(1, countMatches(index, Operator.GTE, 5, Operator.LTE, 5));
+        // Ranges with equal bounds that are not both inclusive, and inverted ranges, match nothing.
+        assertEquals(0, countMatches(index, Operator.GT, 5, Operator.LT, 5));
+        assertEquals(0, countMatches(index, Operator.GTE, 5, Operator.LT, 5));
+        assertEquals(0, countMatches(index, Operator.GT, 5, Operator.LTE, 5));
+        assertEquals(0, countMatches(index, Operator.GT, 6, Operator.LT, 4));
+        assertEquals(0, countMatches(index, Operator.GTE, 6, Operator.LTE, 4));
+    }
+
+    private int countMatches(TrieMemoryIndex index, Operator lowerOperator, int lower, Operator upperOperator, int upper)
+    {
+        Expression expression = Expression.create(this.index);
+        expression.add(lowerOperator, Int32Type.instance.decompose(lower));
+        expression.add(upperOperator, Int32Type.instance.decompose(upper));
+        int count = 0;
+        try (KeyRangeIterator iterator = index.search(null, expression, DataRange.allData(Murmur3Partitioner.instance).keyRange()))
+        {
+            while (iterator.hasNext())
+            {
+                iterator.next();
+                ++count;
+            }
+        }
+        return count;
     }
 
     @Test
