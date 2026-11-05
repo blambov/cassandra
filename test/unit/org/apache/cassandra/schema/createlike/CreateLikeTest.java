@@ -90,8 +90,10 @@ public class CreateLikeTest extends CQLTester
     private final Double d2 = Double.valueOf("2.2");
     private final Float f1 = Float.valueOf("3.33");
     private final Float f2 = Float.valueOf("4.44");
-    private final BigDecimal decimal1 = BigDecimal.valueOf(1.1);
-    private final BigDecimal decimal2 = BigDecimal.valueOf(2.2);
+    // Used as a clustering key. Keys that compare equal may be returned in a different representation (e.g. 1.10 for
+    // 1.1) by memtables that store keys in byte-comparable form, so use values in that form.
+    private final BigDecimal decimal1 = new BigDecimal("1.10");
+    private final BigDecimal decimal2 = new BigDecimal("2.20");
     private final Vector<Integer> vector1 = vector(1, 2);
     private final Vector<Integer> vector2 = vector(3, 4);
     private final String keyspace1 = "keyspace1";

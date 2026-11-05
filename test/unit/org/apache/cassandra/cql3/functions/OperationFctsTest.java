@@ -942,17 +942,19 @@ public class OperationFctsTest extends CQLTester
                                       "PRIMARY KEY (pk, a, b, c, d, e, f, g, h)) " +
                                       "WITH CLUSTERING ORDER BY (a %1$s, b %1$s, c %1$s, d %1$s, e %1$s, f %1$s, g %1$s, h %1$s)", order));
 
-            execute("INSERT INTO %s (pk, a, b, c, d, e, f, g, h) VALUES (0, 1 + 1, 1 + 2, 2 + 2, 2 + 3, 2.5 + 3, 3.5 + 3, 3 + 4, 4.5 + 4)");
+            // Keys that compare equal may be returned in a different representation (e.g. 8.50 for 8.5) by memtables
+            // that store keys in byte-comparable form, so the decimal is inserted in that form.
+            execute("INSERT INTO %s (pk, a, b, c, d, e, f, g, h) VALUES (0, 1 + 1, 1 + 2, 2 + 2, 2 + 3, 2.5 + 3, 3.5 + 3, 3 + 4, 4.50 + 4)");
             assertRows(execute("SELECT a, b, c, d, e, f, g, h FROM %s WHERE pk = 0"),
-                       row((byte) 2, (short) 3, 4, 5L, 5.5F, 6.5, BigInteger.valueOf(7), BigDecimal.valueOf(8.5)));
+                       row((byte) 2, (short) 3, 4, 5L, 5.5F, 6.5, BigInteger.valueOf(7), new BigDecimal("8.50")));
 
             assertRows(execute("SELECT a, b, c, d, e, f, g, h FROM %s " +
                                "WHERE pk = 0 AND a = 1 + 1 AND b = 1 + 2 AND c = 2 + 2 AND d = 2 + 3 AND e = 2.5 + 3 AND f = 3.5 + 3 AND g = 3 + 4 AND h = 4.5 + 4"),
-                       row((byte) 2, (short) 3, 4, 5L, 5.5F, 6.5, BigInteger.valueOf(7), BigDecimal.valueOf(8.5)));
+                       row((byte) 2, (short) 3, 4, 5L, 5.5F, 6.5, BigInteger.valueOf(7), new BigDecimal("8.50")));
 
             assertRows(execute("SELECT a + a, b + b, c + c, d + d, e + e, f + f, g + g, h + h FROM %s " +
                                "WHERE pk = 0 AND a = 1 + 1 AND b = 1 + 2 AND c = 2 + 2 AND d = 2 + 3 AND e = 2.5 + 3 AND f = 3.5 + 3 AND g = 3 + 4 AND h = 4.5 + 4"),
-                       row((byte) 4, (short) 6, 8, 10L, 11.0F, 13.0, BigInteger.valueOf(14), BigDecimal.valueOf(17.0)));
+                       row((byte) 4, (short) 6, 8, 10L, 11.0F, 13.0, BigInteger.valueOf(14), new BigDecimal("17.00")));
         }
     }
 

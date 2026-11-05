@@ -100,17 +100,19 @@ public class DescClusteringRangeQueryTest extends SAITester
         createIndex("CREATE INDEX clustering_test_index ON %s(c) USING 'sai'");
         createIndex("CREATE INDEX abbreviation_test_index ON %s(abbreviation) USING 'sai'");
 
+        // Keys that compare equal may be returned in a different representation: memtables that store keys in
+        // byte-comparable form return 2.90 for 2.9. Use the values in that form, as the test compares the bytes.
         execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 1.1, 'CA')");
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 2.1, 'MA')");
-        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 2.9, 'MA')");
+        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 2.10, 'MA')");
+        execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 2.90, 'MA')");
         execute("INSERT INTO %s(p, c, abbreviation) VALUES (0, 4.0, 'TX')");
 
         beforeAndAfterFlush(() ->
         {
             ResultSet rangeRowsNet = executeNet("SELECT * FROM %s WHERE c > 1.9 AND c < 3.0 AND abbreviation = 'MA'");
-            assertRowsNet(rangeRowsNet, row (0, new BigDecimal("2.9"), "MA"), row (0, new BigDecimal("2.1"), "MA"));
+            assertRowsNet(rangeRowsNet, row (0, new BigDecimal("2.90"), "MA"), row (0, new BigDecimal("2.10"), "MA"));
             ResultSet betweenRowsNet = executeNet("SELECT * FROM %s WHERE c BETWEEN 1.9 AND 3.0 AND abbreviation = 'MA'");
-            assertRowsNet(betweenRowsNet, row (0, new BigDecimal("2.9"), "MA"), row (0, new BigDecimal("2.1"), "MA"));
+            assertRowsNet(betweenRowsNet, row (0, new BigDecimal("2.90"), "MA"), row (0, new BigDecimal("2.10"), "MA"));
         });
     }
 

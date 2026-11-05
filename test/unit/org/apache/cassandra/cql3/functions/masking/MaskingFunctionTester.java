@@ -106,7 +106,9 @@ public abstract class MaskingFunctionTester extends CQLTester
                     testMaskingOnAllColumns(type, BigInteger.valueOf(-1), BigInteger.valueOf(0), BigInteger.valueOf(1));
                     break;
                 case DECIMAL:
-                    testMaskingOnAllColumns(type, BigDecimal.valueOf(2.3), BigDecimal.valueOf(0), BigDecimal.valueOf(-2.3));
+                    // Keys that compare equal may be returned in a different representation (e.g. 2.30 for 2.3) by
+                    // memtables that store keys in byte-comparable form, so use values in that form.
+                    testMaskingOnAllColumns(type, new BigDecimal("2.30"), BigDecimal.valueOf(0), new BigDecimal("-2.30"));
                     break;
                 case DATE:
                     testMaskingOnAllColumns(type,
