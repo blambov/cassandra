@@ -165,7 +165,7 @@ public class PartitionUpdateTrieViewTest
 
     List<Step> filterOutUnproductive(List<Step> data)
     {
-        return data.stream().map(s -> BasicCursorWalks.filterUnproductive(s, data)).filter(Predicates.notNull()).collect(Collectors.toList());
+        return data.stream().map(s -> BasicCursorWalks.filterUnproductive(s, data, true)).filter(Predicates.notNull()).collect(Collectors.toList());
     }
 
     private static TrieTombstoneMarker.Kind kind(TrieTombstoneMarker.Covering covering)

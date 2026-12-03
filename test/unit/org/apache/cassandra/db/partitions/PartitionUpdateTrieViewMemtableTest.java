@@ -73,7 +73,7 @@ public class PartitionUpdateTrieViewMemtableTest extends CQLTester
         createTable("CREATE TABLE %s (" + RandomPartitionUpdates.TABLE_COLUMNS + ")");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         TableMetadata metadata = cfs.metadata();
-        RandomPartitionUpdates generator = new RandomPartitionUpdates(metadata, factory, new Random(1), distinctDeletions);
+        RandomPartitionUpdates generator = new RandomPartitionUpdates(metadata, factory, new Random(1), distinctDeletions, true);
 
         for (int round = 0; round < 20; ++round)
         {
