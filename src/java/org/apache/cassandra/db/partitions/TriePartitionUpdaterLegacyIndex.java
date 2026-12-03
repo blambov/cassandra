@@ -183,56 +183,6 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     }
 
     @Override
-    Object applyIncomingMarker(Object existingContent, TrieTombstoneMarker updateMarker)
-    {
-        // We override this to make sure we mark the row start when we start deleting from it, so that we can report
-        // all removed cells. Note that if any cells are deleted this will always be called with `LevelMarker.ROW`,
-        // possibly with null `applicableToPointForward`.
-        if (existingContent instanceof LivenessInfo)
-            return applyRowDeletionMarker((LivenessInfo) existingContent, updateMarker);
-        else
-            return super.applyIncomingMarker(existingContent, updateMarker);
-    }
-
-    @Override
-    protected CellData<?, ?> applyCellDeletion(CellData<?, ?> existingContent, DeletionTime deletion)
-    {
-        CellData<?, ?> mergedCellData = super.applyCellDeletion(existingContent, deletion);
-        if (mergedCellData == existingContent)
-            return mergedCellData;
-
-        byte[] cellPath = mutator.getCurrentKeyBytes(currentRowDepth);
-        Cell<?> existingAsCell = TrieBackedRow.cellFromCellData(existingContent, cellPath, cellPath.length, currentColumns);
-        assert mergedCellData == null;
-        indexer.onCellUpdate(existingAsCell, null);
-        return mergedCellData;
-    }
-
-    public LivenessInfo applyRowDeletionMarker(LivenessInfo existing, TrieTombstoneMarker marker)
-    {
-        DeletionTime deletion = marker.applicableToPointForward();
-        LivenessInfo mergedInfo = deletion != null ? super.applyRowDeletion(existing, deletion) : existing;
-        Clustering<?> clustering = clusteringForCurrentKey();
-        // Note: Earlier memtable implementations do not apply range or partition deletions to rows.
-        // To emulate this behaviour, we don't set the incoming deletion time to the row, resulting
-        // in empty row for indexing, which is filtered out by the indexer.
-        indexer.startRow(clustering, existing, Row.Deletion.LIVE, mergedInfo,
-                         marker.leftDeletion() != marker.rightDeletion() ? Row.Deletion.regular(deletion)
-                                                                         : Row.Deletion.LIVE);
-
-        currentRowDepth = mutator.currentDepth();
-        currentColumns = metadata.regularAndStaticColumns().columns(clustering == Clustering.STATIC_CLUSTERING);
-        return mergedInfo;
-    }
-
-    @Override
-    Object applyPartitionDeletion(PartitionData existing, DeletionTime deletion)
-    {
-        indexer.onPartitionDeletion(deletion);
-        return super.applyPartitionDeletion(existing, deletion);
-    }
-
-    @Override
     protected PartitionData mergePartitionMarkers(@Nullable PartitionData existing)
     {
         currentPartitionDepth = mutator.currentDepth();
@@ -240,20 +190,30 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     }
 
     @Override
-    LivenessInfo applyIncomingRowMarker(@Nullable LivenessInfo existing, LivenessInfo insert)
+    LivenessInfo applyIncomingRowMarker(@Nullable LivenessInfo existing, TrieTombstoneMarker existingDeletion, LivenessInfo insert, TrieTombstoneMarker incomingDeletion)
     {
         Clustering<?> clustering = clusteringForCurrentKey();
-        LivenessInfo mergedInfo = super.applyIncomingRowMarker(existing, insert);
-        indexer.startRow(clustering, existing, Row.Deletion.LIVE, mergedInfo, Row.Deletion.LIVE);
+        LivenessInfo mergedInfo = super.applyIncomingRowMarker(existing, existingDeletion, insert, incomingDeletion);
+        indexer.startRow(clustering, existing, rowDeletion(existingDeletion), mergedInfo, rowDeletion(incomingDeletion));
         currentRowDepth = mutator.currentDepth();
         currentColumns = metadata.regularAndStaticColumns().columns(clustering == Clustering.STATIC_CLUSTERING);
         return mergedInfo;
     }
 
-    @Override
-    CellData<?, ?> applyCell(@Nullable TrieCellData existing, CellData<?, ?> update)
+    Row.Deletion rowDeletion(TrieTombstoneMarker marker)
     {
-        CellData<?, ?> mergedCellData = super.applyCell(existing, update);
+        if (marker == null)
+            return Row.Deletion.LIVE;
+        DeletionTime time = marker.applicableToPointForward();
+        if (time == null)
+            return Row.Deletion.LIVE;
+        return Row.Deletion.regular(time);
+    }
+
+    @Override
+    CellData<?, ?> applyCell(@Nullable TrieCellData existing, TrieTombstoneMarker existingDeletion, CellData<?, ?> update, TrieTombstoneMarker updatedDeletion)
+    {
+        CellData<?, ?> mergedCellData = super.applyCell(existing, existingDeletion, update, updatedDeletion);
         byte[] cellPath = mutator.getCurrentKeyBytes(currentRowDepth);
         Cell<?> existingAsCell = null;
         Cell<?> mergedAsCell = null;
