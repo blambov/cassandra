@@ -89,9 +89,21 @@ public class TriePartitionUpdater
         else if (update instanceof LivenessInfo || update == null && existing instanceof LivenessInfo)
             return applyIncomingRowMarker((LivenessInfo) existing, existingDeletion, (LivenessInfo) update, incomingDeletion);
         else if (update == TrieBackedPartition.PARTITION_MARKER)
-            return mergePartitionMarkers((PartitionData) existing);
+        {
+            PartitionData merged = mergePartitionMarkers((PartitionData) existing);
+            if (incomingDeletion != null)
+                applyPartitionDeletion(incomingDeletion);
+            return merged;
+        }
         else
-            throw new AssertionError("Unexpected update type: " + update != null ? update.getClass() : "E" + existing.getClass());
+            throw new AssertionError("Unexpected update type: " + (update != null ? update.getClass() : "E" + existing.getClass()));
+    }
+
+    /// Called with the deletion that the update has at the partition root, i.e. its partition deletion, after the
+    /// partition's metadata has been merged.
+    void applyPartitionDeletion(TrieTombstoneMarker deletion)
+    {
+        // nothing to do here; the deletion is merged by mergeMarkers
     }
 
     long dataSizeOfMarker(TrieTombstoneMarker marker)

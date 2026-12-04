@@ -197,7 +197,8 @@ class EntryStreamCursor<T, D extends RangeState<D>> implements BasicDeletionAwar
         while (currentDepth < entryDepth - 1)
         {
             if (receiver != null)
-                receiver.addPathByte(currentPath[currentDepth++] & 0xFF);
+                receiver.addPathByte(currentPath[currentDepth] & 0xFF);
+            ++currentDepth;
         }
         return advance();
     }

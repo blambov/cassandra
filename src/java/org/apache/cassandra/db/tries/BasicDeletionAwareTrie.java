@@ -34,7 +34,10 @@ public interface BasicDeletionAwareTrie<T, D extends RangeState<D>>
 
     default <R> R process(DeletionAwareWalker<T, D, R> walker)
     {
-        return basicCursor(Direction.FORWARD).process(walker);
+        try (BasicDeletionAwareCursor<T, D> cursor = basicCursor(Direction.FORWARD))
+        {
+            return cursor.process(walker);
+        }
     }
 
     default String dumpAsBasic()

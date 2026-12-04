@@ -273,8 +273,19 @@ extends InMemoryBaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>> 
     @SuppressWarnings("unchecked")
     final InMemoryRangeTrie.ApplyState<D> deletionState = new InMemoryRangeTrie.ApplyState<>((InMemoryBaseTrie<D, ?, ?>) this);
 
+    /// Merges the live content of a mutation into a deletion-aware trie, applying the deletions of each side to the
+    /// live content of the other.
     public interface DeletionAwareUpsertTransformer<T, D extends RangeState<D>, V, E extends RangeState<E>> extends UpsertTransformer<T, V>
     {
+        /// Called for every position that has live content in this trie or in the mutation, where the mutation has
+        /// live content or a deletion applies. The deletions of the mutation must not be applied to its own content.
+        ///
+        /// @param existingLive the live content of this trie at the position, null if none
+        /// @param existingDeletion the deletion of this trie that applies at the position before the mutation is
+        ///                         applied. Only given where the mutation has live content; null otherwise.
+        /// @param incomingLive the live content of the mutation, null if none
+        /// @param incomingDeletion the deletion of the mutation that applies at the position, null if none
+        /// @return the content to store at the position, null to remove it
         T apply(T existingLive, D existingDeletion, V incomingLive, E incomingDeletion);
 
         @Override
@@ -333,14 +344,12 @@ extends InMemoryBaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>> 
     ///   trie has between the mutation's positions. The mutation's live content is merged after applying this trie's
     ///   deletions to it.
     ///
-    /// Inside a deletion branch the transformers are called in the order `deletionTransformer`, `existingDeleter`,
-    /// `insertedDeleter`, `liveTransformer`, both at a position of the mutation and for what this trie has between two
-    /// positions: deletions are processed first, so that they only apply to pre-existing content.
-    ///
-    /// The exception is live content at the root of a deletion branch, which is taken to describe the branch (e.g. the
-    /// metadata of a partition) and is processed before it, so that the other transformers can rely on it: it is
-    /// merged, without calling `insertedDeleter`, and then given to `existingDeleter` if the mutation has a deletion at
-    /// the root.
+    /// Inside a deletion branch, at a position of the mutation the live content is merged first (with the
+    /// [DeletionAwareUpsertTransformer], which is given the deletions of both sides that apply there) and the deletion
+    /// after it (`deletionTransformer`). This includes the root of the branch, whose live content describes the branch
+    /// (e.g. the metadata of a partition). For what this trie has between two positions of the mutation while a
+    /// deletion of the mutation is open, the existing deletions are merged first, and the existing live content after
+    /// them.
     public class Mutator<V, E extends RangeState<E>>
     extends InMemoryBaseTrie.Mutator<T, V, BasicDeletionAwareCursor<V, E>, ApplyState<T, D>>
     {
@@ -523,8 +532,10 @@ extends InMemoryBaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>> 
             int limitTransition = Cursor.incomingTransition(position);
             boolean limitOnReturnPath = Cursor.isOnReturnPath(position);
             int limitDepth = Cursor.depth(position);
+            // The deletion applier has already moved to the limit, thus it cannot tell what deletion applied to the
+            // existing content before. As there is no incoming live content to apply it to, it is not needed.
             while (state.advanceToNextExistingOr(limitDepth, limitTransition, limitOnReturnPath, forcedCopyDepth, deletionBranchDepth))
-                applyContent(deletion, null, deletionApplier.existingStateAtCurrentPosition());
+                applyContent(deletion, null, null);
 
             assert limitDepth == deletionBranchDepth || state.alternateBranch() == NONE
                 : "Deletion branch found inside another deletion branch. Are deletions really at fixed points?";

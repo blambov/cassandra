@@ -29,10 +29,13 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.TrieMemtable;
+import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.tries.BasicCursorWalks;
@@ -101,7 +104,70 @@ public class PartitionUpdateTrieViewMemtableTest extends CQLTester
         }
     }
 
-    private static void discard(Memtable memtable)
+    /// The live data size that the memtable tracks as updates are merged into it must be the size of the data it
+    /// holds, whatever the updates replace or delete.
+    @Test
+    public void testLiveDataSizeMatchesContent()
+    {
+        for (PartitionUpdate.Factory factory : Arrays.asList(TriePartitionUpdate.FACTORY,
+                                                             TriePartitionUpdateStage2.FACTORY,
+                                                             BTreePartitionUpdate.FACTORY))
+        {
+            createTable("CREATE TABLE %s (" + RandomPartitionUpdates.TABLE_COLUMNS + ")");
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            TableMetadata metadata = cfs.metadata();
+            RandomPartitionUpdates generator = new RandomPartitionUpdates(metadata, factory, new Random(2), true, true);
+            for (int round = 0; round < 20; ++round)
+            {
+                Memtable memtable = cfs.createMemtable(new AtomicReference<>(CommitLogPosition.NONE));
+                try
+                {
+                    for (int i = 0; i < 100; ++i)
+                    {
+                        PartitionUpdate update = generator.update();
+                        try (OpOrder.Group opGroup = Keyspace.writeOrder.start())
+                        {
+                            memtable.put(update, UpdateTransaction.NO_OP, opGroup);
+                        }
+                        assertEquals("After update " + i + " of round " + round + " with " + factory + ": " + update + "\n" + ((TrieMemtable) memtable).dump(),
+                                     contentDataSize(metadata, memtable),
+                                     memtable.getLiveDataSize());
+                    }
+                }
+                finally
+                {
+                    discard(memtable);
+                }
+            }
+        }
+    }
+
+    /// The size of the data the memtable holds, counted as the memtable counts it: cells, primary key liveness and one
+    /// side of every deletion boundary.
+    private static long contentDataSize(TableMetadata metadata, Memtable memtable)
+    {
+        long size = 0;
+        for (Partition partition : partitions(metadata, memtable))
+            for (Step step : BasicCursorWalks.walk(((TrieBackedPartition) partition).trie.basicCursor(Direction.FORWARD)))
+                size += dataSize(step.content) + dataSize(step.deletion);
+        return size;
+    }
+
+    private static long dataSize(Object content)
+    {
+        if (content instanceof CellData)
+            return ((CellData<?, ?>) content).dataSizeWithoutPath();
+        if (content instanceof LivenessInfo)
+            return ((LivenessInfo) content).isEmpty() ? 0 : ((LivenessInfo) content).dataSize();
+        if (content instanceof TrieTombstoneMarker)
+        {
+            TrieTombstoneMarker marker = (TrieTombstoneMarker) content;
+            return marker.isBoundary() && marker.rightDeletion() != null ? marker.rightDeletion().dataSize() : 0;
+        }
+        return 0;
+    }
+
+    static void discard(Memtable memtable)
     {
         OpOrder.Barrier barrier = Keyspace.writeOrder.newBarrier();
         barrier.issue();
@@ -114,7 +180,7 @@ public class PartitionUpdateTrieViewMemtableTest extends CQLTester
     /// representation). If `readRows` is true, also compare the rows and markers read from the memtables. (This is not
     /// done when deletions can have the same timestamp, because such updates can produce deletion boundaries that
     /// trie-backed partitions fail to convert to range tombstone markers.)
-    private static void compare(TableMetadata metadata, Memtable expected, Memtable actual, boolean readRows)
+    static void compare(TableMetadata metadata, Memtable expected, Memtable actual, boolean readRows)
     {
         try
         {

@@ -67,6 +67,8 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     /// Set when we pass through a row marker ([LivenessInfo] or [TrieTombstoneMarker.LevelMarker.ROW]), which always
     /// happens before seeing any of the columns and cells of the update.
     private Columns currentColumns;
+    /// The clustering of the last row started from its live content, to avoid starting it again for its deletion.
+    private Clustering<?> lastStartedRow;
 
     public TriePartitionUpdaterLegacyIndex(TrieMemtable.MemtableShard owner,
                                            InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> data,
@@ -81,6 +83,7 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     {
         this.indexer = indexer;
         this.rangeTombstoneOpenPosition = null;
+        this.lastStartedRow = null;
         assert indexer != UpdateTransaction.NO_OP;
     }
 
@@ -94,7 +97,7 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
         if (merged.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW))
             processRowDeletionUpdate(existing != null ? existing.applicableToPointForward() : null, merged.applicableToPointForward());
         else if (update.isBoundary())
-            processMarkerBoundary(merged);
+            processMarkerBoundary(update); // the indexer is told of the update's deletions, whose ranges are closed in it
 
         return merged;
     }
@@ -104,6 +107,12 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
         Clustering<?> clustering = metadata.comparator.clusteringFromByteComparable(
             ByteArrayAccessor.instance,
             byteComparableForCurrentDeletionBranchKey());
+
+        // The live content of a position is merged before its deletion. If the row has live content, it has already
+        // been started with its deletions, and starting it again without the existing liveness would make the index
+        // transaction lose track of the existing row and its cells.
+        if (clustering.equals(lastStartedRow))
+            return;
 
         Row.Deletion updatedDeletion = updated != null ? Row.Deletion.regular(updated) : Row.Deletion.LIVE;
         if (existing == null)
@@ -122,7 +131,9 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
         TrieTombstoneMarker.Kind leftKind = leftSide != null ? leftSide.deletionKind() : null;
         TrieTombstoneMarker.Kind rightKind = rightSide != null ? rightSide.deletionKind() : null;
 
-        assert leftKind != TrieTombstoneMarker.Kind.ROW && rightKind != TrieTombstoneMarker.Kind.ROW
+        // A row deletion starts and ends with a row level marker; a column deletion inside the row switches from it.
+        assert (leftKind != TrieTombstoneMarker.Kind.ROW || rightKind == TrieTombstoneMarker.Kind.COLUMN) &&
+               (rightKind != TrieTombstoneMarker.Kind.ROW || leftKind == TrieTombstoneMarker.Kind.COLUMN)
             : "Row deletion without row level marker: " + update;
 
         // We need to report column deletions. Do so by issuing it on the open side.
@@ -183,6 +194,14 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     }
 
     @Override
+    void applyPartitionDeletion(TrieTombstoneMarker deletion)
+    {
+        DeletionTime time = deletion.applicableToPointForward();
+        if (time != null)
+            indexer.onPartitionDeletion(time);
+    }
+
+    @Override
     protected PartitionData mergePartitionMarkers(@Nullable PartitionData existing)
     {
         currentPartitionDepth = mutator.currentDepth();
@@ -195,6 +214,7 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
         Clustering<?> clustering = clusteringForCurrentKey();
         LivenessInfo mergedInfo = super.applyIncomingRowMarker(existing, existingDeletion, insert, incomingDeletion);
         indexer.startRow(clustering, existing, rowDeletion(existingDeletion), mergedInfo, rowDeletion(incomingDeletion));
+        lastStartedRow = clustering;
         currentRowDepth = mutator.currentDepth();
         currentColumns = metadata.regularAndStaticColumns().columns(clustering == Clustering.STATIC_CLUSTERING);
         return mergedInfo;
@@ -202,7 +222,9 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
 
     Row.Deletion rowDeletion(TrieTombstoneMarker marker)
     {
-        if (marker == null)
+        // Earlier memtable implementations do not apply range or partition deletions to rows. To emulate this
+        // behaviour, only a deletion that starts at the row (i.e. the row's own) is reported as the row's deletion.
+        if (marker == null || !marker.isBoundary())
             return Row.Deletion.LIVE;
         DeletionTime time = marker.applicableToPointForward();
         if (time == null)
@@ -214,6 +236,8 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     CellData<?, ?> applyCell(@Nullable TrieCellData existing, TrieTombstoneMarker existingDeletion, CellData<?, ?> update, TrieTombstoneMarker updatedDeletion)
     {
         CellData<?, ?> mergedCellData = super.applyCell(existing, existingDeletion, update, updatedDeletion);
+        if (existing == null && mergedCellData == null)
+            return null; // an incoming cell deleted by an existing deletion, nothing changes
         byte[] cellPath = mutator.getCurrentKeyBytes(currentRowDepth);
         Cell<?> existingAsCell = null;
         Cell<?> mergedAsCell = null;

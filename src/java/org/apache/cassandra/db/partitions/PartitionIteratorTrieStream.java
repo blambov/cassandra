@@ -28,6 +28,7 @@ import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
@@ -204,7 +205,11 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
         int features = HAS_CONTENT;
         currentContent = PARTITION_MARKER;
 
-        boolean partitionHasDeletions = rowIterator.stats().getMinLocalDeletionTime() <= nowInSeconds;
+        // Updates made without collecting statistics have NO_STATS, which does not tell if they have deletions.
+        EncodingStats stats = rowIterator.stats();
+        boolean partitionHasDeletions = !deletion.isLive()
+                                        || stats == EncodingStats.NO_STATS
+                                        || stats.getMinLocalDeletionTime() <= nowInSeconds;
         if (partitionHasDeletions)
             features |= IS_DELETION_ROOT;
 
