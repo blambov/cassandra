@@ -1732,6 +1732,9 @@ public class DatabaseDescriptor
         List<SSTableFormat.Factory> factories = Iterables.toList(loader);
         if (factories.isEmpty())
             factories = ImmutableList.of(new BtiFormat.BtiFormatFactory());
+        // a format that the mode does not allow is not registered: its sstables are neither written nor read
+        StorageCompatibilityMode onDiskMode = getOnDiskStorageCompatibilityMode();
+        factories = factories.stream().filter(f -> onDiskMode.allowsSstableFormat(f.name())).collect(Collectors.toList());
         applySSTableFormats(factories, conf.sstable);
     }
 

@@ -25,6 +25,7 @@ import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -38,6 +39,7 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieFormat;
 import org.apache.cassandra.utils.OutputHandler;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -87,6 +89,8 @@ public class ScrubRangeTombstonesTest extends CQLTester
     @Test
     public void testScrubKeepsRangeTombstones() throws Throwable
     {
+        // scrub reads the data file as a sequence of rows
+        Assume.assumeFalse("Scrub is not supported for trie sstables", TrieFormat.NAME.equals(formatName));
         createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         disableCompaction();

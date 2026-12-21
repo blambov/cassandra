@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -44,6 +45,7 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieFormat;
 import org.apache.cassandra.notifications.INotificationConsumer;
 import org.apache.cassandra.notifications.SSTableAddingNotification;
 
@@ -81,6 +83,8 @@ public class EarlyOpenCachingTest extends CQLTester
     @Test
     public void testFinalOpenRetainsCachedData()
     {
+        // a trie sstable cannot be opened before it is complete: its root is the last thing written
+        Assume.assumeFalse("Trie sstables are not opened while they are written", TrieFormat.is(format));
         SSTABLE_FORMAT_DEFAULT.setString(format.name());
         createTable("CREATE TABLE %s (pkey text, ckey text, val blob, PRIMARY KEY (pkey, ckey))");
 
