@@ -786,6 +786,15 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
             if (!update.isBoundary())
                 return;
 
+            // A deleted cell that is stored as a deletion introduces its own deletion time. What it has on its sides
+            // is the deletion that encloses it.
+            TrieTombstoneMarker.Covering cellDeletion = update.cellDeletion();
+            if (cellDeletion != null)
+            {
+                statsCollector.update(cellDeletion);
+                return;
+            }
+
             TrieTombstoneMarker.Covering rightSide = update.rightDeletion();
             if (rightSide != null)
                 statsCollector.update(rightSide);

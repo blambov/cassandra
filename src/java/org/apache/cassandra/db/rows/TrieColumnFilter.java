@@ -275,6 +275,16 @@ public class TrieColumnFilter
         if (marker == null || state == null)
             return null;
 
+        // A deleted cell stored as a deletion is skipped where the cell would be, i.e. if it is older than the row's
+        // liveness in a column that is fetched but not queried. (It has no value for us to drop.)
+        TrieTombstoneMarker.Covering cellDeletion = marker.cellDeletion();
+        if (cellDeletion != null && state.dropsValue() && cellDeletion.markedForDeleteAt() < state.skipsCellsOlderThan())
+        {
+            marker = marker.withoutPointDeletion();
+            if (marker == null)
+                return null;
+        }
+
         // If a deletion is in force, drop anything shadowed; otherwise, leave markers we happen upon unchanged
         TrieTombstoneMarker.Covering deletion = state.applicableDeletion();
         if (deletion != null)
