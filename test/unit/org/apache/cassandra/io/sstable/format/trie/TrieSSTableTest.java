@@ -1422,17 +1422,28 @@ public class TrieSSTableTest extends CQLTester
         }
         assertReleased(source, "rows asked for by their clustering");
 
-        // scans that are given up, with partitions that are left open
+        // scans that are given up; closing the partitions is up to the user of the scanner, and can be done after
+        // the next one is taken and after the scanner is closed
+        UnfilteredRowIterator first, second, third;
         try (ISSTableScanner scanner = reader.getScanner())
         {
-            scanner.next().close();
-            scanner.next();
-            UnfilteredRowIterator partition = scanner.next();
-            if (partition.hasNext())
-                partition.next();
+            first = scanner.next();
+            second = scanner.next();
+            first.close();
+            third = scanner.next();
+            if (third.hasNext())
+                third.next();
             assertTrue(scanner.hasNext());
         }
+        DecoratedKey secondKey = second.partitionKey();
+        List<String> secondContent = content(second);
+        second.close();
+        third.close();
         assertReleased(source, "a scan that is given up");
+        try (UnfilteredRowIterator partition = reader.rowIterator(secondKey, Slices.ALL, columns, false, listener))
+        {
+            assertEquals("Read after the scanner was closed", content(partition), secondContent);
+        }
         try (UnfilteredPartitionIterator partitions = reader.partitionIterator(columns, DataRange.allData(reader.getPartitioner()), listener))
         {
             try (UnfilteredRowIterator partition = partitions.next())

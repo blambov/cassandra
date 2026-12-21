@@ -39,7 +39,9 @@ import org.apache.cassandra.schema.TableMetadata;
 /// the partitions in each range of the trie (see [TrieTableReader#partitions]).
 ///
 /// With a [DataRange], each partition is read with the clustering filter and the columns of a range read; without
-/// one, all of each partition is presented, as compactions and the other users of scanners need.
+/// one, all of each partition is presented, as compactions and the other users of scanners need. The partitions
+/// that the scanner returns are for its user to close, and are not tied to it: each can be read after the next one
+/// is taken, and after the scanner is closed.
 ///
 /// The positions a scanner has to report are estimates, like all positions of this format: what has been scanned is
 /// taken to be the share of the data file that the partitions returned so far are of all its partitions.
@@ -52,10 +54,6 @@ public class TrieTableScanner implements ISSTableScanner
     private final long estimatedPartitions;
 
     private TrieTableReader.PartitionIterator partitions;
-    /// The partition that was returned last. Like the partitions of the scanners of the other formats, it is only
-    /// to be read until the next one is taken from the scanner, or the scanner is closed: it is closed then if it is
-    /// not already, to give up the buffer it holds if it was not read to its end.
-    private UnfilteredRowIterator returned;
     private long partitionsReturned;
     private boolean closed;
 
@@ -118,19 +116,10 @@ public class TrieTableScanner implements ISSTableScanner
         if (!hasNext())
             throw new NoSuchElementException();
 
-        closeReturned();
         TrieBackedPartition partition = partitions.next();
         ++partitionsReturned;
-        returned = dataRange == null ? partition.unfilteredIterator()
-                                     : dataRange.clusteringIndexFilter(partition.partitionKey()).getUnfilteredRowIterator(columns, partition);
-        return returned;
-    }
-
-    private void closeReturned()
-    {
-        if (returned != null)
-            returned.close();
-        returned = null;
+        return dataRange == null ? partition.unfilteredIterator()
+                                 : dataRange.clusteringIndexFilter(partition.partitionKey()).getUnfilteredRowIterator(columns, partition);
     }
 
     @Override
@@ -139,7 +128,6 @@ public class TrieTableScanner implements ISSTableScanner
         if (closed)
             return;
         closed = true;
-        closeReturned();
         if (partitions != null)
             partitions.close();
         partitions = null;
