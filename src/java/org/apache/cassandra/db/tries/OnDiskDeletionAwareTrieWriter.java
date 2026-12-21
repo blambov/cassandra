@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.tries;
 
 import java.io.IOException;
+import java.util.function.Predicate;
 
 import org.agrona.DirectBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -91,6 +92,11 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> extends OnDiskBaseTrieWriter<T>
 {
     final OnDiskTrieWriter.DataSerializer<D> deletionSerializer;
+
+    /// If not null, tells which live content and which deletions are still to be written when their node turns out to
+    /// have no children in its trie, i.e. the live trie or the deletion branch. See
+    /// [OnDiskBaseTrieWriter#setShouldPreserveWithoutChildren].
+    private Predicate<Object> shouldPreserveWithoutChildren;
 
     /// The writer for each deletion branch in turn. Null until the first deletion branch, so that a trie without
     /// any does not allocate it.
@@ -167,13 +173,52 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
         return new FromBasicCursor<>(nodeWriterType.create(out, contentSerializer), deletionSerializer).writeFrom(trie);
     }
 
+    /// Serialize a deletion-aware trie from its basic cursor as above, leaving out the content that makes no sense
+    /// without children when it turns out to have none, as the in-memory tries do when they are mutated (see
+    /// [InMemoryDeletionAwareTrie#shortLived]): `shouldPreserveWithoutChildren` is asked about the live content and
+    /// the deletions of the nodes that have no children in the live trie and in their deletion branch, respectively,
+    /// and what it rejects is not written. A node that is left with nothing is not written either, nor is the path
+    /// that leads only to it, and a deletion branch that is left with nothing is not attached. In the live trie, a
+    /// deletion branch at a node does not count as a child of it.
+    ///
+    /// This is for sources that present markers which only have a meaning if something follows below them without
+    /// knowing whether anything will, e.g. the view of rows as a trie
+    /// ([org.apache.cassandra.db.partitions.PartitionUpdateTrieView]), whose row and complex column markers remain
+    /// when the cells below them are left out.
+    ///
+    /// @return the position of the root, which is the position of `out` when this returns, or 0 if nothing is
+    ///         written of the trie.
+    public static <T, D extends RangeState<D>> long write(BasicDeletionAwareTrie<T, D> trie,
+                                                          OnDiskTrieWriter.DataSerializer<T> contentSerializer,
+                                                          OnDiskTrieWriter.DataSerializer<D> deletionSerializer,
+                                                          DataOutputPlus out,
+                                                          OnDiskNodeWriter.Type nodeWriterType,
+                                                          Predicate<Object> shouldPreserveWithoutChildren) throws IOException
+    {
+        FromBasicCursor<T, D> writer = new FromBasicCursor<>(nodeWriterType.create(out, contentSerializer), deletionSerializer);
+        writer.setShouldPreserveLiveAndDeletionsWithoutChildren(shouldPreserveWithoutChildren);
+        return writer.writeFrom(trie);
+    }
+
+    /// Sets the predicate that tells which content is to be kept when its node has no children, for the live trie and
+    /// for the deletion branches; null, the default, to keep all content. To be called before anything is written.
+    void setShouldPreserveLiveAndDeletionsWithoutChildren(Predicate<Object> shouldPreserveWithoutChildren)
+    {
+        assert branchWriter == null : "A deletion branch has been written";
+        this.shouldPreserveWithoutChildren = shouldPreserveWithoutChildren;
+        setShouldPreserveWithoutChildren(shouldPreserveWithoutChildren);
+    }
+
     /// Returns the writer of the deletion branches, creating it if this is the first.
     OnDiskTrieWriter<D> branchWriter()
     {
         // Always written as a range trie, independently of the live trie: a deletion branch is one, and it is read
         // back through OnDiskRangeCursor, which reads the RANGE content style.
         if (branchWriter == null)
+        {
             branchWriter = new OnDiskTrieWriter<>(nodeWriter.nested(deletionSerializer), OnDiskCursor.ContentStyle.RANGE);
+            branchWriter.setShouldPreserveWithoutChildren(shouldPreserveWithoutChildren);
+        }
         return branchWriter;
     }
 
