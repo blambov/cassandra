@@ -1243,6 +1243,10 @@ public class TrieMemtable extends AbstractShardedMemtable
         static final int TOMBSTONE_ROW_MARKER_BEFORE_BRANCH = 2;
         /// [TrieTombstoneMarker.LevelMarker#ROW] on the right.
         static final int TOMBSTONE_ROW_MARKER_AFTER_BRANCH = 3;
+        /// [TrieTombstoneMarker.LevelMarker#COLUMN] on the left.
+        static final int TOMBSTONE_COLUMN_MARKER_BEFORE_BRANCH = 4;
+        /// [TrieTombstoneMarker.LevelMarker#COLUMN] on the right.
+        static final int TOMBSTONE_COLUMN_MARKER_AFTER_BRANCH = 5;
 
         // Offset values
 
@@ -1278,8 +1282,15 @@ public class TrieMemtable extends AbstractShardedMemtable
         /// Offset to add to the above for the right side of a tombstone marker
         static final int OFFSET_TOMBSTONE_RIGHT = -0x10;
 
-        /// Byte that stores whether the tombstone marker is also a row marker
-        static final int OFFSET_TOMBSTONE_IS_ROW_MARKER = 0x00;
+        /// Byte that stores the form of the tombstone marker, one of the `TOMBSTONE_FORM` values below.
+        static final int OFFSET_TOMBSTONE_FORM = 0x00;
+
+        /// A boundary between the left and right deletion.
+        static final byte TOMBSTONE_FORM_BOUNDARY = 0;
+        /// A boundary that is also a row marker ([TrieTombstoneMarker.LevelMarker#ROW]).
+        static final byte TOMBSTONE_FORM_ROW_BOUNDARY = 1;
+        /// A boundary that is also a complex column marker ([TrieTombstoneMarker.LevelMarker#COLUMN]).
+        static final byte TOMBSTONE_FORM_COLUMN_BOUNDARY = 2;
 
         @VisibleForTesting
         public TrieSerializer(CellDataBufferManager manager, MemtableShard owner)
@@ -1303,6 +1314,8 @@ public class TrieMemtable extends AbstractShardedMemtable
             }
             if (content == TrieTombstoneMarker.LevelMarker.ROW)
                 return shouldPresentAfterBranch ? TOMBSTONE_ROW_MARKER_AFTER_BRANCH : TOMBSTONE_ROW_MARKER_BEFORE_BRANCH;
+            if (content == TrieTombstoneMarker.LevelMarker.COLUMN)
+                return shouldPresentAfterBranch ? TOMBSTONE_COLUMN_MARKER_AFTER_BRANCH : TOMBSTONE_COLUMN_MARKER_BEFORE_BRANCH;
 
             // Everything else takes a trie cell.
             return -1;
@@ -1320,6 +1333,9 @@ public class TrieMemtable extends AbstractShardedMemtable
                 case TOMBSTONE_ROW_MARKER_BEFORE_BRANCH:
                 case TOMBSTONE_ROW_MARKER_AFTER_BRANCH:
                     return TrieTombstoneMarker.LevelMarker.ROW;
+                case TOMBSTONE_COLUMN_MARKER_BEFORE_BRANCH:
+                case TOMBSTONE_COLUMN_MARKER_AFTER_BRANCH:
+                    return TrieTombstoneMarker.LevelMarker.COLUMN;
                 default:
                     throw new AssertionError("Unknown special ID " + id);
             }
@@ -1328,7 +1344,7 @@ public class TrieMemtable extends AbstractShardedMemtable
         @Override
         public boolean shouldPresentSpecialAfterBranch(int id)
         {
-            return id == TOMBSTONE_ROW_MARKER_AFTER_BRANCH;
+            return id == TOMBSTONE_ROW_MARKER_AFTER_BRANCH || id == TOMBSTONE_COLUMN_MARKER_AFTER_BRANCH;
         }
 
         @Override
@@ -1341,15 +1357,16 @@ public class TrieMemtable extends AbstractShardedMemtable
         @Override
         public boolean shouldPreserveWithoutChildren(int offset)
         {
-            // Row markers that fall under a deletion turn into x->x markers with level id. If there is no
-            // substructure (e.g. a complex column deletion), these should disappear.
+            // Row and complex column markers that fall under a deletion turn into x->x markers with level id. If
+            // there is no substructure (e.g. a complex column deletion), these should disappear.
             return offset != TYPE_TOMBSTONE_MARKER_BEFORE_BRANCH && offset != TYPE_TOMBSTONE_MARKER_AFTER_BRANCH;
         }
 
         @Override
         public boolean shouldPreserveWithoutChildren(UnsafeBuffer buffer, int inBufferPos, int offsetBits)
         {
-            if (buffer.getByte(inBufferPos + OFFSET_TOMBSTONE_IS_ROW_MARKER) == 0)
+            byte form = buffer.getByte(inBufferPos + OFFSET_TOMBSTONE_FORM);
+            if (form != TOMBSTONE_FORM_ROW_BOUNDARY && form != TOMBSTONE_FORM_COLUMN_BOUNDARY)
                 return true;
             if (buffer.getLong(inBufferPos + OFFSET_TOMBSTONE_LEFT + OFFSET_TIMESTAMP) !=
                 buffer.getLong(inBufferPos + OFFSET_TOMBSTONE_RIGHT + OFFSET_TIMESTAMP))
@@ -1394,9 +1411,13 @@ public class TrieMemtable extends AbstractShardedMemtable
             assert marker.isBoundary();
             TrieTombstoneMarker.Covering left = marker.leftDeletion();
             TrieTombstoneMarker.Covering right = marker.rightDeletion();
+            TrieTombstoneMarker.LevelMarker levelMarker = marker.levelMarker();
+            byte form = levelMarker == null ? TOMBSTONE_FORM_BOUNDARY
+                                            : levelMarker == TrieTombstoneMarker.LevelMarker.ROW ? TOMBSTONE_FORM_ROW_BOUNDARY
+                                                                                                 : TOMBSTONE_FORM_COLUMN_BOUNDARY;
             serializeTombstoneSide(buffer, inBufferPos + OFFSET_TOMBSTONE_LEFT, left);
             serializeTombstoneSide(buffer, inBufferPos + OFFSET_TOMBSTONE_RIGHT, right);
-            buffer.putByte(inBufferPos + OFFSET_TOMBSTONE_IS_ROW_MARKER, (byte) (marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW) ? 1 : 0));
+            buffer.putByte(inBufferPos + OFFSET_TOMBSTONE_FORM, form);
             return shouldPresentAfterBranch ? TYPE_TOMBSTONE_MARKER_AFTER_BRANCH : TYPE_TOMBSTONE_MARKER_BEFORE_BRANCH;
         }
 
@@ -1482,10 +1503,17 @@ public class TrieMemtable extends AbstractShardedMemtable
         {
             TrieTombstoneMarker.Covering left = deserializeTombstoneSide(buffer, inBufferPos + OFFSET_TOMBSTONE_LEFT);
             TrieTombstoneMarker.Covering right = deserializeTombstoneSide (buffer, inBufferPos + OFFSET_TOMBSTONE_RIGHT);
-            TrieTombstoneMarker.LevelMarker levelMarker = buffer.getByte(inBufferPos + OFFSET_TOMBSTONE_IS_ROW_MARKER) != 0
-                                                                   ? TrieTombstoneMarker.LevelMarker.ROW
-                                                                   : null;
-            return TrieTombstoneMarker.make(left, right, levelMarker);
+            switch (buffer.getByte(inBufferPos + OFFSET_TOMBSTONE_FORM))
+            {
+                case TOMBSTONE_FORM_BOUNDARY:
+                    return TrieTombstoneMarker.make(left, right, null);
+                case TOMBSTONE_FORM_ROW_BOUNDARY:
+                    return TrieTombstoneMarker.make(left, right, TrieTombstoneMarker.LevelMarker.ROW);
+                case TOMBSTONE_FORM_COLUMN_BOUNDARY:
+                    return TrieTombstoneMarker.make(left, right, TrieTombstoneMarker.LevelMarker.COLUMN);
+                default:
+                    throw new AssertionError("Unknown tombstone marker form " + buffer.getByte(inBufferPos + OFFSET_TOMBSTONE_FORM));
+            }
         }
 
         private TrieTombstoneMarker.Covering deserializeTombstoneSide(UnsafeBuffer buffer, int inBufferPos)

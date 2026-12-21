@@ -48,6 +48,16 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 /// meta-markers. These can be added standalone or as part of a boundary. These level markers have no effect on the
 /// applicable deletions, but are needed e.g. to be able to list deleted rows that have no live data.
 ///
+/// There are two of them, placed on both the descent and the return path of the root of what they mark:
+/// - `ROW` marks the root of a row that has anything in the deletion branch (a row deletion, or deletions of its
+///   columns),
+/// - `COLUMN` marks the root of a complex column that has anything in the deletion branch (i.e. a complex deletion).
+///   This is the deletion branch's counterpart of the complex column marker that the live branch has when the column
+///   has cells.
+///
+/// A level marker that ends up with nothing under it and no deletion of its own has no meaning, and is dropped where
+/// possible (see `TrieBackedRow.shouldPreserveContentWithoutChildren`).
+///
 /// In addition to these, we have a special form of boundary for point deletions, where the left and right side are the
 /// same (often null), but there is a deletion time applicable to the exact point. These are used to mark deletions at
 /// the lowest points of the represented data hierarchy where no further complexity can exist below the marked point
@@ -80,6 +90,12 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
     default boolean hasLevelMarker(LevelMarker level)
     {
         return false;
+    }
+
+    /// The level marker that this marker is or includes, if any.
+    default @Nullable LevelMarker levelMarker()
+    {
+        return null;
     }
 
     /// If this is a point deletion, the deletion that is in effect at the specific key (regardless if the current
@@ -232,9 +248,18 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         }
         else if (left == null && right == null)
             return levelMarkerIfPresent;
+        else if (left != right && left != null && left.equals(right))
+        {
+            // The level marker is inside a deletion that does not change at it (the sides can still be of different
+            // kinds, e.g. when a mapping has made the deletion of a complex column the same as its row's). Say so by
+            // giving it the same state on both sides, of the broader kind as when deletions are combined: otherwise
+            // the marker would be read as introducing a deletion of the narrower kind.
+            left = right = combine(left, right);
+        }
 
         return new Boundary(left, right, levelMarkerIfPresent);
     }
+
 
     private static RangeTombstoneMarker makeRangeTombstoneMarker(@Nullable Covering leftDeletion,
                                                                  @Nullable Covering rightDeletion,
@@ -467,6 +492,12 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         }
 
         @Override
+        public LevelMarker levelMarker()
+        {
+            return levelMarkerIfPresent;
+        }
+
+        @Override
         public RangeTombstoneMarker toRangeTombstoneMarker(ByteComparable clusteringPrefixAsByteComparable,
                                                            ByteComparable.Version byteComparableVersion,
                                                            ClusteringComparator comparator)
@@ -689,8 +720,8 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
             if (existing == null)
                 return this;
 
-            if (existing.hasLevelMarker(LevelMarker.ROW))
-                throw new AssertionError("Point deletion on a row marker is invalid");
+            if (existing.levelMarker() != null)
+                throw new AssertionError("Point deletion on a level marker is invalid");
 
             TrieTombstoneMarker existingMarker = existing;
             Covering point;
@@ -846,16 +877,27 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         }
     }
 
+    /// Level markers, see the description of [TrieTombstoneMarker]. Partition updates are serialized with the
+    /// ordinals of these, so their order must never change.
     enum LevelMarker implements TrieTombstoneMarker
     {
-        // We currently only need row level markers.
-        ROW;
+        /// The root of a row.
+        ROW,
+        /// The root of a complex column.
+        COLUMN;
 
         @Override
         public boolean hasLevelMarker(LevelMarker level)
         {
             return this == level;
         }
+
+        @Override
+        public LevelMarker levelMarker()
+        {
+            return this;
+        }
+
 
         @Override
         public RangeTombstoneMarker toRangeTombstoneMarker(ByteComparable clusteringPrefixAsByteComparable,

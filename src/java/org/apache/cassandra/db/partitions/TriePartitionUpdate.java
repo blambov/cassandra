@@ -795,7 +795,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         {
             if (o == LivenessInfo.EMPTY)
                 --rowCountIncludingStatic;
-            // Dropping ineffective row markers does not change tombstoneCount
+            // Dropping ineffective row and complex column markers does not change tombstoneCount
         }
 
         @Override

@@ -73,6 +73,11 @@ deletions as a deleted branch at the root of the complex column. Note that a com
 in the live path, in both, but also in the deletion path only, if it has been deleted and no newer value
 has been added.
 
+To be able to recognize a complex column in the deletion path, its root there is marked with a column level
+marker (`Level COLUMN`), a `TrieTombstoneMarker` that has no effect other than as metadata to mark a level. It is
+the deletion branch's counterpart of `COMPLEX_COLUMN_MARKER`, and is combined with the boundaries of the complex
+deletion, as in the example below.
+
 The class `TrieBackedComplexColumn` implements the mapping between a trie branch and the legacy complex
 column concept. These complex columns cannot be constructed on their own and are always taken from larger
 trie objects (e.g. a row or a memtable) to represent the column when a legacy consumer needs this form.
@@ -87,8 +92,8 @@ INSERT INTO %s (..., purchases) values (..., {"d79012af-8b34-4fb4-9799-6c0d29ca4
 ```
 ```
 *** Start deletion branch
- -> LIVE -> deletedAt=345[COLUMN]
-↑ -> deletedAt=345[COLUMN] -> LIVE
+ -> Level COLUMN + LIVE -> deletedAt=345[COLUMN]
+↑ -> Level COLUMN + deletedAt=345[COLUMN] -> LIVE
 *** End deletion branch
  -> COMPLEX_COLUMN_MARKER
 404830b82cea7f29399ea146b9d371484838 -> [?=40650051eb851eb8 ts=346]
@@ -99,8 +104,8 @@ the `TrieCellData` with its path and column definitions to be able to see the co
 interpreted values:
 ```
 *** Start deletion branch
- -> LIVE -> deletedAt=345[COLUMN]
-↑ -> deletedAt=345[COLUMN] -> LIVE
+ -> Level COLUMN + LIVE -> deletedAt=345[COLUMN]
+↑ -> Level COLUMN + deletedAt=345[COLUMN] -> LIVE
 *** End deletion branch
  -> COMPLEX_COLUMN_MARKER
 404830b82cea7f29399ea146b9d371484838 -> [purchases[830b82ce-a7f2-4939-9ea1-46b9d3714848]=168.01 ts=346]
@@ -140,8 +145,8 @@ There are two ways that the content of a row can be listed:
 - by cell, in which case we present all the cells/leaves of the trie, combining complex column cells with
   their cell path.
 - by column, in which case we present simple cells directly, and also look for `COMPLEX_COLUMN_MARKER` or
-  a deletion marker below the root of the row. If one of these is found, we take the tail trie (which
-  includes both the live and deleted part) and use it to form a `TrieBackedComplexColumn`.
+  a column level marker in the deletion branch below the root of the row. If one of these is found, we take the
+  tail trie (which includes both the live and deleted part) and use it to form a `TrieBackedComplexColumn`.
 
 Rows are implemented by the class `TrieBackedRow`. They can be taken from a bigger structure or constructed
 by inserting cells into a standalone row in a short-lived in-memory trie using a row builder. We use these
@@ -159,8 +164,8 @@ is the following:
  -> [ts=346]
 *** Start deletion branch
  -> Level ROW
-01 -> LIVE -> deletedAt=345[COLUMN]
-01↑ -> deletedAt=345[COLUMN] -> LIVE
+01 -> Level COLUMN + LIVE -> deletedAt=345[COLUMN]
+01↑ -> Level COLUMN + deletedAt=345[COLUMN] -> LIVE
 ↑ -> Level ROW
 *** End deletion branch
 00 -> [?=40700ae147ae147b ts=346]
@@ -258,8 +263,8 @@ DELETE FROM %s WHERE ... AND date <= '2026-01-31' AND date >= '2026-01-01'
         0d38 -> Level ROW + LIVE -> deletedAt=329[ROW]
           38↑ -> Level ROW + deletedAt=329[ROW] -> LIVE
         1038 -> Level ROW
-            01 -> LIVE -> deletedAt=366[COLUMN]
-            01↑ -> deletedAt=366[COLUMN] -> LIVE
+            01 -> Level COLUMN + LIVE -> deletedAt=366[COLUMN]
+            01↑ -> Level COLUMN + deletedAt=366[COLUMN] -> LIVE
           38↑ -> Level ROW
 *** End deletion branch
 408000501038 -> [ts=367]
@@ -310,8 +315,8 @@ For example, the tail given for the `408000501038` row is
 -> [ts=367]
 *** Start deletion branch
 -> Level ROW
-01 -> LIVE -> deletedAt=366[COLUMN]
-01↑ -> deletedAt=366[COLUMN] -> LIVE
+01 -> Level COLUMN + LIVE -> deletedAt=366[COLUMN]
+01↑ -> Level COLUMN + deletedAt=366[COLUMN] -> LIVE
 ↑ -> Level ROW
 *** End deletion branch
 00 -> [?=40744d47ae147ae1 ts=367]
@@ -346,8 +351,8 @@ The trie below
 40a9e72bd32b9f1ba24041434d450038 -> partition with 2 rows and 0 tombstones
                                 *** Start deletion branch
                                 408000500e38 -> Level ROW
-                                            01 -> LIVE -> deletedAt=345[COLUMN]
-                                            01↑ -> deletedAt=345[COLUMN] -> LIVE
+                                            01 -> Level COLUMN + LIVE -> deletedAt=345[COLUMN]
+                                            01↑ -> Level COLUMN + deletedAt=345[COLUMN] -> LIVE
                                           38↑ -> Level ROW
                                 *** End deletion branch
                                 408000500e38 -> [ts=346]
@@ -362,8 +367,8 @@ The trie below
   ca8e7ee71a25ce664049424d0038 -> partition with 1 rows and 0 tombstones
                               *** Start deletion branch
                               408000500f38 -> Level ROW
-                                          01 -> LIVE -> deletedAt=351[COLUMN]
-                                          01↑ -> deletedAt=351[COLUMN] -> LIVE
+                                          01 -> Level COLUMN + LIVE -> deletedAt=351[COLUMN]
+                                          01↑ -> Level COLUMN + deletedAt=351[COLUMN] -> LIVE
                                         38↑ -> Level ROW
                               *** End deletion branch
                               408000500f38 -> [ts=352]
@@ -378,8 +383,8 @@ The trie below
                                           0d38 -> Level ROW + LIVE -> deletedAt=329[ROW]
                                             38↑ -> Level ROW + deletedAt=329[ROW] -> LIVE
                                           1038 -> Level ROW
-                                              01 -> LIVE -> deletedAt=366[COLUMN]
-                                              01↑ -> deletedAt=366[COLUMN] -> LIVE
+                                              01 -> Level COLUMN + LIVE -> deletedAt=366[COLUMN]
+                                              01↑ -> Level COLUMN + deletedAt=366[COLUMN] -> LIVE
                                             38↑ -> Level ROW
                                   *** End deletion branch
                                   408000501038 -> [ts=367]
@@ -415,8 +420,8 @@ type definitions and keys to make it easier to see what the content is describin
 40a9e72bd32b9f1ba24041434d450038 -> partition with 2 rows and 0 tombstones at ACME
                                 *** Start deletion branch
                                 408000500e38 -> Level ROW
-                                            01 -> LIVE -> deletedAt=345[COLUMN]
-                                            01↑ -> deletedAt=345[COLUMN] -> LIVE
+                                            01 -> Level COLUMN + LIVE -> deletedAt=345[COLUMN]
+                                            01↑ -> Level COLUMN + deletedAt=345[COLUMN] -> LIVE
                                           38↑ -> Level ROW
                                 *** End deletion branch
                                 408000500e38 -> [ts=346] at date=2026-02-10
@@ -431,8 +436,8 @@ type definitions and keys to make it easier to see what the content is describin
   ca8e7ee71a25ce664049424d0038 -> partition with 1 rows and 0 tombstones at IBM
                               *** Start deletion branch
                               408000500f38 -> Level ROW
-                                          01 -> LIVE -> deletedAt=351[COLUMN]
-                                          01↑ -> deletedAt=351[COLUMN] -> LIVE
+                                          01 -> Level COLUMN + LIVE -> deletedAt=351[COLUMN]
+                                          01↑ -> Level COLUMN + deletedAt=351[COLUMN] -> LIVE
                                         38↑ -> Level ROW
                               *** End deletion branch
                               408000500f38 -> [ts=352] at date=2026-02-11
@@ -447,8 +452,8 @@ type definitions and keys to make it easier to see what the content is describin
                                           0d38 -> Level ROW + LIVE -> deletedAt=329[ROW]
                                             38↑ -> Level ROW + deletedAt=329[ROW] -> LIVE
                                           1038 -> Level ROW
-                                              01 -> LIVE -> deletedAt=366[COLUMN]
-                                              01↑ -> deletedAt=366[COLUMN] -> LIVE
+                                              01 -> Level COLUMN + LIVE -> deletedAt=366[COLUMN]
+                                              01↑ -> Level COLUMN + deletedAt=366[COLUMN] -> LIVE
                                             38↑ -> Level ROW
                                   *** End deletion branch
                                   408000501038 -> [ts=367] at date=2026-02-12
@@ -548,9 +553,9 @@ or after (`0x1D`) the child branch.
 
 | bytes | content                   | example           | example decoding                   |
 |-------|---------------------------|-------------------|------------------------------------|
-| 0     | has row level marker      | 00                | no row level marker                |
+| 0     | marker form               | 02                | boundary with a column level marker |
 | 1-2   | _unused_                  |                   |                                    |  
-| 3     | right tombstone kind      | 01                | COLUMN (kind ordinal = 1)          |
+| 3     | right tombstone kind      | 03                | COLUMN (kind ordinal = 3)          |
 | 4-7   | right local deletion time | 69CFB5AF          | 1775220143                         |
 | 8-15  | right timestamp           | 00000000 00000159 | 345 (right deletion timestamp)     |
 | 16-18 | _unused_                  |                   |                                    |  
@@ -558,8 +563,15 @@ or after (`0x1D`) the child branch.
 | 20-23 | left local deletion time  |                   |                                    |
 | 24-31 | left timestamp            |                   |                                    |
 
-The example, with `offsetBits == 0x1C`, encodes `LIVE -> deletedAt=345, localDeletion=1775220143[COLUMN]`, a
-tombstone boundary that starts a column deletion with timestamp 345.
+The example, with `offsetBits == 0x1C`, encodes `Level COLUMN + LIVE -> deletedAt=345, localDeletion=1775220143[COLUMN]`,
+a tombstone boundary that starts a column deletion with timestamp 345 at the root of the column.
+
+The marker form is one of:
+- `00`: a boundary between the left and the right deletion,
+- `01`: a boundary that is also a row level marker,
+- `02`: a boundary that is also a column level marker.
+
+Level markers that are not combined with a boundary take no cell: they are stored as special values.
 
 ### PartitionData
 
@@ -731,7 +743,7 @@ trie uses a `shouldPreserveWithoutChildren` predicate that is used to check if a
 entry makes sense when it has no substructure. This checker is called every time the mutation code notices
 that it is building a leaf node, and drops the content (and with it the whole leaf and path leading to it)
 if the predicate returns `false`. By using a suitable predicate, recognizing `LivenessInfo.EMPTY`,
-`COMPLEX_COLUMN_MARKER` and `Level ROW`, the trie memtable makes sure that unproductive markers are dropped
+`COMPLEX_COLUMN_MARKER`, `Level ROW` and `Level COLUMN`, the trie memtable makes sure that unproductive markers are dropped
 without affecting things like cells or non-empty liveness info that are meaningful without substructure.
 
 Note that when data in the trie and paths are deleted, the trie will drop and reuse the trie cells that stored
@@ -777,8 +789,8 @@ partition it will see something similar to:
                                           0d38 -> Level ROW + LIVE -> deletedAt=329[ROW]
                                             38↑ -> Level ROW + deletedAt=329[ROW] -> LIVE
                                           1038 -> Level ROW
-                                              01 -> LIVE -> deletedAt=366[COLUMN]
-                                              01↑ -> deletedAt=366[COLUMN] -> LIVE
+                                              01 -> Level COLUMN + LIVE -> deletedAt=366[COLUMN]
+                                              01↑ -> Level COLUMN + deletedAt=366[COLUMN] -> LIVE
                                             38↑ -> Level ROW
                                   ↑ -> TO APPLY: deletedAt=513[PARTITION] -> LIVE
                                   *** End deletion branch

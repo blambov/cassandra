@@ -173,8 +173,9 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
             return;
         }
         // For range tombstones, we should only report when they start and stop. This means ignoring all switches
-        // that include a lower-level change.
-        if (leftKind == TrieTombstoneMarker.Kind.COLUMN)
+        // that include a lower-level change, as well as the markers of complex columns that introduce no complex
+        // deletion (which can remain when a deletion that covers the column supersedes the column's).
+        if (leftKind == TrieTombstoneMarker.Kind.COLUMN || update.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN))
             return;
 
         assert leftKind != TrieTombstoneMarker.Kind.ROW && rightKind != TrieTombstoneMarker.Kind.ROW
