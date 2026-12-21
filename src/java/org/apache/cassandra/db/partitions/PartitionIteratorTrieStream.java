@@ -25,6 +25,7 @@ import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.ColumnData;
@@ -108,11 +109,20 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
 
     PartitionIteratorTrieStream(UnfilteredPartitionIterator source, long nowInSeconds)
     {
+        this(source, source.metadata().regularAndStaticColumns(), nowInSeconds);
+    }
+
+    /// @param columns the columns that the content of the source can have, which the trie numbers by their position
+    ///                among these static or regular columns (see [TrieBackedRow#columnIdsMap]): all the columns of the
+    ///                table for the tries that are read with the table's metadata, the columns of the serialization
+    ///                header for the trie of an sstable
+    PartitionIteratorTrieStream(UnfilteredPartitionIterator source, RegularAndStaticColumns columns, long nowInSeconds)
+    {
         this.metadata = source.metadata();
         this.comparator = metadata.comparator;
         this.nowInSeconds = nowInSeconds;
-        this.columnIdsStatic = metadata.hasStaticColumns() ? TrieBackedRow.columnIdsMap(metadata.staticColumns()) : null;
-        this.columnIdsRegular = TrieBackedRow.columnIdsMap(metadata.regularColumns());
+        this.columnIdsStatic = columns.statics.isEmpty() ? null : TrieBackedRow.columnIdsMap(columns.statics);
+        this.columnIdsRegular = TrieBackedRow.columnIdsMap(columns.regulars);
 
         this.source = source;
 

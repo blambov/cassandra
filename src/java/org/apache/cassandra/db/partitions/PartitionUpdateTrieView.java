@@ -17,6 +17,7 @@
 
 package org.apache.cassandra.db.partitions;
 
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.BasicDeletionAwareTrie;
@@ -52,6 +53,26 @@ public abstract class PartitionUpdateTrieView
     {
         return EntryStreamTrie.from(() -> new PartitionIteratorTrieStream(new SingletonUnfilteredPartitionIterator(update.unfilteredIterator()),
                                                                           nowInSeconds),
+                                    BYTE_COMPARABLE_VERSION);
+    }
+
+    /// Returns a view of the given partitions in trie form, each prefixed by its partition key: the trie that a
+    /// trie memtable holding them would have, but with the columns numbered by their position among the given static
+    /// or regular columns rather than among the ones of the table (see
+    /// [org.apache.cassandra.db.rows.TrieBackedRow#columnIdsMap]), which must include every column that the partitions
+    /// have data for. This is the form in which an sstable holds its partitions, numbered by the columns of its
+    /// serialization header.
+    ///
+    /// All expiring data is treated as a potential deletion, as [#of(PartitionUpdate)] does. Whether a partition can
+    /// have deletions is taken from its statistics: they must not say that it has neither deletion nor expiration
+    /// times when it has some, and a partition whose statistics are not known must report
+    /// [org.apache.cassandra.db.rows.EncodingStats#NO_STATS], that very object.
+    ///
+    /// The partitions are consumed as the trie is walked, so it can only be walked once. Closing its cursor closes
+    /// the iterator.
+    public static BasicDeletionAwareTrie<Object, TrieTombstoneMarker> of(UnfilteredPartitionIterator partitions, RegularAndStaticColumns columns)
+    {
+        return EntryStreamTrie.from(() -> new PartitionIteratorTrieStream(partitions, columns, CellData.MAX_DELETION_TIME - 1),
                                     BYTE_COMPARABLE_VERSION);
     }
 }
