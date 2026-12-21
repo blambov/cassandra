@@ -377,7 +377,8 @@ public class PartitionUpdateTrieViewTest
                                                                                              (o, marker) -> writeIndexed(o, marker, written),
                                                                                              out,
                                                                                              kind.nodeWriterType,
-                                                                                             TrieBackedRow::shouldPreserveContentWithoutChildren);
+                                                                                             TrieBackedRow::shouldPreserveContentWithoutChildren,
+                                                                                             (TrieTombstoneMarker marker) -> TrieBackedRow.shouldPreserveContentWithoutChildren(marker));
                 OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> read =
                     OnDiskDeletionAwareTrie.open(out.asNewBuffer(),
                                                  (in, length) -> written.get(in.readInt()),

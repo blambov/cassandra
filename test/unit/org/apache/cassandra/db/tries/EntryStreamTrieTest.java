@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import org.junit.BeforeClass;
@@ -359,8 +360,18 @@ public class EntryStreamTrieTest extends DeletionAwareTestBase
                          DataOutputBuffer expectedOut = kind.newOutput())
                     {
                         long streamSeed = rand.nextLong();
+                        // Each kind of content has a predicate of its own, which cannot take the other kind.
+                        Predicate<LivePoint> shouldPreserveLive = EntryStreamTrieTest::shouldPreserveWithoutChildren;
+                        Predicate<DeletionMarker> shouldPreserveDeletion = marker -> marker.leftSide >= -1;
                         long root = OnDiskDeletionAwareTrieWriter.write(trie(entries, new Random(streamSeed)), LIVE, MARKER, out, kind.nodeWriterType,
-                                                                        EntryStreamTrieTest::shouldPreserveWithoutChildren);
+                                                                        shouldPreserveLive, shouldPreserveDeletion);
+                        // One predicate can also be given for both.
+                        try (DataOutputBuffer both = kind.newOutput())
+                        {
+                            assertEquals(root, OnDiskDeletionAwareTrieWriter.write(trie(entries, new Random(streamSeed)), LIVE, MARKER, both, kind.nodeWriterType,
+                                                                                   EntryStreamTrieTest::shouldPreserveWithoutChildren));
+                            assertEquals(out.asNewBuffer(), both.asNewBuffer());
+                        }
                         long expectedRoot = OnDiskDeletionAwareTrieWriter.write(trie(expected, new Random(streamSeed)), LIVE, MARKER, expectedOut, kind.nodeWriterType);
                         String description = kind + " for " + entries + ", expecting " + expected;
                         List<Step> read = BasicCursorWalks.walk(OnDiskDeletionAwareTrie.open(out.asNewBuffer(), LIVE, MARKER, VERSION, kind.childOrder(), root).basicCursor());

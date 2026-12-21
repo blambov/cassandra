@@ -93,10 +93,9 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
 {
     final OnDiskTrieWriter.DataSerializer<D> deletionSerializer;
 
-    /// If not null, tells which live content and which deletions are still to be written when their node turns out to
-    /// have no children in its trie, i.e. the live trie or the deletion branch. See
-    /// [OnDiskBaseTrieWriter#setShouldPreserveWithoutChildren].
-    private Predicate<Object> shouldPreserveWithoutChildren;
+    /// If not null, tells which deletions are still to be written when their node turns out to have no children in
+    /// its deletion branch. The live content has a predicate of its own, which is the one of the base class.
+    private final Predicate<? super D> shouldPreserveDeletionWithoutChildren;
 
     /// The writer for each deletion branch in turn. Null until the first deletion branch, so that a trie without
     /// any does not allocate it.
@@ -104,13 +103,22 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
 
     /// Create a writer that gives the nodes of the live trie to the given node writer, and the ones of the deletion
     /// branches to a node writer nested in it.
+    ///
+    /// @param shouldPreserveLiveWithoutChildren tells which live content is to be kept when its node has no children
+    ///                                          in the live trie, where a deletion branch does not count as one;
+    ///                                          null to keep all of it
+    /// @param shouldPreserveDeletionWithoutChildren tells which deletions are to be kept when their node has no
+    ///                                              children in its deletion branch; null to keep all of them
     OnDiskDeletionAwareTrieWriter(OnDiskNodeWriter<T> nodeWriter,
-                                  OnDiskTrieWriter.DataSerializer<D> deletionSerializer)
+                                  OnDiskTrieWriter.DataSerializer<D> deletionSerializer,
+                                  Predicate<? super T> shouldPreserveLiveWithoutChildren,
+                                  Predicate<? super D> shouldPreserveDeletionWithoutChildren)
     {
         // As OnDiskDeletionAwareTrie reads it: live content in the descent-side slot, never swapped, and the branch
         // pointer in the ascent-side one.
-        super(nodeWriter, OnDiskCursor.ContentStyle.ALTERNATE_BRANCH);
+        super(nodeWriter, OnDiskCursor.ContentStyle.ALTERNATE_BRANCH, shouldPreserveLiveWithoutChildren);
         this.deletionSerializer = deletionSerializer;
+        this.shouldPreserveDeletionWithoutChildren = shouldPreserveDeletionWithoutChildren;
     }
 
     /// Serialize a deletion-aware trie, writing each node as soon as it is complete.
@@ -175,11 +183,12 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
 
     /// Serialize a deletion-aware trie from its basic cursor as above, leaving out the content that makes no sense
     /// without children when it turns out to have none, as the in-memory tries do when they are mutated (see
-    /// [InMemoryDeletionAwareTrie#shortLived]): `shouldPreserveWithoutChildren` is asked about the live content and
-    /// the deletions of the nodes that have no children in the live trie and in their deletion branch, respectively,
-    /// and what it rejects is not written. A node that is left with nothing is not written either, nor is the path
-    /// that leads only to it, and a deletion branch that is left with nothing is not attached. In the live trie, a
-    /// deletion branch at a node does not count as a child of it.
+    /// [InMemoryDeletionAwareTrie#shortLived]): `shouldPreserveLiveWithoutChildren` is asked about the live content
+    /// of the nodes that have no children in the live trie and `shouldPreserveDeletionWithoutChildren` about the
+    /// deletions of the ones that have none in their deletion branch, and what they reject is not written. A node
+    /// that is left with nothing is not written either, nor is the path that leads only to it, and a deletion branch
+    /// that is left with nothing is not attached. In the live trie, a deletion branch at a node does not count as a
+    /// child of it. Either predicate can be null to write all of its kind of content.
     ///
     /// This is for sources that present markers which only have a meaning if something follows below them without
     /// knowing whether anything will, e.g. the view of rows as a trie
@@ -193,20 +202,26 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
                                                           OnDiskTrieWriter.DataSerializer<D> deletionSerializer,
                                                           DataOutputPlus out,
                                                           OnDiskNodeWriter.Type nodeWriterType,
-                                                          Predicate<Object> shouldPreserveWithoutChildren) throws IOException
+                                                          Predicate<? super T> shouldPreserveLiveWithoutChildren,
+                                                          Predicate<? super D> shouldPreserveDeletionWithoutChildren) throws IOException
     {
-        FromBasicCursor<T, D> writer = new FromBasicCursor<>(nodeWriterType.create(out, contentSerializer), deletionSerializer);
-        writer.setShouldPreserveLiveAndDeletionsWithoutChildren(shouldPreserveWithoutChildren);
-        return writer.writeFrom(trie);
+        return new FromBasicCursor<>(nodeWriterType.create(out, contentSerializer),
+                                     deletionSerializer,
+                                     shouldPreserveLiveWithoutChildren,
+                                     shouldPreserveDeletionWithoutChildren).writeFrom(trie);
     }
 
-    /// Sets the predicate that tells which content is to be kept when its node has no children, for the live trie and
-    /// for the deletion branches; null, the default, to keep all content. To be called before anything is written.
-    void setShouldPreserveLiveAndDeletionsWithoutChildren(Predicate<Object> shouldPreserveWithoutChildren)
+    /// As above, with one predicate that is asked about both the live content and the deletions, like the one that
+    /// the in-memory tries take.
+    public static <T, D extends RangeState<D>> long write(BasicDeletionAwareTrie<T, D> trie,
+                                                          OnDiskTrieWriter.DataSerializer<T> contentSerializer,
+                                                          OnDiskTrieWriter.DataSerializer<D> deletionSerializer,
+                                                          DataOutputPlus out,
+                                                          OnDiskNodeWriter.Type nodeWriterType,
+                                                          Predicate<Object> shouldPreserveWithoutChildren) throws IOException
     {
-        assert branchWriter == null : "A deletion branch has been written";
-        this.shouldPreserveWithoutChildren = shouldPreserveWithoutChildren;
-        setShouldPreserveWithoutChildren(shouldPreserveWithoutChildren);
+        return write(trie, contentSerializer, deletionSerializer, out, nodeWriterType,
+                     shouldPreserveWithoutChildren, shouldPreserveWithoutChildren);
     }
 
     /// Returns the writer of the deletion branches, creating it if this is the first.
@@ -215,10 +230,9 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
         // Always written as a range trie, independently of the live trie: a deletion branch is one, and it is read
         // back through OnDiskRangeCursor, which reads the RANGE content style.
         if (branchWriter == null)
-        {
-            branchWriter = new OnDiskTrieWriter<>(nodeWriter.nested(deletionSerializer), OnDiskCursor.ContentStyle.RANGE);
-            branchWriter.setShouldPreserveWithoutChildren(shouldPreserveWithoutChildren);
-        }
+            branchWriter = new OnDiskTrieWriter<>(nodeWriter.nested(deletionSerializer),
+                                                  OnDiskCursor.ContentStyle.RANGE,
+                                                  shouldPreserveDeletionWithoutChildren);
         return branchWriter;
     }
 
@@ -245,7 +259,7 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
     {
         FromCursor(OnDiskNodeWriter<T> nodeWriter, OnDiskTrieWriter.DataSerializer<D> deletionSerializer)
         {
-            super(nodeWriter, deletionSerializer);
+            super(nodeWriter, deletionSerializer, null, null);
         }
 
         /// Serialize the given trie. A writer can write several tries this way, one after the other.
@@ -333,7 +347,15 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
 
         FromBasicCursor(OnDiskNodeWriter<T> nodeWriter, OnDiskTrieWriter.DataSerializer<D> deletionSerializer)
         {
-            super(nodeWriter, deletionSerializer);
+            this(nodeWriter, deletionSerializer, null, null);
+        }
+
+        FromBasicCursor(OnDiskNodeWriter<T> nodeWriter,
+                        OnDiskTrieWriter.DataSerializer<D> deletionSerializer,
+                        Predicate<? super T> shouldPreserveLiveWithoutChildren,
+                        Predicate<? super D> shouldPreserveDeletionWithoutChildren)
+        {
+            super(nodeWriter, deletionSerializer, shouldPreserveLiveWithoutChildren, shouldPreserveDeletionWithoutChildren);
         }
 
         /// Serialize the given trie. A writer can write several tries this way, one after the other.

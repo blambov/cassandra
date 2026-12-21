@@ -58,24 +58,22 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
 
     /// If not null, tells which content is still to be written when its node turns out to have no children. Content
     /// that it rejects is dropped from such a node, and a node that is left with nothing, i.e. has no other content
-    /// and no alternate branch either, is not written, nor is the path that leads only to it. This is the on-disk
-    /// counterpart of what the in-memory tries do when they are mutated (see
+    /// and no alternate branch either, is not written, nor is the path that leads only to it. A node's alternate
+    /// branch does not count as a child, and each of the two content slots of a node is decided on its own.
+    ///
+    /// This is the on-disk counterpart of what the in-memory tries do when they are mutated (see
     /// [ContentManager#shouldPreserveWithoutChildren]), for sources that present markers which only have a meaning
     /// if something follows below them, without knowing in advance whether anything will.
-    private Predicate<? super T> shouldPreserveWithoutChildren;
+    private final Predicate<? super T> shouldPreserveWithoutChildren;
 
-    OnDiskBaseTrieWriter(OnDiskNodeWriter<T> nodeWriter, OnDiskCursor.ContentStyle contentStyle)
+    /// @param shouldPreserveWithoutChildren tells which content is to be kept when its node has no children (see
+    ///                                      [#shouldPreserveWithoutChildren]); null to keep all content
+    OnDiskBaseTrieWriter(OnDiskNodeWriter<T> nodeWriter,
+                         OnDiskCursor.ContentStyle contentStyle,
+                         Predicate<? super T> shouldPreserveWithoutChildren)
     {
         this.nodeWriter = nodeWriter;
         this.contentStyle = contentStyle;
-    }
-
-    /// Sets the predicate that tells which content is to be kept when its node has no children; null, the default, to
-    /// keep all content. A node's alternate branch does not count as a child, and each of the two content slots of a
-    /// node is decided on its own. To be called before the walk of a trie starts.
-    void setShouldPreserveWithoutChildren(Predicate<? super T> shouldPreserveWithoutChildren)
-    {
-        assert lastNodeOnPath == -1 : "A trie is being written";
         this.shouldPreserveWithoutChildren = shouldPreserveWithoutChildren;
     }
 
