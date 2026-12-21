@@ -415,7 +415,7 @@ public class RowAndDeletionMergeIteratorTest
                                                ColumnFilter.all(cfm),
                                                Rows.EMPTY_STATIC_ROW,
                                                reversed,
-                                               EncodingStats.NO_STATS,
+                                               EncodingStats.NOT_COLLECTED,
                                                rows,
                                                tombstones,
                                                true);

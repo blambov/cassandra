@@ -412,12 +412,13 @@ public class SSTableMetadataViewer
                     .collect(Collectors.toMap(e -> UTF8Type.instance.getString(e.getKey()),
                                               e -> e.getValue().toString()));
 
-            field("EncodingStats minTTL", encodingStats.minTTL,
-                    toDurationString(encodingStats.minTTL, TimeUnit.SECONDS));
-            field("EncodingStats minLocalDeletionTime", toDateString(encodingStats.minLocalDeletionTime,
-                    TimeUnit.SECONDS), Long.toString(encodingStats.minLocalDeletionTime));
-            field("EncodingStats minTimestamp", toDateString(encodingStats.minTimestamp, tsUnit),
-                    Long.toString(encodingStats.minTimestamp));
+            // what the header holds are the values that the sstable is encoded relative to
+            field("EncodingStats minTTL", encodingStats.ttlBase(),
+                    toDurationString(encodingStats.ttlBase(), TimeUnit.SECONDS));
+            field("EncodingStats minLocalDeletionTime", toDateString(encodingStats.localDeletionTimeBase(),
+                    TimeUnit.SECONDS), Long.toString(encodingStats.localDeletionTimeBase()));
+            field("EncodingStats minTimestamp", toDateString(encodingStats.timestampBase(), tsUnit),
+                    Long.toString(encodingStats.timestampBase()));
             field("KeyType", keyType.toString());
             field("ClusteringTypes", clusteringTypes.toString());
             field("StaticColumns", FBUtilities.toString(statics));

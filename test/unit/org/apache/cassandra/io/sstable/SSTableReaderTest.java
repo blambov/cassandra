@@ -1744,7 +1744,7 @@ public class SSTableReaderTest
             updates.put(update.partitionKey(), update);
         }
 
-        SerializationHeader header = new SerializationHeader(true, cfs.metadata(), cfs.metadata().regularAndStaticColumns(), EncodingStats.NO_STATS);
+        SerializationHeader header = new SerializationHeader(true, cfs.metadata(), cfs.metadata().regularAndStaticColumns(), EncodingStats.NOT_COLLECTED);
         LifecycleTransaction txn = LifecycleTransaction.offline(operationType, cfs.metadata);
         SSTableMultiWriter writer = cfs.createSSTableMultiWriter(cfs.newSSTableDescriptor(cfs.getDirectories().getDirectoryForNewSSTables()),
                                                                  numKeys, 0, null, false, header, txn);

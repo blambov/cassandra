@@ -497,7 +497,7 @@ public class BtiTableWriterResetAndTruncateTest extends CQLTester
                                     .setKeyCount(keyCount)
                                     .setSerializationHeader(new SerializationHeader(true, cfs.metadata(),
                                                                                     cfs.metadata().regularAndStaticColumns(),
-                                                                                    EncodingStats.NO_STATS))
+                                                                                    EncodingStats.NOT_COLLECTED))
                                     .setMetadataCollector(new MetadataCollector(cfs.metadata().comparator))
                                     .addDefaultComponents(cfs.indexManager.listIndexGroups())
                                     .build(txn, cfs);

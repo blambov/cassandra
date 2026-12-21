@@ -440,7 +440,7 @@ public class SSTableReversedIterator extends AbstractSSTableIterator<RowIndexEnt
         {
             deletionInfo = deletionBuilder.build();
             built = new ImmutableBTreePartition(metadata, partitionKey, columns, Rows.EMPTY_STATIC_ROW, rowBuilder.build(),
-                                                deletionInfo, EncodingStats.NO_STATS);
+                                                deletionInfo, EncodingStats.NOT_COLLECTED);
             deletionBuilder = null;
         }
     }

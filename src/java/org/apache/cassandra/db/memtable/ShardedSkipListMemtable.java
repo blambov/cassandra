@@ -162,8 +162,7 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
     /**
      * Returns the minTS if one available, otherwise NO_MIN_TIMESTAMP.
      *
-     * EncodingStats uses a synthetic epoch TS at 2015. We don't want to leak that (CASSANDRA-18118) so we return NO_MIN_TIMESTAMP instead.
-     *
+     * @see AbstractMemtable#getMinTimestamp
      * @return The minTS or NO_MIN_TIMESTAMP if none available
      */
     @Override
@@ -172,7 +171,7 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
         long min = Long.MAX_VALUE;
         for (MemtableShard shard : shards)
             min =  Long.min(min, shard.minTimestamp());
-        return min != EncodingStats.NO_STATS.minTimestamp ? min : NO_MIN_TIMESTAMP;
+        return min != EncodingStats.EMPTY.minTimestamp ? min : NO_MIN_TIMESTAMP;
     }
 
     @Override

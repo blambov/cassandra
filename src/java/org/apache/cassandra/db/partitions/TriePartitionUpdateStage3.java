@@ -135,7 +135,7 @@ public class TriePartitionUpdateStage3 extends TrieBackedPartitionStage3 impleme
         return new TriePartitionUpdateStage3(metadata,
                                              key,
                                              RegularAndStaticColumns.NONE,
-                                             EncodingStats.NO_STATS,
+                                             EncodingStats.EMPTY,
                                              0,
                                              0,
                                              0,
@@ -177,7 +177,7 @@ public class TriePartitionUpdateStage3 extends TrieBackedPartitionStage3 impleme
      */
     public static TriePartitionUpdateStage3 singleRowUpdate(TableMetadata metadata, DecoratedKey key, Row row)
     {
-        EncodingStats stats = row.isEmpty() ? EncodingStats.NO_STATS : EncodingStats.Collector.forRow(row);
+        EncodingStats stats = row.isEmpty() ? EncodingStats.EMPTY : EncodingStats.Collector.forRow(row);
         InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie = newTrie();
 
         RegularAndStaticColumns columns;

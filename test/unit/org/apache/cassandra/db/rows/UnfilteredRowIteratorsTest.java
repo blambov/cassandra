@@ -28,6 +28,7 @@ import org.junit.Assert;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.BufferDecoratedKey;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.EmptyIterators;
@@ -149,6 +150,35 @@ public class UnfilteredRowIteratorsTest
                    row(4, cell(v1Metadata, 4), cell(v2Metadata, 4)));
     }
 
+    /**
+     * An iterator without rows can have a partition deletion and a static row, and its stats must bound them: the
+     * stats of what it is merged with do not.
+     */
+    @Test
+    public void noRowsIteratorStatsTest()
+    {
+        TableMetadata withStatic = TableMetadata.builder("", "")
+                                                .addPartitionKeyColumn("pk", Int32Type.instance)
+                                                .addClusteringColumn("ck", Int32Type.instance)
+                                                .addStaticColumn("s", Int32Type.instance)
+                                                .addRegularColumn("v", Int32Type.instance)
+                                                .build();
+        BTreeRow.Builder builder = new BTreeRow.Builder(true);
+        builder.newRow(Clustering.STATIC_CLUSTERING);
+        builder.addCell(BufferCell.expiring(withStatic.getColumn(ByteBufferUtil.bytes("s")), 30, 100, 1900, ByteBufferUtil.bytes(1)));
+        Row staticRow = builder.build();
+        DeletionTime deletion = DeletionTime.build(20, 1000);
+
+        Assert.assertEquals(EncodingStats.EMPTY,
+                            UnfilteredRowIterators.noRowsIterator(withStatic, dk(1), Rows.EMPTY_STATIC_ROW, DeletionTime.LIVE, false).stats());
+        Assert.assertEquals(new EncodingStats(20, 1000, BufferCell.NO_TTL),
+                            UnfilteredRowIterators.noRowsIterator(withStatic, dk(1), Rows.EMPTY_STATIC_ROW, deletion, false).stats());
+        Assert.assertEquals(new EncodingStats(30, 2000, 100),
+                            UnfilteredRowIterators.noRowsIterator(withStatic, dk(1), staticRow, DeletionTime.LIVE, false).stats());
+        Assert.assertEquals(new EncodingStats(20, 1000, 100),
+                            UnfilteredRowIterators.noRowsIterator(withStatic, dk(1), staticRow, deletion, false).stats());
+    }
+
     public static void assertRows(UnfilteredRowIterator iterator, Row... rows)
     {
         Iterator<Row> rowsIterator = Arrays.asList(rows).iterator();
@@ -167,7 +197,7 @@ public class UnfilteredRowIteratorsTest
     public static UnfilteredRowIterator rows(RegularAndStaticColumns columns, int pk, Row... rows)
     {
         Iterator<Row> rowsIterator = Arrays.asList(rows).iterator();
-        return new AbstractUnfilteredRowIterator(metadata, dk(pk), DeletionTime.LIVE, columns, Rows.EMPTY_STATIC_ROW, false, EncodingStats.NO_STATS) {
+        return new AbstractUnfilteredRowIterator(metadata, dk(pk), DeletionTime.LIVE, columns, Rows.EMPTY_STATIC_ROW, false, EncodingStats.NOT_COLLECTED) {
             protected Unfiltered computeNext()
             {
                 return rowsIterator.hasNext() ? rowsIterator.next() : endOfData();

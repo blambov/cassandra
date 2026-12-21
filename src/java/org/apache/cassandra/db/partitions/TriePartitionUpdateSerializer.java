@@ -37,7 +37,6 @@ import org.apache.cassandra.db.rows.BufferCellData;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
-import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIteratorSerializer;
@@ -286,11 +285,10 @@ public class TriePartitionUpdateSerializer
         // Only an update holding some timestamp not newer than the latest drop of its columns can hold data of a
         // dropped column to leave out. The minimum timestamp of its stats bounds those of its cells, liveness and
         // deletions (the memtable's minimum timestamp is merged from it, and compaction uses that to decide which
-        // tombstones it may purge), except TIMESTAMP_EPOCH, which NO_STATS and stats that saw no timestamp carry.
+        // tombstones it may purge), and is below any drop if it is not known.
         long latestDropTime = latestDropTime(header.columns(), metadata);
-        long minTimestamp = header.stats().minTimestamp;
         boolean mayHoldDroppedData = latestDropTime != Long.MIN_VALUE
-                                     && (minTimestamp == EncodingStats.TIMESTAMP_EPOCH || minTimestamp <= latestDropTime);
+                                     && header.stats().minTimestamp <= latestDropTime;
 
         // The trie is walked in place over these bytes rather than rebuilt, so the update holds a
         // view over the buffer. TrieBackedPartition stores a DeletionAwareTrie, not specifically an

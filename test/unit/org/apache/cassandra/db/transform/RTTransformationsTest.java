@@ -564,7 +564,7 @@ public final class RTTransformationsTest
                                               metadata.regularAndStaticColumns(),
                                               Rows.EMPTY_STATIC_ROW,
                                               isReversedOrder,
-                                              EncodingStats.NO_STATS)
+                                              EncodingStats.NOT_COLLECTED)
         {
             protected Unfiltered computeNext()
             {

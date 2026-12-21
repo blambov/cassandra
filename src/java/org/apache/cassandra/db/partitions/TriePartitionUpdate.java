@@ -132,7 +132,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         return new TriePartitionUpdate(metadata,
                                        key,
                                        RegularAndStaticColumns.NONE,
-                                       EncodingStats.NO_STATS,
+                                       EncodingStats.EMPTY,
                                        0,
                                        0,
                                        0,
@@ -158,7 +158,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     /** @see PartitionUpdate.Factory#singleRowUpdate */
     public static TriePartitionUpdate singleRowUpdate(TableMetadata metadata, DecoratedKey key, Row row)
     {
-        EncodingStats stats = row.isEmpty() ? EncodingStats.NO_STATS : EncodingStats.Collector.forRow(row);
+        EncodingStats stats = row.isEmpty() ? EncodingStats.EMPTY : EncodingStats.Collector.forRow(row);
         InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie = newTrieWithPartitionMarker();
 
         RegularAndStaticColumns columns;

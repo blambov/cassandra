@@ -182,7 +182,7 @@ public class IteratorFromCursor implements UnfilteredPartitionIterator
 
         public EncodingStats stats()
         {
-            return EncodingStats.NO_STATS;
+            return EncodingStats.NOT_COLLECTED;
         }
 
         public void close()

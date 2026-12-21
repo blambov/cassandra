@@ -34,6 +34,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -43,11 +44,13 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.DeserializationHelper;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIteratorSerializer;
+import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.tries.BasicCursorWalks;
 import org.apache.cassandra.db.tries.BasicCursorWalks.Step;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
@@ -153,31 +156,119 @@ public class PartitionUpdateTrieViewTest
         compare(update, true);
     }
 
-    /// Updates that the factories make without collecting statistics (the b-tree factory gives a partition deletion
-    /// and a single row `EncodingStats.NO_STATS`) can still have deletions, and the view must root a deletion branch
+    /// The deletions in the updates that the factories make directly are in their statistics, and the view roots a
+    /// deletion branch for them.
+    @Test
+    public void testUpdatesMadeByFactory()
+    {
+        List<PartitionUpdate> updates = updatesWithDeletions(metadata, factory);
+        long[] timestamps = { 10, 20, 28 };
+        for (int i = 0; i < updates.size(); ++i)
+        {
+            PartitionUpdate update = updates.get(i);
+            assertEquals(update.toString(), new EncodingStats(timestamps[i], NOW, LivenessInfo.NO_TTL), update.stats());
+            compare(update, true);
+        }
+    }
+
+    /// Updates whose statistics were not collected can still have deletions, and the view must root a deletion branch
     /// for them.
     @Test
     public void testUpdatesWithoutCollectedStats()
     {
         for (PartitionUpdate update : updatesWithoutCollectedStats(metadata, factory))
+        {
+            assertEquals(EncodingStats.NOT_COLLECTED, update.stats());
             compare(update, true);
+        }
     }
 
     /// Once serialized and deserialized (by another node, commit log replay, hints or the batchlog), updates made without
-    /// collecting statistics carry a copy of `EncodingStats.NO_STATS` rather than the constant itself.
+    /// collecting statistics are still ones whose statistics are not known, though no longer with that very object.
     @Test
     public void testDeserializedUpdatesWithoutCollectedStats() throws IOException
     {
         for (PartitionUpdate update : updatesWithoutCollectedStats(metadata, factory))
         {
             PartitionUpdate deserialized = roundTrip(update, factory);
+            assertEquals(EncodingStats.NOT_COLLECTED, deserialized.stats());
             compare(deserialized, true);
         }
     }
 
-    /// A partition deletion, a row deletion and a complex deletion in updates that the factory makes without collecting
-    /// statistics (the b-tree factory gives all of them `EncodingStats.NO_STATS`, the stage 2 factory the first).
+    /// Updates made without collecting statistics, merged as the updates of one partition in a batch are. The merge
+    /// has no more statistics than they do.
+    @Test
+    public void testMergedUpdatesWithoutCollectedStats()
+    {
+        List<PartitionUpdate> updates = updatesWithoutCollectedStats(metadata, factory);
+        for (int i = 0; i < updates.size(); ++i)
+            for (int j = 0; j < updates.size(); ++j)
+                if (i != j)
+                    compare(factory.merge(Arrays.asList(updates.get(i), updates.get(j))), true);
+        PartitionUpdate merged = factory.merge(updates);
+        assertEquals(EncodingStats.NOT_COLLECTED, merged.stats());
+        compare(merged, true);
+    }
+
+    /// An update made without collecting statistics, merged with one whose statistics were collected and say that it
+    /// has no deletions. The merge can have the deletions of the first, so its statistics must not be the ones of the
+    /// second.
+    @Test
+    public void testUpdatesWithoutCollectedStatsMergedWithOnesWith()
+    {
+        List<PartitionUpdate> updates = updatesWithoutCollectedStats(metadata, factory);
+        DecoratedKey key = updates.get(0).partitionKey();
+        RandomPartitionUpdates g = new RandomPartitionUpdates(metadata, factory, new Random(4), true);
+        ColumnMetadata r1 = metadata.getColumn(ByteBufferUtil.bytes("r1"));
+
+        PartitionUpdate.Builder builder = factory.builder(metadata, key, metadata.regularAndStaticColumns(), 1);
+        Row.Builder rb = BTreeRow.sortedBuilder();
+        rb.newRow(g.clustering(1, 4));
+        rb.addCell(BufferCell.live(r1, 40, ByteBufferUtil.bytes(2)));
+        builder.add(rb.build());
+        PartitionUpdate live = builder.build();
+        assertEquals("No deletion or expiration time is expected in " + live.stats(),
+                     LivenessInfo.NO_EXPIRATION_TIME, live.stats().minLocalDeletionTime);
+
+        for (PartitionUpdate update : updates)
+        {
+            compare(factory.merge(Arrays.asList(update, live)), true);
+            compare(factory.merge(Arrays.asList(live, update)), true);
+        }
+        List<PartitionUpdate> all = new ArrayList<>(updates);
+        all.add(1, live);
+        compare(factory.merge(all), true);
+    }
+
+    /// A partition deletion, a row deletion and a complex deletion in updates whose statistics were not collected.
     static List<PartitionUpdate> updatesWithoutCollectedStats(TableMetadata metadata, PartitionUpdate.Factory factory)
+    {
+        List<PartitionUpdate> updates = new ArrayList<>();
+        for (PartitionUpdate update : updatesWithDeletions(metadata, factory))
+        {
+            try (UnfilteredRowIterator iterator = update.unfilteredIterator())
+            {
+                updates.add(factory.fromIterator(new WrappingUnfilteredRowIterator()
+                {
+                    public UnfilteredRowIterator wrapped()
+                    {
+                        return iterator;
+                    }
+
+                    public EncodingStats stats()
+                    {
+                        return EncodingStats.NOT_COLLECTED;
+                    }
+                }));
+            }
+        }
+        return updates;
+    }
+
+    /// A partition deletion, a row deletion and a complex deletion in updates that the factory makes directly, at
+    /// the timestamps 10, 20 and 28.
+    static List<PartitionUpdate> updatesWithDeletions(TableMetadata metadata, PartitionUpdate.Factory factory)
     {
         RandomPartitionUpdates g = new RandomPartitionUpdates(metadata, factory, new Random(4), true);
         DecoratedKey key = g.key(1);

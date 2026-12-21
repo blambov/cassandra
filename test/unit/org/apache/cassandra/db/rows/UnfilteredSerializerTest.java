@@ -111,7 +111,7 @@ public class UnfilteredSerializerTest
 
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            SerializationHeader header = new SerializationHeader(true, md, md.regularAndStaticColumns(), EncodingStats.NO_STATS);
+            SerializationHeader header = new SerializationHeader(true, md, md.regularAndStaticColumns(), EncodingStats.NOT_COLLECTED);
             UnfilteredSerializer.serializer.serialize(writtenRow, new SerializationHelper(header), out, 0, 0);
             try (DataInputBuffer in = new DataInputBuffer(transform.apply(out.buffer()), false))
             {

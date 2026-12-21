@@ -75,7 +75,7 @@ class SSTableSimpleUnsortedWriter extends AbstractSSTableSimpleWriter
     {
         super(directory, metadata, columns);
         this.maxSStableSizeInBytes = maxSSTableSizeInMiB * 1024L * 1024L;
-        this.header = new SerializationHeader(true, metadata.get(), columns, EncodingStats.NO_STATS);
+        this.header = new SerializationHeader(true, metadata.get(), columns, EncodingStats.NOT_COLLECTED);
         this.helper = new SerializationHelper(this.header);
         diskWriter.start();
     }

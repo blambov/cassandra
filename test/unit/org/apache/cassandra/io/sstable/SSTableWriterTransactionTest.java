@@ -78,7 +78,7 @@ public class SSTableWriterTransactionTest extends AbstractTransactionalTest
             this(desc, SSTableTxnWriter.create(cfs, desc, 0, 0, null, false,
                                                new SerializationHeader(true, cfs.metadata(),
                                                                        cfs.metadata().regularAndStaticColumns(),
-                                                                       EncodingStats.NO_STATS)));
+                                                                       EncodingStats.NOT_COLLECTED)));
         }
 
         private TestableBTW(Descriptor desc, SSTableTxnWriter sw)

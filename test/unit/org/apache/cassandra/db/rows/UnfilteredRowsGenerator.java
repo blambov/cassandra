@@ -347,7 +347,7 @@ public class UnfilteredRowsGenerator
                   metadata.regularAndStaticColumns(),
                   Rows.EMPTY_STATIC_ROW,
                   reversed,
-                  EncodingStats.NO_STATS);
+                  EncodingStats.NOT_COLLECTED);
             this.content = content;
         }
 

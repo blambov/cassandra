@@ -342,7 +342,7 @@ public class Dse51PaxosRollbackTest
         Descriptor descriptor = new Descriptor(new File(directory), "system", "paxos",
                                                new SequenceBasedSSTableId(generation++), BigFormat.getInstance());
         SerializationHeader header = new SerializationHeader(true, paxos, paxos.regularAndStaticColumns(),
-                                                             EncodingStats.NO_STATS);
+                                                             EncodingStats.NOT_COLLECTED);
         try (SSTableTxnWriter writer = SSTableTxnWriter.create(TableMetadataRef.forOfflineTools(paxos), descriptor,
                                                                merged.size(), 0, null, false, header,
                                                                Collections.emptyList(), null))

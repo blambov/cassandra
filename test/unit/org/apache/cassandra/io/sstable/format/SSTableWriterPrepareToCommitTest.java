@@ -101,7 +101,7 @@ public class SSTableWriterPrepareToCommitTest extends SSTableWriterTestBase
                    .setSerializationHeader(new SerializationHeader(true,
                                                                    cfs.metadata(),
                                                                    cfs.metadata().regularAndStaticColumns(),
-                                                                   EncodingStats.NO_STATS))
+                                                                   EncodingStats.NOT_COLLECTED))
                    .setSecondaryIndexGroups(cfs.indexManager.listIndexGroups())
                    .setMetadataCollector(new MetadataCollector(cfs.metadata().comparator))
                    .addDefaultComponents(cfs.indexManager.listIndexGroups())

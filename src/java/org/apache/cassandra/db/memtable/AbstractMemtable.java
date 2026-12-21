@@ -102,15 +102,17 @@ public abstract class AbstractMemtable implements Memtable
 
     /**
      * Returns the minTS if one available, otherwise NO_MIN_TIMESTAMP.
-     * 
-     * EncodingStats uses a synthetic epoch TS at 2015. We don't want to leak that (CASSANDRA-18118) so we return NO_MIN_TIMESTAMP instead.
-     * 
+     *
+     * The minimum is the lowest {@link EncodingStats#minTimestamp} of the updates taken: an update that holds no
+     * timestamp adds nothing to it, and one whose stats were not collected makes it {@code Long.MIN_VALUE}.
+     *
      * @return The minTS or NO_MIN_TIMESTAMP if none available
      */
     @Override
     public long getMinTimestamp()
     {
-        return minTimestamp.get() != EncodingStats.NO_STATS.minTimestamp ? minTimestamp.get() : NO_MIN_TIMESTAMP;
+        long min = minTimestamp.get();
+        return min != EncodingStats.EMPTY.minTimestamp ? min : NO_MIN_TIMESTAMP;
     }
 
     @Override
@@ -217,7 +219,7 @@ public abstract class AbstractMemtable implements Memtable
 
     protected static class StatsCollector
     {
-        private final AtomicReference<EncodingStats> stats = new AtomicReference<>(EncodingStats.NO_STATS);
+        private final AtomicReference<EncodingStats> stats = new AtomicReference<>(EncodingStats.EMPTY);
 
         public void update(EncodingStats newStats)
         {

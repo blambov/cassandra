@@ -344,7 +344,7 @@ public abstract class AbstractBTreePartition implements Partition
 
             Row staticRow = rows.staticRow();
             EncodingStats stats = buildEncodingStats ? EncodingStats.Collector.collect(staticRow, BTree.iterator(tree), deletion)
-                                                     : EncodingStats.NO_STATS;
+                                                     : EncodingStats.NOT_COLLECTED;
             return new BTreePartitionData(columns, tree, deletion, staticRow, stats);
         }
     }

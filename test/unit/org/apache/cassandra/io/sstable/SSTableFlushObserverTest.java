@@ -133,7 +133,7 @@ public class SSTableFlushObserverTest
                                                                   .setKeyCount(10)
                                                                   .setTableMetadataRef(TableMetadataRef.forOfflineTools(cfm))
                                                                   .setMetadataCollector(new MetadataCollector(cfm.comparator).sstableLevel(0))
-                                                                  .setSerializationHeader(new SerializationHeader(true, cfm, cfm.regularAndStaticColumns(), EncodingStats.NO_STATS))
+                                                                  .setSerializationHeader(new SerializationHeader(true, cfm, cfm.regularAndStaticColumns(), EncodingStats.NOT_COLLECTED))
                                                                   .setSecondaryIndexGroups(Collections.singleton(indexGroup))
                                                                   .addDefaultComponents(Collections.emptySet());
             assertThat(observer.beginCalled).isFalse();
@@ -220,7 +220,7 @@ public class SSTableFlushObserverTest
                                                                     .setKeyCount(10)
                                                                     .setTableMetadataRef(TableMetadataRef.forOfflineTools(cfm))
                                                                     .setMetadataCollector(new MetadataCollector(cfm.comparator).sstableLevel(0))
-                                                                    .setSerializationHeader(new SerializationHeader(true, cfm, cfm.regularAndStaticColumns(), EncodingStats.NO_STATS))
+                                                                    .setSerializationHeader(new SerializationHeader(true, cfm, cfm.regularAndStaticColumns(), EncodingStats.NOT_COLLECTED))
                                                                     .setSecondaryIndexGroups(List.of(indexGroup1, indexGroup2))
                                                                     .addDefaultComponents(Collections.emptySet())
                                                                     .build(transaction, null)
@@ -251,7 +251,7 @@ public class SSTableFlushObserverTest
                   cfm.regularAndStaticColumns(),
                   BTreeRow.emptyRow(Clustering.STATIC_CLUSTERING),
                   false,
-                  EncodingStats.NO_STATS);
+                  EncodingStats.NOT_COLLECTED);
 
             rows = content.iterator();
         }
