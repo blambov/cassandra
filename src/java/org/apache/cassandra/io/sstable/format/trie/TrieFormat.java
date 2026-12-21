@@ -210,6 +210,20 @@ public class TrieFormat extends AbstractSSTableFormat<TrieTableReader, TrieTable
     }
 
     @Override
+    public boolean supportsCursorCompaction()
+    {
+        // The cursors read a data file that is made of rows.
+        return false;
+    }
+
+    @Override
+    public boolean supportsStreaming()
+    {
+        // What is sent of an sstable is sections of its data file, for the receiver to read as partitions.
+        return false;
+    }
+
+    @Override
     public IScrubber getScrubber(ColumnFamilyStore cfs, LifecycleTransaction transaction, OutputHandler outputHandler, IScrubber.Options options)
     {
         throw new UnsupportedOperationException("Scrubbing is not supported for trie sstables");

@@ -218,6 +218,18 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     }
 
     @Override
+    public boolean supportsCursorCompaction()
+    {
+        return true;
+    }
+
+    @Override
+    public boolean supportsStreaming()
+    {
+        return true;
+    }
+
+    @Override
     public IScrubber getScrubber(ColumnFamilyStore cfs, LifecycleTransaction transaction, OutputHandler outputHandler, IScrubber.Options options)
     {
         Preconditions.checkArgument(cfs.metadata().equals(transaction.onlyOne().metadata()), "SSTable metadata does not match current definition");

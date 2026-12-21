@@ -29,7 +29,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.trie.TrieFormat;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.streaming.OutgoingStream;
@@ -64,9 +63,9 @@ public class CassandraOutgoingFile implements OutgoingStream
         this.sections = sections;
 
         SSTableReader sstable = ref.get();
-        // What is sent of an sstable is sections of its data file, for the receiver to read as partitions.
-        if (TrieFormat.is(sstable.descriptor.getFormat()))
-            throw new UnsupportedOperationException("Streaming is not supported for trie sstables: " + sstable.descriptor);
+        if (!sstable.descriptor.getFormat().supportsStreaming())
+            throw new UnsupportedOperationException("Streaming is not supported for sstables of the " + sstable.descriptor.getFormat().name() +
+                                                    " format: " + sstable.descriptor);
 
         this.filename = sstable.getFilename();
         this.shouldStreamEntireSSTable = computeShouldStreamEntireSSTables();

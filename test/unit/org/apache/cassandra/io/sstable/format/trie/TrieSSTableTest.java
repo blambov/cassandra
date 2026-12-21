@@ -148,6 +148,20 @@ public class TrieSSTableTest extends CQLTester
         DatabaseDescriptor.setSelectedSSTableFormat(selected);
     }
 
+    /// What reads data files directly as rows asks the formats whether it can be used with their sstables.
+    @Test
+    public void testFormatCapabilities()
+    {
+        Map<String, SSTableFormat<?, ?>> formats = DatabaseDescriptor.getSSTableFormats();
+        assertEquals(3, formats.size());
+        for (SSTableFormat<?, ?> format : formats.values())
+        {
+            boolean dataFileOfRows = !TrieFormat.is(format);
+            assertEquals(format.name(), dataFileOfRows, format.supportsCursorCompaction());
+            assertEquals(format.name(), dataFileOfRows, format.supportsStreaming());
+        }
+    }
+
     @Before
     public void selectTrieFormat()
     {
