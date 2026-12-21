@@ -60,7 +60,8 @@ Because expiration should be very rare for data in memtables, we don't expect th
 kind of tombstones to become a problem. The trie representation of data does have a place for deleted cells in the
 deletion branch, as point deletions at the cell's path (see `TrieTombstoneMarker.cellDeletion`), and this is where
 they are to be put when content is written out (see `PartitionUpdateTrieView.of(update, nowInSeconds)`) so that
-walks over live data do not have to step over them. The memtable cannot hold such deletions.
+walks over live data do not have to step over them. The memtable does not move cells there itself, but can take and
+hold deleted cells that are given to it in that form (see [TrieTombstoneMarker](#trietombstonemarker)).
 
 ### Complex column
 
@@ -73,12 +74,13 @@ a special `COMPLEX_COLUMN_MARKER`, a singleton object that contains no data.
 Complex columns can be deleted as a whole (i.e. have the so-called "complex deletion"). We store complex
 deletions as a deleted branch at the root of the complex column. Note that a complex column can be
 in the live path, in both, but also in the deletion path only, if it has been deleted and no newer value
-has been added.
+has been added, or if all it has are deleted cells that are stored as deletions.
 
 To be able to recognize a complex column in the deletion path, its root there is marked with a column level
 marker (`Level COLUMN`), a `TrieTombstoneMarker` that has no effect other than as metadata to mark a level. It is
-the deletion branch's counterpart of `COMPLEX_COLUMN_MARKER`, and is combined with the boundaries of the complex
-deletion, as in the example below.
+the deletion branch's counterpart of `COMPLEX_COLUMN_MARKER`, and is present whenever the column has anything in
+the deletion branch: usually combined with the boundaries of the complex deletion, as in the example below, but also
+on its own if the column has no complex deletion and only has deleted cells.
 
 The class `TrieBackedComplexColumn` implements the mapping between a trie branch and the legacy complex
 column concept. These complex columns cannot be constructed on their own and are always taken from larger
@@ -571,7 +573,10 @@ a tombstone boundary that starts a column deletion with timestamp 345 at the roo
 The marker form is one of:
 - `00`: a boundary between the left and the right deletion,
 - `01`: a boundary that is also a row level marker,
-- `02`: a boundary that is also a column level marker.
+- `02`: a boundary that is also a column level marker,
+- `03`: a deleted cell that is stored as a deletion. Such a marker has the same deletion on both of its sides (the
+  one that encloses the cell), which is stored as the right one. The left one stores the deletion time of the cell,
+  with the `CELL` kind.
 
 Level markers that are not combined with a boundary take no cell: they are stored as special values.
 

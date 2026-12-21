@@ -107,6 +107,11 @@ public class TriePartitionUpdater
     {
         if (!marker.isBoundary())
             return 0;
+        // A deleted cell that is stored as a deletion counts for its own deletion time. The deletion on its sides is
+        // one that encloses it, and is counted where it starts.
+        TrieTombstoneMarker.Covering cellDeletion = marker.cellDeletion();
+        if (cellDeletion != null)
+            return cellDeletion.dataSize();
         // We will only count one of the sides.
         TrieTombstoneMarker.Covering rightSide = marker.rightDeletion();
         if (rightSide == null)

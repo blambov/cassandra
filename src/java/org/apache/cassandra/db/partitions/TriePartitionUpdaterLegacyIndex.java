@@ -71,6 +71,10 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     /// the previous and current liveness data for the marker update to process.
     private LivenessInfo deletedRowExistingLiveness;
     private LivenessInfo deletedRowUpdatedLiveness;
+    /// Set when [#applyCell] is called for a position where the update has a deleted cell that is stored as a deletion
+    /// (see [TrieTombstoneMarker#cellDeletion]), which happens if there is an existing cell in that position. The
+    /// deletion itself is given to us right after, and must not make us report the cell a second time.
+    private boolean deletedCellProcessed;
 
     public TriePartitionUpdaterLegacyIndex(TrieMemtable.MemtableShard owner,
                                            InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> data,
@@ -96,6 +100,11 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
         TrieTombstoneMarker merged = super.mergeMarkers(existing, update, onReturnPath);
         if (onReturnPath)
             return merged; // only process one side of row or column deletions
+        if (update.cellDeletion() != null)
+        {
+            processDeletedCell(existing, merged);
+            return merged;
+        }
         if (merged == null)
             return null; // Note: Row markers always survive deletions and this path will never be reached for them.
 
@@ -137,6 +146,28 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
         currentColumns = metadata.regularAndStaticColumns().columns(clustering == Clustering.STATIC_CLUSTERING);
     }
 
+    /// Process a deleted cell that the update has stored as a deletion. The indexer is told the same as if the cell
+    /// had come as a tombstone in the live branch. If there is an existing cell in its position, this has already
+    /// been done by [#applyCell]. Otherwise we report the tombstone here, unless an existing deletion shadows it, or
+    /// an existing deleted cell in its position supersedes it.
+    ///
+    /// Existing deleted cells that are stored as deletions are never reported as the existing cells of a row (here
+    /// when one is replaced by a newer deleted cell, in `applyCell` when a cell replaces it, or when a deletion that
+    /// covers it removes it): they are not live data, and a row that only has them does not exist as far as the
+    /// indexer is told.
+    private void processDeletedCell(TrieTombstoneMarker existing, TrieTombstoneMarker merged)
+    {
+        boolean processed = deletedCellProcessed;
+        deletedCellProcessed = false;
+        Covering cellDeletion = merged != null ? merged.cellDeletion() : null;
+        Covering existingCellDeletion = existing != null ? existing.cellDeletion() : null;
+        if (processed || cellDeletion == null || cellDeletion.equals(existingCellDeletion))
+            return;
+
+        byte[] cellPath = mutator.getCurrentKeyBytes(currentRowDepth);
+        indexer.onCellUpdate(null, TrieBackedRow.cellFromCellOrDeletedCell(cellDeletion, cellPath, cellPath.length, currentColumns));
+    }
+
     private static boolean startsDeletedRow(TrieTombstoneMarker marker)
     {
         return marker != null && marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW);
@@ -173,8 +204,8 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
             return;
         }
         // For range tombstones, we should only report when they start and stop. This means ignoring all switches
-        // that include a lower-level change, as well as the markers of complex columns that introduce no complex
-        // deletion (which can remain when a deletion that covers the column supersedes the column's).
+        // that include a lower-level change, as well as the markers of complex columns that have no complex deletion
+        // (which are there for the deleted cells of the column).
         if (leftKind == TrieTombstoneMarker.Kind.COLUMN || update.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN))
             return;
 
@@ -260,6 +291,10 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     CellData<?, ?> applyCell(@Nullable TrieCellData existing, Covering existingDeletion, CellData<?, ?> update, Covering updatedDeletion)
     {
         CellData<?, ?> mergedCellData = super.applyCell(existing, existingDeletion, update, updatedDeletion);
+        // The update can have a deleted cell stored as a deletion in this position.
+        boolean updateHasDeletedCell = updatedDeletion != null && updatedDeletion.deletionKind() == TrieTombstoneMarker.Kind.CELL;
+        if (updateHasDeletedCell)
+            deletedCellProcessed = true;
         if (mergedCellData == existing)
             return mergedCellData; // nothing changes, e.g. an incoming deletion older than the cell, or an incoming
                                    // cell deleted by an existing deletion
@@ -276,6 +311,10 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
         {
             assert existing != null;
             existingAsCell = TrieBackedRow.cellFromCellData(existing, cellPath, cellPath.length, currentColumns);
+            // A cell that is replaced by a deleted cell, rather than removed by a deletion that covers it: report the
+            // tombstone that the deleted cell stands for, as we do when it comes as a cell.
+            if (updateHasDeletedCell)
+                mergedAsCell = TrieBackedRow.deletedCell(existingAsCell.column(), existingAsCell.path(), updatedDeletion);
         }
         indexer.onCellUpdate(existingAsCell, mergedAsCell);
 
