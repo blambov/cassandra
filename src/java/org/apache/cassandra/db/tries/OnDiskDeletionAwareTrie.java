@@ -79,6 +79,20 @@ implements DeletionAwareTrie<T, D>
         return rebuffererFactory.fileLength();
     }
 
+    /// Open a trie that is in a file, or in whatever else the given factory makes readers for, written with the
+    /// given order of children. `root` is the position the trie's root node ends at, as
+    /// [OnDiskDeletionAwareTrieWriter#write] returns it. The source must remain open for as long as cursors of the
+    /// result are in use.
+    public static <T, D extends RangeState<D>> OnDiskDeletionAwareTrie<T, D> open(RebuffererFactory source,
+                                                                                  OnDiskCursor.DataDeserializer<T> contentDeserializer,
+                                                                                  OnDiskCursor.DataDeserializer<D> deletionDeserializer,
+                                                                                  ByteComparable.Version version,
+                                                                                  OnDiskCursor.ChildOrder childOrder,
+                                                                                  long root)
+    {
+        return new OnDiskDeletionAwareTrie<>(source, contentDeserializer, deletionDeserializer, version, childOrder, root);
+    }
+
     /// Open a trie that is already fully in memory — a commit-log record or a message payload —
     /// rather than a file. The buffer must outlive every cursor taken from the result.
     ///

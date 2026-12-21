@@ -109,6 +109,14 @@ public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TrieP
         return v;
     }
 
+    /// Releases what the iterator holds, for when it is abandoned before it is exhausted: an iterator over a
+    /// file-backed trie holds a buffer until its cursor is closed. The tail tries handed out before this remain usable
+    /// (see [Cursor#close]). An exhausted iterator has already released everything, and closing it does nothing.
+    public void close()
+    {
+        cursor.close();
+    }
+
     void skipPreparedNextIf(Predicate<V> shouldSkipPreparedNext)
     {
         if (gotNext && next != null && shouldSkipPreparedNext.test(next))

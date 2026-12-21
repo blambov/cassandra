@@ -87,6 +87,20 @@ public class DataComponent
     }
 
     /**
+     * A writer of a data file that is not compressed whatever the parameters of its table are, with the checksum
+     * and digest components of an uncompressed data file.
+     */
+    public static SequentialWriter buildUncompressedWriter(Descriptor descriptor, SequentialWriterOption options)
+    {
+        DseCompatibilityConfig.checkToolSSTableOutput();
+        return new ChecksummedSequentialWriter(descriptor.fileFor(Components.DATA),
+                                               descriptor.fileFor(Components.CRC),
+                                               descriptor.fileFor(digestComponent),
+                                               checksumType,
+                                               options);
+    }
+
+    /**
      * Given an OpType, determine the correct Compression Parameters
      *
      * @return {@link CompressionParams}
