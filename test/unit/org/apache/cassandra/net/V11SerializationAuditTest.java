@@ -1018,7 +1018,7 @@ public class V11SerializationAuditTest extends CQLTester
         // refused
         SerializationHelper helper = new SerializationHelper(new SerializationHeader(false, metadata,
                                                                                      metadata.regularAndStaticColumns(),
-                                                                                     EncodingStats.NO_STATS));
+                                                                                     EncodingStats.NOT_COLLECTED));
         DeletionTime withinCap = DeletionTime.build(1000, CellData.MAX_DELETION_TIME_2038_LEGACY_CAP);
         DeletionTime beyondCap = DeletionTime.build(2000, past2038);
         ByteBuffer[] boundaryValues = { three };

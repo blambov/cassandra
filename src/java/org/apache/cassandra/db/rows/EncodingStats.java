@@ -35,25 +35,33 @@ import org.apache.cassandra.utils.ObjectSizes;
  * the {@code minTimestamp}, {@code minLocalDeletionTime} and {@code minTTL} stats are used to
  * delta-encode those information for the sake of vint encoding.
  * <p>
+ * Each of the three is a lower bound of the values of its kind in the content of the source. The highest value of its
+ * type says that the content has no value of that kind, and the lowest that nothing is known about them. So
+ * {@link #EMPTY}, the stats of something without content, holds the highest value of each, and {@link #NOT_COLLECTED},
+ * the stats of content whose values were not collected, the lowest. Merging takes the lower of each value
+ * ({@link #mergeWith}, {@link #merge}), so {@link #EMPTY} adds nothing to a merge and {@link #NOT_COLLECTED} takes it
+ * over without either having to be recognised.
+ * <p>
  * Note that due to their use, those stats can suffer to be somewhat inaccurate (the more incurrate
  * they are, the less effective the storage will be, but provided the stats are not completly wacky,
  * this shouldn't have too huge an impact on performance) and in fact they will not always be
  * accurate for reasons explained in {@link SerializationHeader#make}.
  * <p>
  * {@code minTimestamp} is relied on beyond the encoding, though: it is at or below every timestamp of
- * the content (liveness, cells, complex, row, range and partition deletions), or is {@link #TIMESTAMP_EPOCH},
- * meaning unknown. It may be loose, but never above. The memtable's minimum timestamp is merged from the
- * stats of each update it takes, and compaction uses it to decide which tombstones it may purge; and
- * {@code TriePartitionUpdateSerializer} reads in place an update of a column dropped and added again when
- * the bound is above the drop. {@link #merge} gives {@link #NO_STATS} when the statistics of any of its inputs were
- * not collected, i.e. are that object. Other than that, it and {@link #mergeWith} treat {@link #TIMESTAMP_EPOCH} as
- * absent, so a merge over-states the bound when one side is unknown (for {@link #mergeWith}, also when it is
- * {@link #NO_STATS}) or has content exactly at that value.
+ * the content (liveness, cells, complex, row, range and partition deletions). It may be loose, but never above. The
+ * memtable's minimum timestamp is merged from the stats of each update it takes, and compaction uses it to decide
+ * which tombstones it may purge; and {@code TriePartitionUpdateSerializer} reads in place an update of a column
+ * dropped and added again when the bound is above the drop. {@code minLocalDeletionTime} tells whether the content
+ * may hold something deleted or expired: only if it is not above the current time.
+ * <p>
+ * The encoding itself is relative to {@link #timestampBase}, {@link #localDeletionTimeBase} and {@link #ttlBase},
+ * which are also what is serialized: the bound, or a fixed epoch where the bound cannot serve. The epochs are not
+ * used for anything else.
  */
 public class EncodingStats implements IMeasurableMemory
 {
-    // Default values for the timestamp, deletion time and ttl. We use this both for NO_STATS, but also to serialize
-    // an EncodingStats. Basically, we encode the diff of each value of to these epoch, which give values with better vint encoding.
+    // The values the encoding is relative to when a bound cannot serve, also the ones an EncodingStats is serialized
+    // relative to. Basically, we encode the diff of each value of to these epoch, which give values with better vint encoding.
     public static final long TIMESTAMP_EPOCH;
     private static final int DELETION_TIME_EPOCH;
     private static final int TTL_EPOCH = 0;
@@ -75,37 +83,87 @@ public class EncodingStats implements IMeasurableMemory
         DELETION_TIME_EPOCH = (int)(c.getTimeInMillis() / 1000); // local deletion times are in seconds
     }
 
-    // We should use this sparingly obviously
-    public static final EncodingStats NO_STATS = new EncodingStats(TIMESTAMP_EPOCH, DELETION_TIME_EPOCH, TTL_EPOCH);
-    public static final long HEAP_SIZE = ObjectSizes.measure(NO_STATS);
+    /**
+     * The stats of something that has no content: there is nothing to bound. This is also what stats that are
+     * accumulated start from (e.g. the ones of a memtable).
+     */
+    public static final EncodingStats EMPTY = new EncodingStats(Long.MAX_VALUE, Long.MAX_VALUE, Integer.MAX_VALUE);
+
+    /**
+     * Stats that were not collected: the content may hold any timestamp, local deletion time and TTL. We should use
+     * this sparingly obviously: whatever takes such content in can no longer tell what it holds.
+     */
+    public static final EncodingStats NOT_COLLECTED = new EncodingStats(Long.MIN_VALUE, Long.MIN_VALUE, Integer.MIN_VALUE);
+
+    public static final long HEAP_SIZE = ObjectSizes.measure(EMPTY);
 
     public static final Serializer serializer = new Serializer();
 
+    /**
+     * At or below every timestamp of the content: {@code Long.MAX_VALUE} if it has none, {@code Long.MIN_VALUE}
+     * ({@link LivenessInfo#NO_TIMESTAMP}, which no content can have) if they are not known.
+     */
     public final long minTimestamp;
+
+    /**
+     * At or below the local deletion time of everything deleted or expiring in the content: {@code Long.MAX_VALUE}
+     * ({@link Cell#NO_DELETION_TIME}) if there is no such thing, {@code Long.MIN_VALUE} if they are not known.
+     */
     public final long minLocalDeletionTime;
+
+    /**
+     * At or below every TTL of the content: {@code Integer.MAX_VALUE} if nothing in it expires,
+     * {@code Integer.MIN_VALUE} if they are not known. Only the encoding uses it.
+     */
     public final int minTTL;
 
+    /**
+     * @param minTimestamp see {@link #minTimestamp}
+     * @param minLocalDeletionTime see {@link #minLocalDeletionTime}
+     * @param minTTL see {@link #minTTL}; {@link LivenessInfo#NO_TTL} is also taken to say that there is nothing to
+     *               bound, because it is the minimum a source reports when it counts in what does not expire (e.g.
+     *               the metadata of an sstable)
+     */
     public EncodingStats(long minTimestamp,
                          long minLocalDeletionTime,
                          int minTTL)
     {
-        // Note that, beyond the lower bound the class javadoc requires of minTimestamp, the exact value of those don't
-        // impact correctness, just the efficiency of the encoding. So when we get a value for timestamp (resp.
-        // minLocalDeletionTime) that means 'no object had a timestamp' (resp. 'a local deletion time'), then what value
-        // we store for minTimestamp (resp. minLocalDeletionTime) doesn't matter, and it's thus more efficient to use
-        // our EPOCH numbers, since it will result in a guaranteed 1 byte encoding.
-
-        this.minTimestamp = minTimestamp == LivenessInfo.NO_TIMESTAMP ? TIMESTAMP_EPOCH : minTimestamp;
-        this.minLocalDeletionTime = minLocalDeletionTime == LivenessInfo.NO_EXPIRATION_TIME ? DELETION_TIME_EPOCH : minLocalDeletionTime;
-        this.minTTL = minTTL;
+        this.minTimestamp = minTimestamp;
+        this.minLocalDeletionTime = minLocalDeletionTime;
+        this.minTTL = minTTL == LivenessInfo.NO_TTL ? Integer.MAX_VALUE : minTTL;
     }
 
     /**
-     * Get the minimum local deletion time, adjusting the DELETION_TIME_EPOCH back to its NO_EXPIRATION_TIME meaning.
+     * The value timestamps are encoded relative to: the bound, or the epoch if it is not known. Note that, beyond
+     * the lower bound the class javadoc requires of minTimestamp, the exact value of those don't impact correctness,
+     * just the efficiency of the encoding, as long as what reads uses the value that what wrote did.
+     * <p>
+     * A bound of {@code Long.MAX_VALUE} is left as it is, although it also stands for content without timestamps:
+     * it is what content written only at that timestamp has, and such a base is already in sstables and on the wire.
      */
-    public long getMinLocalDeletionTime()
+    public long timestampBase()
     {
-        return minLocalDeletionTime == DELETION_TIME_EPOCH ? LivenessInfo.NO_EXPIRATION_TIME : minLocalDeletionTime;
+        return minTimestamp == Long.MIN_VALUE ? TIMESTAMP_EPOCH : minTimestamp;
+    }
+
+    /**
+     * The value local deletion times are encoded relative to: the bound, or the epoch if it is not known or there is
+     * nothing to bound. In the latter cases what value we use doesn't matter, and it's thus more efficient to use our
+     * EPOCH numbers, since it will result in a guaranteed 1 byte encoding.
+     */
+    public long localDeletionTimeBase()
+    {
+        return minLocalDeletionTime == Long.MAX_VALUE || minLocalDeletionTime == Long.MIN_VALUE ? DELETION_TIME_EPOCH
+                                                                                                 : minLocalDeletionTime;
+    }
+
+    /**
+     * The value TTLs are encoded relative to: the bound, or the epoch (no TTL) if it is not known or there is nothing
+     * to bound.
+     */
+    public int ttlBase()
+    {
+        return minTTL == Integer.MAX_VALUE || minTTL == Integer.MIN_VALUE ? TTL_EPOCH : minTTL;
     }
 
     /**
@@ -113,77 +171,47 @@ public class EncodingStats implements IMeasurableMemory
      * <p>
      * The comments of {@link SerializationHeader#make} applies here too, i.e. the result of
      * merging will be not totally accurate but we can live with that.
-     * <p>
-     * Unlike {@link #merge}, this takes {@link #NO_STATS} as having nothing to add to the other side, because that
-     * is what the statistics that are accumulated with this method start from (e.g. the ones of a memtable). Merging
-     * it with itself gives that very object.
      */
     public EncodingStats mergeWith(EncodingStats that)
     {
-        if (that == NO_STATS)
+        long minTimestamp = Math.min(this.minTimestamp, that.minTimestamp);
+        long minLocalDeletionTime = Math.min(this.minLocalDeletionTime, that.minLocalDeletionTime);
+        int minTTL = Math.min(this.minTTL, that.minTTL);
+
+        // this is done for every update a memtable takes, most of which change nothing
+        if (this.holds(minTimestamp, minLocalDeletionTime, minTTL))
             return this;
-        if (this == NO_STATS)
+        if (that.holds(minTimestamp, minLocalDeletionTime, minTTL))
             return that;
-
-        return new EncodingStats(mergeMinTimestamp(this.minTimestamp, that),
-                                 mergeMinLocalDeletionTime(this.minLocalDeletionTime, that),
-                                 mergeMinTTL(this.minTTL, that));
+        return new EncodingStats(minTimestamp, minLocalDeletionTime, minTTL);
     }
 
-    public static long mergeMinTimestamp(long minTimestamp, EncodingStats stats)
+    private boolean holds(long minTimestamp, long minLocalDeletionTime, int minTTL)
     {
-        return minTimestamp == TIMESTAMP_EPOCH
-               ? stats.minTimestamp
-               : (stats.minTimestamp == TIMESTAMP_EPOCH
-                  ? minTimestamp
-                  : Math.min(minTimestamp, stats.minTimestamp));
-    }
-
-    public static long mergeMinLocalDeletionTime(long minLocalDeletionTime, EncodingStats stats)
-    {
-        return minLocalDeletionTime == DELETION_TIME_EPOCH
-               ? stats.minLocalDeletionTime
-               : (stats.minLocalDeletionTime == DELETION_TIME_EPOCH
-                  ? minLocalDeletionTime
-                  : Math.min(minLocalDeletionTime, stats.minLocalDeletionTime));
-    }
-
-    public static int mergeMinTTL(int minTTL, EncodingStats stats)
-    {
-        return minTTL == TTL_EPOCH
-               ? stats.minTTL
-               : (stats.minTTL == TTL_EPOCH
-                  ? minTTL
-                  : Math.min(minTTL, stats.minTTL));
+        return this.minTimestamp == minTimestamp
+               && this.minLocalDeletionTime == minLocalDeletionTime
+               && this.minTTL == minTTL;
     }
 
     /**
      * Merge one or more EncodingStats, that are lazily materialized from some list of arbitrary type by the provided function
-     * <p>
-     * When any of them is {@link #NO_STATS}, the result is that very object. Content whose statistics were not
-     * collected reports that object, and is recognised by it (see {@code PartitionUpdateTrieView}): if the statistics
-     * of one of the sources are not known, neither are the ones of the merge, whatever the others say.
      */
     public static <V, F extends Function<V, EncodingStats>> EncodingStats merge(List<V> values, F function)
     {
         if (values.size() == 1)
             return function.apply(values.get(0));
 
-        Collector collector = new Collector();
+        long minTimestamp = Long.MAX_VALUE;
+        long minLocalDeletionTime = Long.MAX_VALUE;
+        int minTTL = Integer.MAX_VALUE;
         for (int i=0, isize=values.size(); i<isize; i++)
         {
-            V v = values.get(i);
-            EncodingStats stats = function.apply(v);
-            if (stats == NO_STATS)
-                return NO_STATS;
-            if (stats.minTimestamp != TIMESTAMP_EPOCH)
-                collector.updateTimestamp(stats.minTimestamp);
-            if(stats.minLocalDeletionTime != DELETION_TIME_EPOCH)
-                collector.updateLocalDeletionTime(stats.minLocalDeletionTime);
-            if(stats.minTTL != TTL_EPOCH)
-                collector.updateTTL(stats.minTTL);
+            EncodingStats stats = function.apply(values.get(i));
+            minTimestamp = Math.min(minTimestamp, stats.minTimestamp);
+            minLocalDeletionTime = Math.min(minLocalDeletionTime, stats.minLocalDeletionTime);
+            minTTL = Math.min(minTTL, stats.minTTL);
         }
-        return collector.get();
+        return new EncodingStats(minTimestamp, minLocalDeletionTime, minTTL);
     }
 
     @Override
@@ -207,7 +235,7 @@ public class EncodingStats implements IMeasurableMemory
 
     public long unsharedHeapSize()
     {
-        if (this == NO_STATS)
+        if (this == EMPTY || this == NOT_COLLECTED)
             return 0;
         return HEAP_SIZE;
     }
@@ -220,13 +248,8 @@ public class EncodingStats implements IMeasurableMemory
 
     public static class Collector implements PartitionStatisticsCollector
     {
-        private boolean isTimestampSet;
         private long minTimestamp = Long.MAX_VALUE;
-
-        private boolean isDelTimeSet;
         private long minDeletionTime = Long.MAX_VALUE;
-
-        private boolean isTTLSet;
         private int minTTL = Integer.MAX_VALUE;
 
         public void update(LivenessInfo info)
@@ -274,19 +297,16 @@ public class EncodingStats implements IMeasurableMemory
 
         public void updateTimestamp(long timestamp)
         {
-            isTimestampSet = true;
             minTimestamp = Math.min(minTimestamp, timestamp);
         }
 
         public void updateLocalDeletionTime(long deletionTime)
         {
-            isDelTimeSet = true;
             minDeletionTime = Math.min(minDeletionTime, deletionTime);
         }
 
         public void updateTTL(int ttl)
         {
-            isTTLSet = true;
             minTTL = Math.min(minTTL, ttl);
         }
 
@@ -301,9 +321,7 @@ public class EncodingStats implements IMeasurableMemory
 
         public EncodingStats get()
         {
-            return new EncodingStats(isTimestampSet ? minTimestamp : TIMESTAMP_EPOCH,
-                                     isDelTimeSet ? minDeletionTime : DELETION_TIME_EPOCH,
-                                     isTTLSet ? minTTL : TTL_EPOCH);
+            return new EncodingStats(minTimestamp, minDeletionTime, minTTL);
         }
 
         public static EncodingStats collect(Row staticRow, Iterator<Row> rows, DeletionInfo deletionInfo)
@@ -329,28 +347,35 @@ public class EncodingStats implements IMeasurableMemory
     {
         public void serialize(EncodingStats stats, DataOutputPlus out) throws IOException
         {
-            out.writeUnsignedVInt(stats.minTimestamp - TIMESTAMP_EPOCH);
-            out.writeUnsignedVInt32((int)(stats.minLocalDeletionTime - DELETION_TIME_EPOCH));
-            out.writeUnsignedVInt32(stats.minTTL - TTL_EPOCH);
+            out.writeUnsignedVInt(stats.timestampBase() - TIMESTAMP_EPOCH);
+            out.writeUnsignedVInt32((int)(stats.localDeletionTimeBase() - DELETION_TIME_EPOCH));
+            out.writeUnsignedVInt32(stats.ttlBase() - TTL_EPOCH);
         }
 
         public int serializedSize(EncodingStats stats)
         {
-            return TypeSizes.sizeofUnsignedVInt(stats.minTimestamp - TIMESTAMP_EPOCH)
-                   + TypeSizes.sizeofUnsignedVInt(stats.minLocalDeletionTime - DELETION_TIME_EPOCH)
-                   + TypeSizes.sizeofUnsignedVInt(stats.minTTL - TTL_EPOCH);
+            return TypeSizes.sizeofUnsignedVInt(stats.timestampBase() - TIMESTAMP_EPOCH)
+                   + TypeSizes.sizeofUnsignedVInt(stats.localDeletionTimeBase() - DELETION_TIME_EPOCH)
+                   + TypeSizes.sizeofUnsignedVInt(stats.ttlBase() - TTL_EPOCH);
         }
 
+        /**
+         * Gives stats that are encoded relative to the values that were written. Where one of those is an epoch, what
+         * stood behind it was not written. Three epochs are what stats that were not collected are written as, and
+         * are read as that. Otherwise the stats were collected, and an epoch stands for a timestamp that is not known,
+         * and for the absence of anything with a local deletion time or a TTL.
+         */
         public EncodingStats deserialize(DataInputPlus in) throws IOException
         {
-            long minTimestamp = in.readUnsignedVInt() + TIMESTAMP_EPOCH;
-            long minLocalDeletionTime = in.readUnsignedVInt32() + DELETION_TIME_EPOCH;
-            int minTTL = in.readUnsignedVInt32() + TTL_EPOCH;
-            return minTimestamp == NO_STATS.minTimestamp &&
-                   minLocalDeletionTime == NO_STATS.minLocalDeletionTime &&
-                   minTTL == NO_STATS.minTTL
-                   ? NO_STATS
-                   : new EncodingStats(minTimestamp, minLocalDeletionTime, minTTL);
+            long timestampBase = in.readUnsignedVInt() + TIMESTAMP_EPOCH;
+            long localDeletionTimeBase = in.readUnsignedVInt32() + DELETION_TIME_EPOCH;
+            int ttlBase = in.readUnsignedVInt32() + TTL_EPOCH;
+            if (timestampBase == TIMESTAMP_EPOCH && localDeletionTimeBase == DELETION_TIME_EPOCH && ttlBase == TTL_EPOCH)
+                return NOT_COLLECTED;
+
+            return new EncodingStats(timestampBase == TIMESTAMP_EPOCH ? Long.MIN_VALUE : timestampBase,
+                                     localDeletionTimeBase == DELETION_TIME_EPOCH ? Long.MAX_VALUE : localDeletionTimeBase,
+                                     ttlBase == TTL_EPOCH ? Integer.MAX_VALUE : ttlBase);
         }
     }
 }

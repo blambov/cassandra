@@ -521,8 +521,9 @@ public class TrieMemtable extends AbstractShardedMemtable
     }
 
     /// Returns the minimum timestamp if one available, otherwise `NO_MIN_TIMESTAMP`.
-    /// [EncodingStats] uses a synthetic epoch TS at 2015. We don't want to leak that (CASSANDRA-18118) so we return
-    /// `NO_MIN_TIMESTAMP` instead.
+    ///
+    /// The minimum is the lowest [EncodingStats#minTimestamp] of the updates taken: an update that holds no
+    /// timestamp adds nothing to it, and one whose stats were not collected makes it `Long.MIN_VALUE`.
     ///
     /// @return The minTS or `NO_MIN_TIMESTAMP` if none available
     @Override
@@ -530,8 +531,8 @@ public class TrieMemtable extends AbstractShardedMemtable
     {
         long min = Long.MAX_VALUE;
         for (MemtableShard shard : shards)
-            min =  EncodingStats.mergeMinTimestamp(min, shard.stats);
-        return min != EncodingStats.NO_STATS.minTimestamp ? min : NO_MIN_TIMESTAMP;
+            min = Math.min(min, shard.stats.minTimestamp);
+        return min != EncodingStats.EMPTY.minTimestamp ? min : NO_MIN_TIMESTAMP;
     }
 
     @Override
@@ -539,7 +540,7 @@ public class TrieMemtable extends AbstractShardedMemtable
     {
         long min = Long.MAX_VALUE;
         for (MemtableShard shard : shards)
-            min =  EncodingStats.mergeMinLocalDeletionTime(min, shard.stats);
+            min = Math.min(min, shard.stats.minLocalDeletionTime);
         return min;
     }
 
@@ -906,7 +907,7 @@ public class TrieMemtable extends AbstractShardedMemtable
             this.data = InMemoryDeletionAwareTrie.longLived(TrieBackedPartition.BYTE_COMPARABLE_VERSION, BUFFER_TYPE, opOrder,
                                                             new TrieSerializer(cellDataBufferManager, this));
             this.columns = RegularAndStaticColumns.NONE;
-            this.stats = EncodingStats.NO_STATS;
+            this.stats = EncodingStats.EMPTY;
             this.metrics = metrics;
         }
 

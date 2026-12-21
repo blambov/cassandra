@@ -106,7 +106,7 @@ public abstract class AbstractSSTableBench
 
         return format.getWriterFactory().builder(desc)
                      .setTableMetadataRef(table.metadata)
-                     .setSerializationHeader(new SerializationHeader(true, table.metadata(), table.metadata().regularAndStaticColumns(), EncodingStats.NO_STATS))
+                     .setSerializationHeader(new SerializationHeader(true, table.metadata(), table.metadata().regularAndStaticColumns(), EncodingStats.NOT_COLLECTED))
                      .setSecondaryIndexGroups(table.indexManager.listIndexGroups())
                      .addDefaultComponents(table.indexManager.listIndexGroups())
                      .setMetadataCollector(new MetadataCollector(table.metadata().comparator))

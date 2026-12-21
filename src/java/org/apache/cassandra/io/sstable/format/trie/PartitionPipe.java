@@ -41,7 +41,7 @@ import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 /// This lets everything that is appended to an sstable writer be presented as one source to something that walks its
 /// source from start to end, as the writer of an on-disk trie does (see [TrieTableWriter]).
 ///
-/// The partitions that come out have no statistics ([EncodingStats#NO_STATS]): what a partition holds is not known
+/// The partitions that come out have no statistics ([EncodingStats#NOT_COLLECTED]): what a partition holds is not known
 /// when it starts. The rows and markers are the objects that were pushed, so they must remain valid until the reader
 /// is done with them, which can be after the next ones have been pushed.
 ///
@@ -256,7 +256,7 @@ final class PartitionPipe implements UnfilteredPartitionIterator
                   PartitionPipe.this.columns,
                   staticRow,
                   false,
-                  EncodingStats.NO_STATS);
+                  EncodingStats.NOT_COLLECTED);
         }
 
         @Override

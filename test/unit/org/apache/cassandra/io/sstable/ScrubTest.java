@@ -967,7 +967,7 @@ public class ScrubTest
 
     private static SSTableMultiWriter createTestWriter(Descriptor descriptor, long keyCount, ColumnFamilyStore cfs, LifecycleTransaction txn)
     {
-        SerializationHeader header = new SerializationHeader(true, cfs.metadata(), cfs.metadata().regularAndStaticColumns(), EncodingStats.NO_STATS);
+        SerializationHeader header = new SerializationHeader(true, cfs.metadata(), cfs.metadata().regularAndStaticColumns(), EncodingStats.NOT_COLLECTED);
         MetadataCollector collector = new MetadataCollector(cfs.metadata().comparator).sstableLevel(0);
         SSTableWriter writer = descriptor.getFormat()
                                          .getWriterFactory()

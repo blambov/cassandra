@@ -32,6 +32,7 @@ import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionInfo;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.MutableDeletionInfo;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.RegularAndStaticColumns;
@@ -90,7 +91,7 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
     public static BTreePartitionUpdate emptyUpdate(TableMetadata metadata, DecoratedKey key)
     {
         MutableDeletionInfo deletionInfo = MutableDeletionInfo.live();
-        BTreePartitionData holder = new BTreePartitionData(RegularAndStaticColumns.NONE, BTree.empty(), deletionInfo, Rows.EMPTY_STATIC_ROW, EncodingStats.NO_STATS);
+        BTreePartitionData holder = new BTreePartitionData(RegularAndStaticColumns.NONE, BTree.empty(), deletionInfo, Rows.EMPTY_STATIC_ROW, EncodingStats.EMPTY);
         return new BTreePartitionUpdate(metadata, key, holder, deletionInfo, false);
     }
 
@@ -107,7 +108,8 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
     public static BTreePartitionUpdate fullPartitionDelete(TableMetadata metadata, DecoratedKey key, long timestamp, long nowInSec)
     {
         MutableDeletionInfo deletionInfo = new MutableDeletionInfo(timestamp, nowInSec);
-        BTreePartitionData holder = new BTreePartitionData(RegularAndStaticColumns.NONE, BTree.empty(), deletionInfo, Rows.EMPTY_STATIC_ROW, EncodingStats.NO_STATS);
+        EncodingStats stats = new EncodingStats(timestamp, nowInSec, LivenessInfo.NO_TTL);
+        BTreePartitionData holder = new BTreePartitionData(RegularAndStaticColumns.NONE, BTree.empty(), deletionInfo, Rows.EMPTY_STATIC_ROW, stats);
         return new BTreePartitionUpdate(metadata, key, holder, deletionInfo, false);
     }
 
@@ -124,6 +126,11 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
     public static BTreePartitionUpdate singleRowUpdate(TableMetadata metadata, DecoratedKey key, Row row, Row staticRow)
     {
         MutableDeletionInfo deletionInfo = MutableDeletionInfo.live();
+        EncodingStats.Collector stats = new EncodingStats.Collector();
+        if (row != null)
+            Rows.collectStats(row, stats);
+        if (staticRow != null)
+            Rows.collectStats(staticRow, stats);
         BTreePartitionData holder = new BTreePartitionData(
             new RegularAndStaticColumns(
                 staticRow == null ? Columns.NONE : Columns.from(staticRow),
@@ -132,7 +139,7 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
             row == null ? BTree.empty() : BTree.singleton(row),
             deletionInfo,
             staticRow == null ? Rows.EMPTY_STATIC_ROW : staticRow,
-            EncodingStats.NO_STATS
+            stats.get()
         );
         return new BTreePartitionUpdate(metadata, key, holder, deletionInfo, false);
     }

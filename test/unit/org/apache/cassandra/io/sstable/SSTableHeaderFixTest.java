@@ -824,7 +824,7 @@ public class SSTableHeaderFixTest
                                                                                                         clusteringKey,
                                                                                                         staticColumns,
                                                                                                         regularColumns,
-                                                                                                        EncodingStats.NO_STATS);
+                                                                                                        EncodingStats.NOT_COLLECTED);
 
             try (SequentialWriter out = new SequentialWriter(statsFile))
             {

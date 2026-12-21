@@ -215,7 +215,7 @@ public class SerializationHeaderTest
                                                                                                        Arrays.asList(multicellTupleType),
                                                                                                        new LinkedHashMap<>(Map.of(ByteBufferUtil.bytes("s"), multicellTupleType)),
                                                                                                        new LinkedHashMap<>(Map.of(ByteBufferUtil.bytes("v"), multicellTupleType)),
-                                                                                                       EncodingStats.NO_STATS);
+                                                                                                       EncodingStats.NOT_COLLECTED);
 
         SerializationHeader header = component.toHeader("test-descriptor", metadata, versionWithImplicitFrozenTuples, false);
         assertThat(header.keyType().isMultiCell()).isFalse();
@@ -252,7 +252,7 @@ public class SerializationHeaderTest
                                                                                                                                   ByteBufferUtil.bytes("ds"), multicellTupleType)),
                                                                                                        new LinkedHashMap<>(Map.of(ByteBufferUtil.bytes("v"), Int32Type.instance,
                                                                                                                                   ByteBufferUtil.bytes("dv"), multicellTupleType)),
-                                                                                                       EncodingStats.NO_STATS);
+                                                                                                       EncodingStats.NOT_COLLECTED);
 
         SerializationHeader header = component.toHeader("tab", metadata, versionWithImplicitFrozenTuples, false);
         assertThat(Iterables.find(header.columns().regulars, md -> md.name.toString().equals("dv")).type.isMultiCell()).isTrue();
@@ -635,7 +635,7 @@ public class SerializationHeaderTest
                                               .addStaticColumn("s", tuple)
                                               .build();
         SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(),
-                                                             EncodingStats.NO_STATS);
+                                                             EncodingStats.NOT_COLLECTED);
         Version me = BigFormat.getInstance().getVersion("me");
         String tupleName = MARSHAL + "TupleType(" + MARSHAL + "Int32Type," + MARSHAL + "UTF8Type)";
         String frozenTuple = MARSHAL + "FrozenType(" + tupleName + ')';
@@ -670,7 +670,7 @@ public class SerializationHeaderTest
                                               .addRegularColumn("v", VectorType.getInstance(FloatType.instance, 2))
                                               .build();
         SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(),
-                                                             EncodingStats.NO_STATS);
+                                                             EncodingStats.NOT_COLLECTED);
         Version me = BigFormat.getInstance().getVersion("me");
         StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();
         try
@@ -900,7 +900,7 @@ public class SerializationHeaderTest
     {
         SerializationHeader header = new SerializationHeader(false, metadata,
                                                              new RegularAndStaticColumns(Columns.NONE, columns),
-                                                             EncodingStats.NO_STATS);
+                                                             EncodingStats.NOT_COLLECTED);
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             SerializationHeader.serializer.serializeForMessaging(header, null, out, false);

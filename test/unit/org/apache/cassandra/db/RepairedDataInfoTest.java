@@ -361,7 +361,7 @@ public class RepairedDataInfoTest
     private UnfilteredRowIterator partitionWithStaticRow(ByteBuffer pk, Row staticRow, Unfiltered... unfiltereds)
     {
         Iterator<Unfiltered> unfilteredIterator = Arrays.asList(unfiltereds).iterator();
-        return new AbstractUnfilteredRowIterator(metadata, dk(pk), DeletionTime.LIVE, metadata.regularAndStaticColumns(), staticRow, false, EncodingStats.NO_STATS) {
+        return new AbstractUnfilteredRowIterator(metadata, dk(pk), DeletionTime.LIVE, metadata.regularAndStaticColumns(), staticRow, false, EncodingStats.NOT_COLLECTED) {
             protected Unfiltered computeNext()
             {
                 return unfilteredIterator.hasNext() ? unfilteredIterator.next() : endOfData();

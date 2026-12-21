@@ -123,7 +123,7 @@ public class PartitionPipeTest
                 assertTrue(pipe.hasNext());
                 try (UnfilteredRowIterator partition = pipe.next())
                 {
-                    assertSame(EncodingStats.NO_STATS, partition.stats());
+                    assertEquals(EncodingStats.NOT_COLLECTED, partition.stats());
                     assertSame(metadata, partition.metadata());
                     assertEquals(metadata.regularAndStaticColumns(), partition.columns());
                     assertFalse(partition.isReverseOrder());

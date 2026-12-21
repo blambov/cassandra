@@ -65,8 +65,8 @@ public abstract class PartitionUpdateTrieView
     ///
     /// All expiring data is treated as a potential deletion, as [#of(PartitionUpdate)] does. Whether a partition can
     /// have deletions is taken from its statistics: they must not say that it has neither deletion nor expiration
-    /// times when it has some, and a partition whose statistics are not known must report
-    /// [org.apache.cassandra.db.rows.EncodingStats#NO_STATS], that very object.
+    /// times when it has some, which the ones of a partition whose statistics are not known
+    /// ([org.apache.cassandra.db.rows.EncodingStats#NOT_COLLECTED]) do not.
     ///
     /// The partitions are consumed as the trie is walked, so it can only be walked once. Closing its cursor closes
     /// the iterator.

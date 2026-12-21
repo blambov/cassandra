@@ -526,7 +526,7 @@ public class PaxosRollbackTest
         byKey.values().forEach(list -> merged.add(PartitionUpdate.merge(list)));
         merged.sort((a, b) -> a.partitionKey().compareTo(b.partitionKey()));
         Descriptor descriptor = new Descriptor(new File(directory), "system", "paxos", new SequenceBasedSSTableId(generation++), format);
-        SerializationHeader header = new SerializationHeader(true, paxos, paxos.regularAndStaticColumns(), EncodingStats.NO_STATS);
+        SerializationHeader header = new SerializationHeader(true, paxos, paxos.regularAndStaticColumns(), EncodingStats.NOT_COLLECTED);
         try (SSTableTxnWriter writer = SSTableTxnWriter.create(TableMetadataRef.forOfflineTools(paxos), descriptor, merged.size(), 0, null, false, header,
                                                                Collections.emptyList(), null))
         {

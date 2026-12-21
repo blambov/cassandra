@@ -850,7 +850,7 @@ public class Util
                   metadata.regularAndStaticColumns(),
                   staticRow != null ? staticRow : Rows.EMPTY_STATIC_ROW,
                   false,
-                  EncodingStats.NO_STATS);
+                  EncodingStats.NOT_COLLECTED);
             this.content = content;
         }
 

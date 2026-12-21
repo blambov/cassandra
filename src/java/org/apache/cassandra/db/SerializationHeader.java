@@ -78,6 +78,11 @@ public class SerializationHeader
     private final RegularAndStaticColumns columns;
     private final EncodingStats stats;
 
+    // what timestamps, local deletion times and TTLs are written relative to
+    private final long timestampBase;
+    private final long localDeletionTimeBase;
+    private final int ttlBase;
+
     private final Map<ByteBuffer, AbstractType<?>> typeMap;
 
     // the columns whose type in an sstable's header is a frozen UDT with fewer fields than the schema's, with that type
@@ -111,6 +116,9 @@ public class SerializationHeader
         this.clusteringTypes = clusteringTypes;
         this.columns = columns;
         this.stats = stats;
+        this.timestampBase = stats.timestampBase();
+        this.localDeletionTimeBase = stats.localDeletionTimeBase();
+        this.ttlBase = stats.ttlBase();
         this.typeMap = typeMap;
         this.udtColumnsAsWritten = udtColumnsAsWritten;
         this.pre40LiveDeletionTime = pre40LiveDeletionTime;
@@ -118,7 +126,7 @@ public class SerializationHeader
 
     public static SerializationHeader makeWithoutStats(TableMetadata metadata)
     {
-        return new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), EncodingStats.NO_STATS);
+        return new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), EncodingStats.NOT_COLLECTED);
     }
 
     public static SerializationHeader make(TableMetadata metadata, Collection<SSTableReader> sstables)
@@ -260,7 +268,7 @@ public class SerializationHeader
 
     public void writeTimestamp(long timestamp, DataOutputPlus out) throws IOException
     {
-        out.writeUnsignedVInt(timestamp - stats.minTimestamp);
+        out.writeUnsignedVInt(timestamp - timestampBase);
     }
 
     /**
@@ -300,26 +308,26 @@ public class SerializationHeader
 
     public void writeLocalDeletionTime(long localDeletionTime, DataOutputPlus out) throws IOException
     {
-        out.writeUnsignedVInt32((int) (localDeletionTime - stats.minLocalDeletionTime));
+        out.writeUnsignedVInt32((int) (localDeletionTime - localDeletionTimeBase));
     }
 
     public void writeTTL(int ttl, DataOutputPlus out) throws IOException
     {
-        out.writeUnsignedVInt32(ttl - stats.minTTL);
+        out.writeUnsignedVInt32(ttl - ttlBase);
     }
 
     public void writeDeletionTime(DeletionTime dt, DataOutputPlus out) throws IOException
     {
         writeTimestamp(dt.markedForDeleteAt(), out);
         // LIVE DeletionTime has localDeletionTime=Long.MAX_VALUE which overflows the 32-bit delta encoding
-        // (Long.MAX_VALUE - minLocalDeletionTime doesn't fit in an int). Write a zero delta instead;
+        // (Long.MAX_VALUE - localDeletionTimeBase doesn't fit in an int). Write a zero delta instead;
         // the read side recognizes LIVE by markedForDeleteAt == Long.MIN_VALUE.
         if (dt.isLive())
         {
             if (pre40LiveDeletionTime)
                 out.writeUnsignedVInt32(pre40LiveLocalDeletionTimeDelta());
             else
-                writeLocalDeletionTime(stats.minLocalDeletionTime, out);
+                writeLocalDeletionTime(localDeletionTimeBase, out);
         }
         else
         {
@@ -377,14 +385,15 @@ public class SerializationHeader
      * serialized or written in a DSE compatibility mode, which caps them; a minimum past 2038 is refused as such a
      * deletion time is ({@link UnfilteredSerializer#checkPre40DeletionTime}, and for an sstable
      * {@link #checkDse6SSTableDeletionTime}), whether or not assertions are enabled. The minimum is never
-     * {@link Cell#NO_DELETION_TIME}, which those checks let through: {@link EncodingStats} stores its epoch instead.
+     * {@link Cell#NO_DELETION_TIME}, which those checks let through: it is the value the times are written relative
+     * to, where {@link EncodingStats#localDeletionTimeBase} gives its epoch instead.
      */
     private int pre40LiveLocalDeletionTimeDelta(int version)
     {
         if (isForSSTable)
-            checkDse6SSTableDeletionTime(stats.minLocalDeletionTime);
+            checkDse6SSTableDeletionTime(localDeletionTimeBase);
         else
-            UnfilteredSerializer.checkPre40DeletionTime(stats.minLocalDeletionTime, version);
+            UnfilteredSerializer.checkPre40DeletionTime(localDeletionTimeBase, version);
         return pre40LiveLocalDeletionTimeDelta();
     }
 
@@ -394,7 +403,7 @@ public class SerializationHeader
      */
     private int pre40LiveLocalDeletionTimeDelta()
     {
-        return Integer.MAX_VALUE - (int) stats.minLocalDeletionTime;
+        return Integer.MAX_VALUE - (int) localDeletionTimeBase;
     }
 
     /**
@@ -412,17 +421,17 @@ public class SerializationHeader
 
     public long readTimestamp(DataInputPlus in) throws IOException
     {
-        return in.readUnsignedVInt() + stats.minTimestamp;
+        return in.readUnsignedVInt() + timestampBase;
     }
 
     public long readLocalDeletionTime(DataInputPlus in) throws IOException
     {
-        return in.readUnsignedVInt32() + stats.minLocalDeletionTime;
+        return in.readUnsignedVInt32() + localDeletionTimeBase;
     }
 
     public int readTTL(DataInputPlus in) throws IOException
     {
-        return in.readUnsignedVInt32() + stats.minTTL;
+        return in.readUnsignedVInt32() + ttlBase;
     }
 
     public DeletionTime readDeletionTime(DataInputPlus in) throws IOException
@@ -439,17 +448,17 @@ public class SerializationHeader
 
     public long timestampSerializedSize(long timestamp)
     {
-        return TypeSizes.sizeofUnsignedVInt(timestamp - stats.minTimestamp);
+        return TypeSizes.sizeofUnsignedVInt(timestamp - timestampBase);
     }
 
     public long localDeletionTimeSerializedSize(long localDeletionTime)
     {
-        return TypeSizes.sizeofUnsignedVInt(localDeletionTime - stats.minLocalDeletionTime);
+        return TypeSizes.sizeofUnsignedVInt(localDeletionTime - localDeletionTimeBase);
     }
 
     public long ttlSerializedSize(int ttl)
     {
-        return TypeSizes.sizeofUnsignedVInt(ttl - stats.minTTL);
+        return TypeSizes.sizeofUnsignedVInt(ttl - ttlBase);
     }
 
     public long deletionTimeSerializedSize(DeletionTime dt)
@@ -458,7 +467,7 @@ public class SerializationHeader
             return timestampSerializedSize(dt.markedForDeleteAt())
                    + TypeSizes.sizeofUnsignedVInt(pre40LiveLocalDeletionTimeDelta());
         return timestampSerializedSize(dt.markedForDeleteAt())
-               + localDeletionTimeSerializedSize(dt.isLive() ? stats.minLocalDeletionTime : dt.localDeletionTime());
+               + localDeletionTimeSerializedSize(dt.isLive() ? localDeletionTimeBase : dt.localDeletionTime());
     }
 
     /** The size of {@code dt} as {@link #writeDeletionTime(DeletionTime, DataOutputPlus, int)} writes it. */

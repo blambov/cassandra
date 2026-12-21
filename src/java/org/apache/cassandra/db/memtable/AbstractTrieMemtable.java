@@ -139,8 +139,8 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
     {
         long min = Long.MAX_VALUE;
         for (AbstractMemtableShard<?, ?> shard : getShards())
-            min = EncodingStats.mergeMinTimestamp(min, shard.stats);
-        return min != EncodingStats.NO_STATS.minTimestamp ? min : NO_MIN_TIMESTAMP;
+            min = Math.min(min, shard.stats.minTimestamp);
+        return min != EncodingStats.EMPTY.minTimestamp ? min : NO_MIN_TIMESTAMP;
     }
 
     @Override
@@ -148,7 +148,7 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
     {
         long min = Long.MAX_VALUE;
         for (AbstractMemtableShard<?, ?> shard : getShards())
-            min = EncodingStats.mergeMinLocalDeletionTime(min, shard.stats);
+            min = Math.min(min, shard.stats.minLocalDeletionTime);
         return min;
     }
 
@@ -412,7 +412,7 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
         {
             this.metadata = metadata;
             this.columns = RegularAndStaticColumns.NONE;
-            this.stats = EncodingStats.NO_STATS;
+            this.stats = EncodingStats.EMPTY;
             this.allocator = allocator;
             this.metrics = metrics;
             this.data = data;

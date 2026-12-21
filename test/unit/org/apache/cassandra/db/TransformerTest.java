@@ -129,7 +129,7 @@ public class TransformerTest
 
             public EncodingStats stats()
             {
-                return EncodingStats.NO_STATS;
+                return EncodingStats.NOT_COLLECTED;
             }
         }
         return new Iter(i);

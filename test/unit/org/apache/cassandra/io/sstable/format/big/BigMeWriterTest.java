@@ -849,7 +849,7 @@ public class BigMeWriterTest extends CQLTester
         try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
         {
             SerializationHeader header = new SerializationHeader(true, cfs.metadata(), update.columns(),
-                                                                 EncodingStats.NO_STATS);
+                                                                 EncodingStats.NOT_COLLECTED);
             try (SSTableWriter writer = ours.getFormat().getWriterFactory().builder(ours)
                                             .setKeyCount(1)
                                             .setTableMetadataRef(cfs.metadata)

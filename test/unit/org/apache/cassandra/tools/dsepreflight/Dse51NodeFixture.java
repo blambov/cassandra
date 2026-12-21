@@ -247,7 +247,7 @@ final class Dse51NodeFixture
         Descriptor descriptor = new Descriptor(new File(directory), keyspace, table,
                                                new SequenceBasedSSTableId(generation++), BigFormat.getInstance());
         SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(),
-                                                             EncodingStats.NO_STATS);
+                                                             EncodingStats.NOT_COLLECTED);
         SSTableTxnWriter writer = SSTableTxnWriter.create(TableMetadataRef.forOfflineTools(metadata), descriptor,
                                                           updates.size(), 0, null, false, header,
                                                           Collections.emptyList(), null);

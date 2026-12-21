@@ -272,7 +272,7 @@ public class RowMergingSSTableIteratorTest
                                                                           RegularAndStaticColumns.of(column),
                                                                           Rows.EMPTY_STATIC_ROW,
                                                                           false,
-                                                                          EncodingStats.NO_STATS)
+                                                                          EncodingStats.NOT_COLLECTED)
         {
             @Override
             protected Unfiltered computeNext()

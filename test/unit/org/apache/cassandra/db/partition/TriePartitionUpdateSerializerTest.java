@@ -43,19 +43,23 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.CounterMutation;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionInfo;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.MutableDeletionInfo;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RangeTombstone;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.BTreePartitionData;
 import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
@@ -70,6 +74,7 @@ import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -91,6 +96,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CounterId;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Hex;
+import org.apache.cassandra.utils.btree.BTree;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -307,10 +313,12 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
 
         // An update that counts no row and no tombstone is flagged empty if it is (01 after the key), and not if it
         // holds the deletion of a collection, which neither count includes as the trie update builder counts (00).
+        // The stats of an empty update bound nothing, which for the timestamp is written as the highest one (the nine
+        // bytes after the counts) rather than as the epoch (see EncodingStats#timestampBase).
         assertWireBytes("empty update",
                         TriePartitionUpdate.asTrieUpdate(PartitionUpdate.emptyUpdate(currentTableMetadata(),
                                                                                      currentTableMetadata().partitioner.decorateKey(ByteBufferUtil.bytes("key0")))),
-                        "046b657930010000000000000000020601");
+                        "046b65793001000000ff7ffadfb552257fff00000000020601");
         assertWireBytes("collection deletion only, built",
                         viaTrieBuilder(BTreePartitionUpdate.asBTreeUpdate(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).noPrimaryKeyLivenessInfo().delete("m")))),
                         "046b65793000000000fffffadfb5522587d0ffffffffffa9ff6bdc000001016d012d0701000003000000080700010000"
@@ -1082,8 +1090,8 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
     }
 
     /**
-     * Stats that saw no timestamp carry TIMESTAMP_EPOCH as their minimum timestamp, so that value bounds nothing, and
-     * an update whose stats carry it is rebuilt even when the drop is older still.
+     * A minimum timestamp that is not known is written as TIMESTAMP_EPOCH, so that value bounds nothing when it is
+     * read, and an update whose stats carry it is rebuilt even when the drop is older still.
      */
     @Test
     public void testUpdateWithEpochMinTimestampIsRebuilt() throws Throwable
@@ -1128,9 +1136,9 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
     }
 
     /**
-     * An update made from a BTree update built without stats carries NO_STATS whatever its content, so its minimum
-     * timestamp bounds nothing even when the drop is below it, and the update is rebuilt to leave out the cell not
-     * newer than the drop.
+     * An update made from a BTree update built without stats carries NOT_COLLECTED whatever its content, so its
+     * minimum timestamp bounds nothing even when the drop is below it, and the update is rebuilt to leave out the cell
+     * not newer than the drop.
      */
     @Test
     public void testUpdateWithNoStatsIsRebuilt() throws Throwable
@@ -1142,8 +1150,19 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         row.newRow(Clustering.make(ByteBufferUtil.bytes(1)));
         row.addPrimaryKeyLivenessInfo(LivenessInfo.create(dropTime, 1500));
         row.addCell(BufferCell.live(metadata.getColumn(ByteBufferUtil.bytes("v")), dropTime, ByteBufferUtil.bytes(11)));
-        TriePartitionUpdate update = TriePartitionUpdate.asTrieUpdate(BTreePartitionUpdate.singleRowUpdate(metadata, ByteBufferUtil.bytes("key0"), row.build()));
-        assertEquals(EncodingStats.NO_STATS, update.stats());
+        Row built = row.build();
+        MutableDeletionInfo deletionInfo = MutableDeletionInfo.live();
+        BTreePartitionData data = BTreePartitionData.unsafeConstruct(new RegularAndStaticColumns(Columns.NONE, Columns.from(built)),
+                                                                     BTree.singleton(built),
+                                                                     deletionInfo,
+                                                                     Rows.EMPTY_STATIC_ROW,
+                                                                     EncodingStats.NOT_COLLECTED);
+        TriePartitionUpdate update = TriePartitionUpdate.asTrieUpdate(BTreePartitionUpdate.unsafeConstruct(metadata,
+                                                                                                         metadata.partitioner.decorateKey(ByteBufferUtil.bytes("key0")),
+                                                                                                         data,
+                                                                                                         deletionInfo,
+                                                                                                         false));
+        assertEquals(EncodingStats.NOT_COLLECTED, update.stats());
 
         TriePartitionUpdate fromBTree = readViaBTreeEncoding(update);
         TriePartitionUpdate read = deserialize(serialize(update));

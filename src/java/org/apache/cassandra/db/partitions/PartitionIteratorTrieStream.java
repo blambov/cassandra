@@ -30,7 +30,6 @@ import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
-import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
@@ -213,12 +212,10 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
         int features = HAS_CONTENT;
         currentContent = PARTITION_MARKER;
 
-        // Updates made without collecting statistics have NO_STATS, which does not tell if they have deletions.
-        EncodingStats stats = rowIterator.stats();
-        long minLocalDeletionTime = stats.getMinLocalDeletionTime();
+        // The bound is below any time if the statistics were not collected, which do not tell if there are deletions.
+        long minLocalDeletionTime = rowIterator.stats().minLocalDeletionTime;
         boolean partitionHasDeletions = minLocalDeletionTime <= nowInSeconds ||
-                                        minLocalDeletionTime == CellData.INVALID_DELETION_TIME ||
-                                        stats == EncodingStats.NO_STATS;
+                                        minLocalDeletionTime == CellData.INVALID_DELETION_TIME;
         if (partitionHasDeletions)
             features |= IS_DELETION_ROOT;
         this.partitionHasDeletions = partitionHasDeletions;

@@ -393,7 +393,7 @@ final class DseNodeFixture
                               .orElseThrow(() -> new IllegalStateException("no directory of " + keyspace + '.' + table));
         }
         Descriptor descriptor = new Descriptor(new File(directory), keyspace, table, new SequenceBasedSSTableId(generation++), format);
-        SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), EncodingStats.NO_STATS);
+        SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), EncodingStats.NOT_COLLECTED);
         return SSTableTxnWriter.create(TableMetadataRef.forOfflineTools(metadata), descriptor, keys, 0, null, false, header, Collections.emptyList(), null);
     }
 

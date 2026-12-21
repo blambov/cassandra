@@ -158,7 +158,15 @@ public class EmptyIterators
 
         public EncodingStats stats()
         {
-            return EncodingStats.NO_STATS;
+            if (isEmpty())
+                return EncodingStats.EMPTY;
+
+            // there are no rows, but there can be a partition deletion and a static row
+            EncodingStats.Collector collector = new EncodingStats.Collector();
+            collector.update(partitionLevelDeletion);
+            if (!staticRow.isEmpty())
+                Rows.collectStats(staticRow, collector);
+            return collector.get();
         }
     }
 

@@ -229,7 +229,7 @@ public class RowFilterTest
         UnfilteredPartitionIterator unfiltereds = new SingletonUnfilteredPartitionIterator(new UnfilteredRowIterator()
         {
             public DeletionTime partitionLevelDeletion() { return DeletionTime.LIVE; }
-            public EncodingStats stats() { return EncodingStats.NO_STATS; }
+            public EncodingStats stats() { return EncodingStats.NOT_COLLECTED; }
             public TableMetadata metadata() { return metadata; }
             public boolean isReverseOrder() { return false; }
             public RegularAndStaticColumns columns() { return metadata.regularAndStaticColumns(); }

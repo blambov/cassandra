@@ -525,7 +525,7 @@ public class ThrottledUnfilteredIteratorTest extends CQLTester
                                               Unfiltered... rows)
     {
         Iterator<Unfiltered> rowsIterator = Arrays.asList(rows).iterator();
-        return new AbstractUnfilteredRowIterator(metadata, dk(pk), partitionDeletion, columns, staticRow, false, EncodingStats.NO_STATS) {
+        return new AbstractUnfilteredRowIterator(metadata, dk(pk), partitionDeletion, columns, staticRow, false, EncodingStats.NOT_COLLECTED) {
             protected Unfiltered computeNext()
             {
                 return rowsIterator.hasNext() ? rowsIterator.next() : endOfData();
@@ -549,7 +549,7 @@ public class ThrottledUnfilteredIteratorTest extends CQLTester
             {
                 Map.Entry<Integer, List<Row>> next = partitionIt.next();
                 Iterator<Row> rowsIterator = next.getValue().iterator();
-                return new AbstractUnfilteredRowIterator(metadata, dk(next.getKey()), partitionDeletion, columns, staticRow, false, EncodingStats.NO_STATS) {
+                return new AbstractUnfilteredRowIterator(metadata, dk(next.getKey()), partitionDeletion, columns, staticRow, false, EncodingStats.NOT_COLLECTED) {
                     protected Unfiltered computeNext()
                     {
                         return rowsIterator.hasNext() ? rowsIterator.next() : endOfData();

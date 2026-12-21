@@ -102,8 +102,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
     private static final Logger logger = LoggerFactory.getLogger(ReplicaFilteringProtection.class);
     private static final NoSpamLogger oneMinuteLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
-    private static final Function<UnfilteredRowIterator, EncodingStats> NULL_TO_NO_STATS =
-        rowIterator -> rowIterator == null ? EncodingStats.NO_STATS : rowIterator.stats();
+    private static final Function<UnfilteredRowIterator, EncodingStats> NULL_TO_EMPTY =
+        rowIterator -> rowIterator == null ? EncodingStats.EMPTY : rowIterator.stats();
 
     private static final String CACHED_ROWS_WARN_MESSAGE = "Replica filtering protection has cached up to %d rows during query %s, " +
                                                            "which is over the warning threshold of %d rows defined by " +
@@ -225,7 +225,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         {
             key = partitionKey;
             columns = PartitionIteratorMergeListener.columns(versions);
-            stats = EncodingStats.merge(versions, NULL_TO_NO_STATS);
+            stats = EncodingStats.merge(versions, NULL_TO_EMPTY);
 
             for (int i = 0; i < sources.size(); i++)
                 builders.add(i, new PartitionBuilder(partitionKey, sources.get(i), columns, stats));

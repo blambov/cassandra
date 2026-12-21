@@ -40,7 +40,7 @@ public final class BTreePartitionData
                                                                           BTree.empty(),
                                                                           DeletionInfo.LIVE,
                                                                           Rows.EMPTY_STATIC_ROW,
-                                                                          EncodingStats.NO_STATS);
+                                                                          EncodingStats.EMPTY);
     public static final long UNSHARED_HEAP_SIZE = ObjectSizes.measure(EMPTY);
 
 

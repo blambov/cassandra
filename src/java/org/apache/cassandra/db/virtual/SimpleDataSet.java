@@ -150,7 +150,7 @@ public class SimpleDataSet extends AbstractVirtualTable.AbstractDataSet
                                                      columnFilter.queriedColumns(),
                                                      Rows.EMPTY_STATIC_ROW,
                                                      false,
-                                                     EncodingStats.NO_STATS)
+                                                     EncodingStats.NOT_COLLECTED)
             {
                 protected Unfiltered computeNext()
                 {
