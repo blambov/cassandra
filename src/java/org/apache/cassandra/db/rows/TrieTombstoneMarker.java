@@ -70,9 +70,9 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 /// Cells are the leaves of the data hierarchy, thus the point's sides are always equal, and give the deletion (of the
 /// row, complex column, range or partition) that encloses the cell. A deleted cell is shadowed like a live one, by any
 /// deletion whose timestamp is not lower than its own, and must then be dropped. Not every container can hold deleted
-/// cells in this form: memtables keep them in the live branch, because a cell that expires in place cannot be moved,
-/// and their storage of markers has no room for a point deletion. All readers must thus be prepared to find deleted
-/// cells in the live branch.
+/// cells in this form, and the ones that can do not have to: a cell that expires in place cannot be moved, thus
+/// memtables keep the deleted cells they are given as cells in the live branch, and all readers must be prepared to
+/// find deleted cells there. Memtables can, however, take deleted cells that are already in this form.
 ///
 /// To aid with some interpretation decisions, our covering markers also include a `deletionKind` which specifies the
 /// type of deletion this range comes from (cell, column, row, range or partition).

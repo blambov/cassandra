@@ -24,6 +24,7 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -659,7 +660,15 @@ public class TrieMemtable extends AbstractShardedMemtable
 
         // Only one shard can hold the key; go to it directly to use the fast get of the in-memory trie instead of
         // walking a merge cursor over all shards.
-        Object cell = shards[boundaries.getShardForKey(partitionKey)].data.get(key);
+        InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> data = shards[boundaries.getShardForKey(partitionKey)].data;
+        Object cell = data.get(key);
+        if (cell == null)
+        {
+            // The cell can also be a deleted one that is stored as a deletion.
+            TrieTombstoneMarker marker = data.applicableDeletion(key);
+            TrieTombstoneMarker.Covering cellDeletion = marker != null ? marker.cellDeletion() : null;
+            return cellDeletion != null ? TrieBackedRow.deletedCell(column, null, cellDeletion) : null;
+        }
         if (!(cell instanceof CellData))
             return null;
         return ((CellData<?, ?>) cell).toCell(column, null)
@@ -1291,6 +1300,10 @@ public class TrieMemtable extends AbstractShardedMemtable
         static final byte TOMBSTONE_FORM_ROW_BOUNDARY = 1;
         /// A boundary that is also a complex column marker ([TrieTombstoneMarker.LevelMarker#COLUMN]).
         static final byte TOMBSTONE_FORM_COLUMN_BOUNDARY = 2;
+        /// A deleted cell stored as a deletion (see [TrieTombstoneMarker#cellDeletion]). The left side holds the
+        /// deletion time of the cell, and the right side the deletion that encloses the cell, which applies on both
+        /// of its sides.
+        static final byte TOMBSTONE_FORM_DELETED_CELL = 3;
 
         @VisibleForTesting
         public TrieSerializer(CellDataBufferManager manager, MemtableShard owner)
@@ -1358,7 +1371,7 @@ public class TrieMemtable extends AbstractShardedMemtable
         public boolean shouldPreserveWithoutChildren(int offset)
         {
             // Row and complex column markers that fall under a deletion turn into x->x markers with level id. If
-            // there is no substructure (e.g. a complex column deletion), these should disappear.
+            // there is no substructure (e.g. a complex column deletion or deleted cell), these should disappear.
             return offset != TYPE_TOMBSTONE_MARKER_BEFORE_BRANCH && offset != TYPE_TOMBSTONE_MARKER_AFTER_BRANCH;
         }
 
@@ -1409,17 +1422,27 @@ public class TrieMemtable extends AbstractShardedMemtable
         private int serializeTombstoneMarker(TrieTombstoneMarker marker, boolean shouldPresentAfterBranch, UnsafeBuffer buffer, int inBufferPos)
         {
             assert marker.isBoundary();
-            // A marker's cell only has space for its two sides. In particular, memtables cannot take deleted cells
-            // that are stored as deletions (see TrieTombstoneMarker#cellDeletion); they keep them in the live branch.
-            // Fail rather than silently drop a deletion.
-            if (marker.pointDeletion() != null)
-                throw new IllegalArgumentException("Trie memtables cannot store point deletions: " + marker);
             TrieTombstoneMarker.Covering left = marker.leftDeletion();
             TrieTombstoneMarker.Covering right = marker.rightDeletion();
-            TrieTombstoneMarker.LevelMarker levelMarker = marker.levelMarker();
-            byte form = levelMarker == null ? TOMBSTONE_FORM_BOUNDARY
-                                            : levelMarker == TrieTombstoneMarker.LevelMarker.ROW ? TOMBSTONE_FORM_ROW_BOUNDARY
-                                                                                                 : TOMBSTONE_FORM_COLUMN_BOUNDARY;
+            TrieTombstoneMarker.Covering point = marker.pointDeletion();
+            byte form;
+            if (point != null)
+            {
+                // A marker's cell only has space for two deletion times. This is enough for a deleted cell, which has
+                // the same deletion on both of its sides, but not for other point deletions. Fail rather than silently
+                // drop a deletion.
+                if (marker.cellDeletion() == null || !Objects.equals(left, right))
+                    throw new IllegalArgumentException("Trie memtables can only store the point deletions of cells: " + marker);
+                form = TOMBSTONE_FORM_DELETED_CELL;
+                left = point;
+            }
+            else
+            {
+                TrieTombstoneMarker.LevelMarker levelMarker = marker.levelMarker();
+                form = levelMarker == null ? TOMBSTONE_FORM_BOUNDARY
+                                           : levelMarker == TrieTombstoneMarker.LevelMarker.ROW ? TOMBSTONE_FORM_ROW_BOUNDARY
+                                                                                                : TOMBSTONE_FORM_COLUMN_BOUNDARY;
+            }
             serializeTombstoneSide(buffer, inBufferPos + OFFSET_TOMBSTONE_LEFT, left);
             serializeTombstoneSide(buffer, inBufferPos + OFFSET_TOMBSTONE_RIGHT, right);
             buffer.putByte(inBufferPos + OFFSET_TOMBSTONE_FORM, form);
@@ -1516,6 +1539,8 @@ public class TrieMemtable extends AbstractShardedMemtable
                     return TrieTombstoneMarker.make(left, right, TrieTombstoneMarker.LevelMarker.ROW);
                 case TOMBSTONE_FORM_COLUMN_BOUNDARY:
                     return TrieTombstoneMarker.make(left, right, TrieTombstoneMarker.LevelMarker.COLUMN);
+                case TOMBSTONE_FORM_DELETED_CELL:
+                    return new TrieTombstoneMarker.Point(left, right);
                 default:
                     throw new AssertionError("Unknown tombstone marker form " + buffer.getByte(inBufferPos + OFFSET_TOMBSTONE_FORM));
             }
