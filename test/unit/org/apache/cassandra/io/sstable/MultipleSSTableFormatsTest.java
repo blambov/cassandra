@@ -27,6 +27,7 @@ import java.util.stream.Collectors;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 import org.slf4j.Logger;
@@ -39,6 +40,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieFormat;
 import org.assertj.core.api.Assertions;
 
 
@@ -145,6 +147,14 @@ public class MultipleSSTableFormatsTest extends CQLTester
     public void testCompactionToBtiFormat() throws Throwable
     {
         testCompaction(BtiFormat.getInstance());
+    }
+
+    @Test
+    public void testCompactionToTrieFormat() throws Throwable
+    {
+        // the format is not registered when a storage compatibility mode is in effect
+        Assume.assumeTrue(DatabaseDescriptor.getSSTableFormats().containsKey(TrieFormat.NAME));
+        testCompaction(TrieFormat.getInstance());
     }
 
     private void testCompaction(SSTableFormat<?, ?> format) throws Throwable

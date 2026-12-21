@@ -79,6 +79,9 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 ///   indexes, scrub and verify, compaction by sstable cursors (which falls back to iterators when one of its sources
 ///   is of this format), and the garbage collection of overlapping tombstones.
 ///
+/// The format is never the one a node selects by default, and is not registered when a storage compatibility mode is
+/// in effect ([org.apache.cassandra.utils.StorageCompatibilityMode#allowsSstableFormat]): no earlier release reads it.
+///
 /// ### Components
 ///
 /// - Data: the trie. Its root is the last thing in the file.

@@ -22,6 +22,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieFormat;
 import org.apache.cassandra.net.MessagingService;
 
 /**
@@ -130,6 +131,16 @@ public enum StorageCompatibilityMode
     public boolean isDse()
     {
         return isDse6() || isDse51();
+    }
+
+    /**
+     * Whether the sstable format of the given name is available in this mode, i.e. is registered, so that sstables of
+     * it can be read and written. The trie format, which no earlier release reads, is only available when
+     * compatibility is not asked for.
+     */
+    public boolean allowsSstableFormat(String formatName)
+    {
+        return disabled() || !formatName.equals(TrieFormat.NAME);
     }
 
     public void validateSstableFormat(SSTableFormat<?, ?> selectedFormat)

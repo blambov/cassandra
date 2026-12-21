@@ -87,6 +87,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.OutputHandler;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.btree.BTreeSet;
 import org.apache.cassandra.utils.concurrent.Ref;
 
@@ -100,9 +101,9 @@ import static org.junit.Assert.assertTrue;
 /// Tests of the trie sstable format as the format selected for a node: written by flushes and compactions through
 /// the interfaces every sstable is written through, and read by queries, scans and compactions.
 ///
-/// The format is not one of the registered ones. It is registered here, and remains so: while it is selected, as it is
-/// for each test of this class, the system tables are flushed to it as well, and their sstables are not gone when the
-/// tests of the class are done.
+/// The format is not registered in the storage compatibility mode that tests run in by default. It is registered here
+/// if it is not, and remains so: while it is selected, as it is for each test of this class, the system tables are
+/// flushed to it as well, and their sstables are not gone when the tests of the class are done.
 public class TrieSSTableTest extends CQLTester
 {
     private SSTableFormat<?, ?> selectedBefore;
@@ -130,9 +131,12 @@ public class TrieSSTableTest extends CQLTester
     public static void registerTrieFormat()
     {
         Map<String, SSTableFormat<?, ?>> formats = DatabaseDescriptor.getSSTableFormats();
+        boolean registered = formats.containsKey(TrieFormat.NAME);
+        assertEquals("The trie format is registered unless a storage compatibility mode is in effect",
+                     StorageCompatibilityMode.onDisk().disabled(), registered);
         SSTableFormat<?, ?> selected = DatabaseDescriptor.getSelectedSSTableFormat();
         assertFalse("The trie format is not the one selected by default", TrieFormat.is(selected));
-        if (formats.containsKey(TrieFormat.NAME))
+        if (registered)
             return;
 
         List<SSTableFormat.Factory> factories = formats.values().stream().map(TrieSSTableTest::existing).collect(Collectors.toList());
