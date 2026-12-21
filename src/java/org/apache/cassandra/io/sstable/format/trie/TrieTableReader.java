@@ -336,16 +336,16 @@ public class TrieTableReader extends SSTableReaderWithFilter
     /// The first key at or after the given position, or after it if `inclusive` is false. Null if there is none.
     private DecoratedKey firstKeyFrom(PartitionPosition position, boolean inclusive)
     {
-        try
+        // What precedes a moved start is still in the data file.
+        if (filterFirst() && position.compareTo(getFirst()) < 0)
         {
-            DeletionAwareTrie<Object, TrieTombstoneMarker> subtrie = subtrie(inclusive ? new Bounds<>(position, getPartitioner().getMinimumToken().minKeyBound())
-                                                                                       : new Range<>(position, getPartitioner().getMinimumToken().minKeyBound()));
-            if (subtrie == null)
-                return null;
-            try (KeyIterator keys = new KeyIterator(subtrie))
-            {
-                return keys.hasNext() ? keys.next() : null;
-            }
+            position = getFirst();
+            inclusive = true;
+        }
+
+        try (KeyIterator keys = new KeyIterator(trie().subtrie(position.isMinimum() ? null : position.asComparableBound(inclusive), null)))
+        {
+            return keys.hasNext() ? keys.next() : null;
         }
         catch (UncheckedIOException e)
         {
