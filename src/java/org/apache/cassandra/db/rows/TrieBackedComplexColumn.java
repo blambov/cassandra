@@ -46,11 +46,22 @@ import static org.apache.cassandra.db.partitions.TrieBackedPartition.noIncomingS
 
 /**
  * The data for a complex column, that is its cells and potential complex deletion time.
+ * <p>
+ * The trie can store deleted cells (ones that are tombstones or have expired) as deletions in its deletion branch
+ * instead of as cells in the live branch (see {@link TrieTombstoneMarker#cellDeletion}). This class presents them as
+ * tombstone cells, in their place among the others.
  */
 public class TrieBackedComplexColumn extends ComplexColumnData
 {
+    private static final byte UNKNOWN = 0;
+    private static final byte YES = 1;
+    private static final byte NO = 2;
+
     private final DeletionAwareTrie<Object, TrieTombstoneMarker> data;
     private volatile int cellCount = -1;
+    /// Whether the trie has a deletion branch, and thus can have deleted cells stored as deletions. Found on first
+    /// use; like `cellCount` this can race, in which case we only do the work more than once.
+    private volatile byte hasDeletionBranch = UNKNOWN;
 
     TrieBackedComplexColumn(ColumnMetadata column, DeletionAwareTrie<Object, TrieTombstoneMarker> data)
     {
@@ -65,21 +76,46 @@ public class TrieBackedComplexColumn extends ComplexColumnData
         return cellsCount() > 0;
     }
 
+    private boolean hasDeletionBranch()
+    {
+        byte has = hasDeletionBranch;
+        if (has == UNKNOWN)
+            hasDeletionBranch = has = data.hasDeletionBranchAtRoot() ? YES : NO;
+        return has == YES;
+    }
+
+    /// Whether the given content of [#cellsTrie] is a cell, live or deleted.
+    private static boolean isCell(Object content)
+    {
+        return content instanceof CellData || content instanceof DeletionTime;
+    }
+
+    /// A view of the cells of this column as a plain trie, where the deleted cells that are stored in the deletion
+    /// branch are given as their deletion time (see [TrieBackedRow#cellOrDeletedCell]). If the column has no
+    /// deletions, this is the live branch, which also has the complex column marker.
+    private Trie<Object> cellsTrie()
+    {
+        return hasDeletionBranch() ? data.mergedTrie(TrieBackedRow::cellOrDeletedCell) : data.contentOnlyTrie();
+    }
+
     @Override
     public int cellsCount()
     {
         // If this class is used by multiple threads (which would be quite rare), the code below can race but the race
         // is benign -- at worst we can walk the trie multiple times.
         if (cellCount < 0)
-            cellCount = Iterators.size(data.contentOnlyTrie().filteredValuesIterator(Direction.FORWARD, CellData.class));
+            cellCount = Iterators.size(Iterators.filter(cellsTrie().valueIterator(), TrieBackedComplexColumn::isCell));
         return cellCount;
     }
 
     @Override
     public Cell<?> getCell(CellPath path)
     {
-        Object cell = data.get(TrieBackedRow.cellKey(-1, column, path));
-        if (cell == null || cell instanceof Cell)
+        ByteComparable key = TrieBackedRow.cellKey(-1, column, path);
+        Object cell = data.get(key);
+        if (cell == null)
+            return hasDeletionBranch() ? TrieBackedRow.deletedCell(data, key, column, path) : null;
+        if (cell instanceof Cell)
             return (Cell<?>) cell;
         return ((CellData<?, ?>) cell).toCell(column, path);
     }
@@ -88,24 +124,26 @@ public class TrieBackedComplexColumn extends ComplexColumnData
     @Override
     public Cell<?> getCellByIndex(int idx)
     {
-        var entry = Iterators.get(data.contentOnlyTrie().filteredEntryIterator(Direction.FORWARD, CellData.class), idx, null);
+        var entry = Iterators.get(Iterators.filter(cellsTrie().entryIterator(Direction.FORWARD), e -> isCell(e.getValue())), idx, null);
         if (entry == null)
             throw new IndexOutOfBoundsException();
-        return cellDataToCell(entry.getValue(), entry.getKey());
+        return toCell(entry.getValue(), entry.getKey().getPreencodedBytes());
     }
 
-    private Cell<?> cellDataToCell(CellData<?, ?> value, byte[] keyBytes, int keyLength)
+    /// Convert a cell or the deletion time of a deleted cell, found at the given path in the column's trie, to a cell.
+    private Cell<?> toCell(Object value, byte[] keyBytes, int keyLength)
     {
-        if (value instanceof Cell || value == null)
-            return (Cell<?>) value;
-        return value.toCell(column, TrieBackedRow.cellPath(column, ByteSource.preencoded(keyBytes, 0, keyLength)));
+        return toCell(value, ByteSource.preencoded(keyBytes, 0, keyLength));
     }
 
-    private Cell<?> cellDataToCell(CellData<?, ?> value, ByteComparable.Preencoded key)
+    private Cell<?> toCell(Object value, ByteSource.Peekable key)
     {
-        if (value instanceof Cell || value == null)
+        if (value instanceof Cell)
             return (Cell<?>) value;
-        return value.toCell(column, TrieBackedRow.cellPath(column, key.getPreencodedBytes()));
+        CellPath path = TrieBackedRow.cellPath(column, key);
+        if (value instanceof CellData)
+            return ((CellData<?, ?>) value).toCell(column, path);
+        return TrieBackedRow.deletedCell(column, path, (DeletionTime) value);
     }
 
     @VisibleForTesting
@@ -122,31 +160,47 @@ public class TrieBackedComplexColumn extends ComplexColumnData
 
     class CellsWithPath extends TrieEntriesIterator.WithNullFiltering<Object, Cell<?>>
     {
+        /// The path of the last live cell given, tracked in reverse walks only.
+        private CellPath lastLivePath;
+        private final boolean reverse;
+
         protected CellsWithPath(Trie<Object> trie, Direction direction)
         {
             super(trie, direction);
+            this.reverse = !direction.isForward();
         }
 
         @Override
         protected Cell<?> mapContent(Object content, byte[] bytes, int byteLength)
         {
-            if (!(content instanceof CellData))
+            if (!isCell(content))
                 return null;
 
-            return cellDataToCell((CellData<?, ?>) content, bytes, byteLength);
+            Cell<?> cell = toCell(content, bytes, byteLength);
+            if (reverse)
+            {
+                // When walking in reverse, deletions are presented after the branch of their position, i.e. a deleted
+                // cell is not combined with a live cell in the same position but is given separately, right after it.
+                // Such a deleted cell is superseded by the live one and must not be shown (see cellOrDeletedCell).
+                if (content instanceof CellData)
+                    lastLivePath = cell.path();
+                else if (cell.path().equals(lastLivePath))
+                    return null;
+            }
+            return cell;
         }
     }
 
     @Override
     public Iterator<Cell<?>> iterator()
     {
-        return new CellsWithPath(data.contentOnlyTrie(), Direction.FORWARD);
+        return new CellsWithPath(cellsTrie(), Direction.FORWARD);
     }
 
     @Override
     public Iterator<Cell<?>> reverseIterator()
     {
-        return new CellsWithPath(data.contentOnlyTrie(), Direction.REVERSE);
+        return new CellsWithPath(cellsTrie(), Direction.REVERSE);
     }
 
     @Override
@@ -159,10 +213,10 @@ public class TrieBackedComplexColumn extends ComplexColumnData
             @Override
             protected void content(Object content, byte[] bytes, int byteLength)
             {
-                if (!(content instanceof CellData))
+                if (!isCell(content))
                     return;
 
-                Cell<?> c = cellDataToCell((CellData<?, ?>) content, bytes, byteLength);
+                Cell<?> c = toCell(content, bytes, byteLength);
                 longValue = accumulator.apply(c, longValue);
             }
 
@@ -172,7 +226,7 @@ public class TrieBackedComplexColumn extends ComplexColumnData
                 return this;
             }
         }
-        return data.process(Direction.FORWARD, new Accumulator()).longValue;
+        return cellsTrie().process(Direction.FORWARD, new Accumulator()).longValue;
     }
 
     @Override
@@ -185,10 +239,10 @@ public class TrieBackedComplexColumn extends ComplexColumnData
             @Override
             protected void content(Object content, byte[] bytes, int byteLength)
             {
-                if (!(content instanceof CellData))
+                if (!isCell(content))
                     return;
 
-                Cell<?> c = cellDataToCell((CellData<?, ?>) content, bytes, byteLength);
+                Cell<?> c = toCell(content, bytes, byteLength);
                 longValue = accumulator.apply(arg, c, longValue);
             }
 
@@ -198,7 +252,7 @@ public class TrieBackedComplexColumn extends ComplexColumnData
                 return this;
             }
         }
-        return data.process(Direction.FORWARD, new Accumulator()).longValue;
+        return cellsTrie().process(Direction.FORWARD, new Accumulator()).longValue;
     }
 
     @Override

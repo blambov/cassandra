@@ -97,7 +97,7 @@ public class TrieBackedRow extends AbstractRow
                                                                                                         LivenessInfo.EMPTY);
     static final Object2IntHashMap<ColumnIdentifier> EMPTY_COLUMN_IDS = makeColumnIdsMap(Columns.NONE);
 
-    private static final long EMPTY_SIZE = ObjectSizes.measure(new TrieBackedRow(Columns.NONE, EMPTY_COLUMN_IDS, Clustering.EMPTY, LivenessInfo.EMPTY, Row.Deletion.LIVE, 0, EMPTY_ROW));
+    private static final long EMPTY_SIZE = ObjectSizes.measure(new TrieBackedRow(Columns.NONE, EMPTY_COLUMN_IDS, Clustering.EMPTY, LivenessInfo.EMPTY, Row.Deletion.LIVE, 0, false, EMPTY_ROW));
 
     static final int COLUMN_NOT_PRESENT = -1;
 
@@ -131,7 +131,15 @@ public class TrieBackedRow extends AbstractRow
     ///  - A Cell for each (simple or complex) cell of the row
     ///    - Cells may be expiring or even expired (not really expected for memtables but possible)
     ///  - Deletion branch with tombstones
+    ///    - This has the row and complex column deletions, and can also have deleted cells, i.e. cells that are
+    ///      tombstones or have expired, which are stored as point deletions at the path of the cell instead of in the
+    ///      live branch (see [TrieTombstoneMarker#cellDeletion]). This class presents them as tombstone cells.
     private final DeletionAwareTrie<Object, TrieTombstoneMarker> data;
+
+    /// Whether the deletion branch has anything, and thus whether the row can have deleted cells stored as deletions.
+    /// A row that has deletions always has a marker at the root of its deletion branch (its row deletion, or at least
+    /// a row-level marker); we use the presence of that marker to tell.
+    private final boolean hasDeletionBranch;
 
     /// Copy of the row's liveness info (also stored at the root of the trie).
     private final LivenessInfo livenessInfo;
@@ -247,6 +255,7 @@ public class TrieBackedRow extends AbstractRow
                                  getLivenessInfo(data),
                                  deletion,
                                  minLocalDeletionTime,
+                                 deletionRoot != null,
                                  data);
     }
 
@@ -256,11 +265,13 @@ public class TrieBackedRow extends AbstractRow
                           LivenessInfo livenessInfo,
                           Deletion deletion,
                           long minLocalDeletionTime,
+                          boolean hasDeletionBranch,
                           DeletionAwareTrie<Object, TrieTombstoneMarker> data)
     {
         this.deletion = deletion;
         this.livenessInfo = livenessInfo;
         this.minLocalDeletionTime = minLocalDeletionTime;
+        this.hasDeletionBranch = hasDeletionBranch;
         assert data != null;
         this.columns = columns;
         this.columnIds = columnIds;
@@ -304,7 +315,7 @@ public class TrieBackedRow extends AbstractRow
     {
         assert !deletion.isLive();
         RangeTrie<TrieTombstoneMarker> deletionTrie = rowDeletionTrie(deletion);
-        return new TrieBackedRow(Columns.NONE, EMPTY_COLUMN_IDS, clustering, LivenessInfo.EMPTY, Deletion.regular(deletion), Long.MIN_VALUE,
+        return new TrieBackedRow(Columns.NONE, EMPTY_COLUMN_IDS, clustering, LivenessInfo.EMPTY, Deletion.regular(deletion), Long.MIN_VALUE, true,
                                  DeletionAwareTrie.deletionBranch(ByteComparable.EMPTY, BYTE_COMPARABLE_VERSION, deletionTrie));
     }
 
@@ -488,9 +499,15 @@ public class TrieBackedRow extends AbstractRow
         else
         {
             // The row deletion marker may remain even if the data is deleted/filtered out.
-            // Check for the existence of a deletion boundary
-            return !data.deletionBranchAtRoot().filteredValuesIterator(Direction.FORWARD, TrieTombstoneMarker.Boundary.class).hasNext();
+            // Check for the existence of a deletion boundary or a deleted cell.
+            return !hasDeletions(data.deletionBranchAtRoot());
         }
+    }
+
+    /// Whether the given deletion branch has any deletion, i.e. anything but level markers.
+    private static boolean hasDeletions(RangeTrie<TrieTombstoneMarker> deletionBranch)
+    {
+        return Iterators.any(deletionBranch.valueIterator(), marker -> !(marker instanceof TrieTombstoneMarker.LevelMarker));
     }
 
     @Override
@@ -515,7 +532,7 @@ public class TrieBackedRow extends AbstractRow
             if (info != null && info != LivenessInfo.EMPTY)
                 return false;
 
-            // - a cell
+            // - a cell (the deleted cells that are stored in the deletion branch are deletions, and do not count)
             return !data.contentOnlyTrie().filteredValuesIterator(Direction.FORWARD, CellData.class).hasNext();
         }
     }
@@ -650,11 +667,59 @@ public class TrieBackedRow extends AbstractRow
 
     private Cell<?> getCellInternal(ColumnMetadata c, CellPath path)
     {
-        Object o = data.get(cellKey(c, path));
-        if (o == null || o instanceof Cell)
+        ByteComparable key = cellKey(c, path);
+        Object o = data.get(key);
+        if (o == null)
+            return hasDeletionBranch ? deletedCell(data, key, c, path) : null;
+        if (o instanceof Cell)
             return (Cell<?>) o;
         CellData<?, ?> cellData = (CellData<?, ?>) o;
         return cellData.toCell(c, path);
+    }
+
+    /// Returns the cell that a deletion time stored for a deleted cell (see [TrieTombstoneMarker#cellDeletion]) stands
+    /// for, i.e. a tombstone with the cell's timestamp and local deletion time.
+    public static Cell<?> deletedCell(ColumnMetadata column, CellPath path, DeletionTime cellDeletion)
+    {
+        return BufferCell.tombstone(column, cellDeletion.markedForDeleteAt(), cellDeletion.localDeletionTime(), path);
+    }
+
+    /// Returns the deleted cell that the deletion branch of the given row or complex column trie has at the given key,
+    /// if there is one.
+    static Cell<?> deletedCell(DeletionAwareTrie<Object, TrieTombstoneMarker> data, ByteComparable key, ColumnMetadata column, CellPath path)
+    {
+        // This returns either the marker at the given position, or a covering state, which is not a point marker.
+        TrieTombstoneMarker marker = data.deletionBranchAtRoot().applicableRange(key);
+        TrieTombstoneMarker.Covering cellDeletion = marker != null ? marker.cellDeletion() : null;
+        return cellDeletion != null ? deletedCell(column, path, cellDeletion) : null;
+    }
+
+    /// Combine data in the live and deletion branches to find the cells of a row or complex column, including the
+    /// deleted cells that are stored in the deletion branch. The latter are given as their deletion time
+    /// (a [TrieTombstoneMarker.Covering] of the `CELL` kind), to be converted using [#deletedCell].
+    ///
+    /// If a position has both a cell and a deleted cell, the cell survived the deletion and is thus the newer of the
+    /// two.
+    static Object cellOrDeletedCell(Object content, TrieTombstoneMarker marker)
+    {
+        if (content instanceof CellData)
+            return content;
+        return marker != null ? marker.cellDeletion() : null;
+    }
+
+    /// Returns true if the given row or complex column trie has a cell, live or deleted.
+    static boolean hasCells(DeletionAwareTrie<Object, TrieTombstoneMarker> data)
+    {
+        if (data.contentOnlyTrie().filteredValuesIterator(Direction.FORWARD, CellData.class).hasNext())
+            return true;
+        return Iterators.any(data.deletionBranchAtRoot().valueIterator(), marker -> marker.cellDeletion() != null);
+    }
+
+    /// A view of the cells of this row as a plain trie, whose content is as given by [#cellOrDeletedCell] (plus, if the
+    /// row has no deletions, the non-cell content of the live branch).
+    private Trie<Object> cellsTrie()
+    {
+        return hasDeletionBranch ? data.mergedTrie(TrieBackedRow::cellOrDeletedCell) : data.contentOnlyTrie();
     }
 
     @Override
@@ -680,7 +745,7 @@ public class TrieBackedRow extends AbstractRow
         if (TrieTombstoneMarker.applicableDeletionAtRoot(tail) != null)
             return false;
         // otherwise it's empty if it has no cells
-        return !tail.filteredValuesIterator(Direction.FORWARD, CellData.class).hasNext();
+        return !hasCells(tail);
     }
 
     @Override
@@ -705,9 +770,9 @@ public class TrieBackedRow extends AbstractRow
         };
     }
 
-    /// Combine data in the live and deletion branches to identify column roots: a cell of a simple column, or the
-    /// root of a complex column, which the live branch marks if the column has cells, and the deletion branch if it
-    /// has a complex deletion (see [TrieTombstoneMarker.LevelMarker#COLUMN]).
+    /// Combine data in the live and deletion branches to identify column roots: a cell or deleted cell of a simple
+    /// column, or the root of a complex column, which the live branch marks if the column has cells, and the
+    /// deletion branch if it has a complex deletion or deleted cells (see [TrieTombstoneMarker.LevelMarker#COLUMN]).
     ///
     /// The deletion branch marks a complex column on both the descent and the return path. The branch of the column
     /// is skipped by the users of this, thus only the first of the two is met (in any direction).
@@ -719,8 +784,10 @@ public class TrieBackedRow extends AbstractRow
             return content;
         if (marker == null)
             return null; // any other content in the live part of the trie is not a column root
-        // Other markers (the row's) are not column roots.
-        return marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN) ? COMPLEX_COLUMN_MARKER : null;
+        if (marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN))
+            return COMPLEX_COLUMN_MARKER;
+        // The deleted cell of a simple column, if this is one. Other markers (the row's) are not column roots.
+        return marker.cellDeletion();
     }
 
     static class ColumnDataIterator extends TrieTailsIterator.DeletionAware<Object, TrieTombstoneMarker, Object, ColumnData>
@@ -737,10 +804,15 @@ public class TrieBackedRow extends AbstractRow
         protected ColumnData mapContent(Object value, DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie, byte[] bytes, int byteLength)
         {
             // value is given by combineDataAndDeletionForColumnIterator above
-            if (value != COMPLEX_COLUMN_MARKER)
+            if (value == COMPLEX_COLUMN_MARKER)
+                return new TrieBackedComplexColumn(columnMetadataFromPath(bytes, byteLength, columns), tailTrie);
+            if (value instanceof CellData)
                 return cellFromCellData((CellData<?, ?>) value, bytes, byteLength, columns);
 
-            return new TrieBackedComplexColumn(columnMetadataFromPath(bytes, byteLength, columns), tailTrie);
+            // A deleted cell. Those of complex columns are under their column's marker, which we do not go past.
+            ColumnMetadata column = columnMetadataFromPath(bytes, byteLength, columns);
+            assert !column.isComplex() : "Deleted cell of complex column " + column + " without a column marker";
+            return deletedCell(column, null, (DeletionTime) value);
         }
     }
 
@@ -759,6 +831,17 @@ public class TrieBackedRow extends AbstractRow
         long columnIdx = ByteSourceInverse.getVariableLengthUnsignedInteger(pathBytes);
         ColumnMetadata column = columns.getSimple((int) columnIdx);
         return value.toCell(column, column.isComplex() ? cellPath(column, pathBytes) : null);
+    }
+
+    /// Returns the cell for what [#cellOrDeletedCell] gives for the given path in a row's trie.
+    public static Cell<?> cellFromCellOrDeletedCell(Object value, byte[] bytes, int byteLength, Columns columns)
+    {
+        if (value instanceof CellData)
+            return cellFromCellData((CellData<?, ?>) value, bytes, byteLength, columns);
+        ByteSource.Peekable pathBytes = ByteSource.preencoded(bytes, 0, byteLength);
+        long columnIdx = ByteSourceInverse.getVariableLengthUnsignedInteger(pathBytes);
+        ColumnMetadata column = columns.getSimple((int) columnIdx);
+        return deletedCell(column, column.isComplex() ? cellPath(column, pathBytes) : null, (DeletionTime) value);
     }
 
     /// Count the columns in the provided data trie (a row or a partition trie). This includes simple and complex
@@ -797,7 +880,7 @@ public class TrieBackedRow extends AbstractRow
     @Override
     public Iterable<Cell<?>> cells()
     {
-        return () -> new CellsWithPath(data.contentOnlyTrie(), Direction.FORWARD);
+        return () -> new CellsWithPath(cellsTrie(), Direction.FORWARD);
     }
 
     @Override
@@ -810,13 +893,14 @@ public class TrieBackedRow extends AbstractRow
             @Override
             public void content(Object content)
             {
-                if (content instanceof CellData)
+                // a cell, or the deletion time of a deleted cell
+                if (content instanceof CellData || content instanceof DeletionTime)
                     ++count;
             }
         }
 
         Counter counter = new Counter();
-        data.process(Direction.FORWARD, counter);  // process only the live path
+        cellsTrie().process(Direction.FORWARD, counter);
         return counter.count;
     }
 
@@ -845,6 +929,7 @@ public class TrieBackedRow extends AbstractRow
                                      activeDeletion.deletes(livenessInfo) ? LivenessInfo.EMPTY : livenessInfo,
                                      Deletion.regular(activeDeletion),
                                      Long.MIN_VALUE,
+                                     true,
                                      applyAndSetActiveDeletion(data, activeDeletion));
         }
 
@@ -1009,7 +1094,7 @@ public class TrieBackedRow extends AbstractRow
                                                                                         TrieBackedRow::deleteData,
                                                                                         TrieTombstoneMarker::mergeUpdate,
                                                                                         true);
-        return new TrieBackedRow(columns, columnIds, clustering, getLivenessInfo(newData), getDeletion(newData), Long.MIN_VALUE, newData);
+        return new TrieBackedRow(columns, columnIds, clustering, getLivenessInfo(newData), getDeletion(newData), Long.MIN_VALUE, true, newData);
     }
 
     @Override
@@ -1051,6 +1136,9 @@ public class TrieBackedRow extends AbstractRow
     }
 
 
+    /// @inheritDoc
+    /// The deleted cells that are stored in the deletion branch are not given to the cell function, and remain
+    /// unchanged.
     @Override
     public Row transformAndFilter(UnaryOperator<LivenessInfo> livenessInfoFunction,
                                   CellTransformer cellFunction)
@@ -1118,7 +1206,7 @@ public class TrieBackedRow extends AbstractRow
         {
             throw new AssertionError(e);
         }
-        return new TrieBackedRow(columns, columnIds, cloner.clone(clustering), livenessInfo, deletion, minLocalDeletionTime, newTrie);
+        return new TrieBackedRow(columns, columnIds, cloner.clone(clustering), livenessInfo, deletion, minLocalDeletionTime, hasDeletionBranch, newTrie);
     }
 
     /// Materializes the given row branch of a trie (e.g. a memtable row) directly as a [BTreeRow], cloning every cell
@@ -1149,12 +1237,19 @@ public class TrieBackedRow extends AbstractRow
     }
 
     /// Combine data in the live and deletion branches to find the cells and the complex column deletions of a row.
+    /// The deleted cells that are stored in the deletion branch are given as their deletion time, which has the `CELL`
+    /// kind.
     private static Object cellOrComplexDeletion(Object content, TrieTombstoneMarker marker)
     {
         if (content instanceof CellData)
             return content;
         if (marker == null)
             return null;
+        // This must be checked before looking for a complex deletion: what succeeds a deleted cell is the deletion
+        // that encloses it, which can be a complex deletion.
+        TrieTombstoneMarker.Covering cellDeletion = marker.cellDeletion();
+        if (cellDeletion != null)
+            return cellDeletion;
         // A complex column deletion is introduced by a marker at the column's root. Other markers (row deletion at
         // the row root, ends of deletion ranges) are not needed: the row deletion is given separately.
         TrieTombstoneMarker.Covering introducedDeletion = marker.succedingState(Direction.FORWARD);
@@ -1163,8 +1258,8 @@ public class TrieBackedRow extends AbstractRow
         return null;
     }
 
-    /// Walker over the result of [#cellOrComplexDeletion], adding every cell (cloned) and complex column deletion to a
-    /// [BTreeRow.Builder].
+    /// Walker over the result of [#cellOrComplexDeletion], adding every cell (cloned), deleted cell and complex column
+    /// deletion to a [BTreeRow.Builder].
     private static class BTreeRowCopier extends TrieEntriesWalker<Object, BTreeRow>
     {
         private final Columns columns;
@@ -1183,6 +1278,8 @@ public class TrieBackedRow extends AbstractRow
         {
             if (content instanceof CellData)
                 builder.addCell(cellFromCellData((CellData<?, ?>) content, bytes, byteLength, columns).clone(cloner));
+            else if (((TrieTombstoneMarker.Covering) content).deletionKind() == TrieTombstoneMarker.Kind.CELL)
+                builder.addCell(cellFromCellOrDeletedCell(content, bytes, byteLength, columns));
             else
                 builder.addComplexDeletion(columnMetadataFromPath(bytes, byteLength, columns), (DeletionTime) content);
         }
@@ -1347,9 +1444,10 @@ public class TrieBackedRow extends AbstractRow
         @Override
         protected Cell<?> mapContent(Object content, byte[] bytes, int byteLength)
         {
-            if (!(content instanceof CellData))
+            // See cellsTrie() for the content we can be given.
+            if (!(content instanceof CellData || content instanceof DeletionTime))
                 return null;
-            return cellFromCellData((CellData<?, ?>) content, bytes, byteLength, columns);
+            return cellFromCellOrDeletedCell(content, bytes, byteLength, columns);
         }
     }
 
