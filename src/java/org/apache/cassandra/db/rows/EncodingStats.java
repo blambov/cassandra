@@ -111,9 +111,16 @@ public class EncodingStats implements IMeasurableMemory
      * <p>
      * The comments of {@link SerializationHeader#make} applies here too, i.e. the result of
      * merging will be not totally accurate but we can live with that.
+     * <p>
+     * Merging {@link #NO_STATS} with itself gives that very object, see {@link #merge}.
      */
     public EncodingStats mergeWith(EncodingStats that)
     {
+        // NO_STATS has nothing to add to the other side.
+        if (that == NO_STATS)
+            return this;
+        if (this == NO_STATS)
+            return that;
 
         return new EncodingStats(mergeMinTimestamp(this.minTimestamp, that),
                                  mergeMinLocalDeletionTime(this.minLocalDeletionTime, that),
@@ -149,6 +156,10 @@ public class EncodingStats implements IMeasurableMemory
 
     /**
      * Merge one or more EncodingStats, that are lazily materialized from some list of arbitrary type by the provided function
+     * <p>
+     * When all of them are {@link #NO_STATS}, the result is that very object and not a copy of it. Content whose
+     * statistics were not collected reports that object, and is recognised by it (see
+     * {@code PartitionUpdateTrieView}); a merge of such content must report the same.
      */
     public static <V, F extends Function<V, EncodingStats>> EncodingStats merge(List<V> values, F function)
     {
@@ -156,10 +167,14 @@ public class EncodingStats implements IMeasurableMemory
             return function.apply(values.get(0));
 
         Collector collector = new Collector();
+        boolean allNoStats = true;
         for (int i=0, isize=values.size(); i<isize; i++)
         {
             V v = values.get(i);
             EncodingStats stats = function.apply(v);
+            if (stats == NO_STATS)
+                continue;
+            allNoStats = false;
             if (stats.minTimestamp != TIMESTAMP_EPOCH)
                 collector.updateTimestamp(stats.minTimestamp);
             if(stats.minLocalDeletionTime != DELETION_TIME_EPOCH)
@@ -167,7 +182,7 @@ public class EncodingStats implements IMeasurableMemory
             if(stats.minTTL != TTL_EPOCH)
                 collector.updateTTL(stats.minTTL);
         }
-        return collector.get();
+        return allNoStats ? NO_STATS : collector.get();
     }
 
     @Override

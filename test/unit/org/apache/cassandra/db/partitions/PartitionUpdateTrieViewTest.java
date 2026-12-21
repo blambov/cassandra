@@ -174,6 +174,19 @@ public class PartitionUpdateTrieViewTest
         }
     }
 
+    /// Updates made without collecting statistics, merged as the updates of one partition in a batch are. The merge
+    /// has no more statistics than they do, and must say so with `EncodingStats.NO_STATS` itself.
+    @Test
+    public void testMergedUpdatesWithoutCollectedStats()
+    {
+        List<PartitionUpdate> updates = updatesWithoutCollectedStats(metadata, factory);
+        for (int i = 0; i < updates.size(); ++i)
+            for (int j = 0; j < updates.size(); ++j)
+                if (i != j)
+                    compare(factory.merge(Arrays.asList(updates.get(i), updates.get(j))), true);
+        compare(factory.merge(updates), true);
+    }
+
     /// A partition deletion, a row deletion and a complex deletion in updates that the factory makes without collecting
     /// statistics (the b-tree factory gives all of them `EncodingStats.NO_STATS`, the stage 2 factory the first).
     static List<PartitionUpdate> updatesWithoutCollectedStats(TableMetadata metadata, PartitionUpdate.Factory factory)

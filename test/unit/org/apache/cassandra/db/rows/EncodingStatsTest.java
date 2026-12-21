@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db.rows;
 
+import java.util.Collections;
 import java.util.function.Function;
 
 import com.google.common.collect.ImmutableList;
@@ -41,6 +42,27 @@ public class EncodingStatsTest
             EncodingStats.NO_STATS
         ), Function.identity());
         Assert.assertEquals(none, EncodingStats.NO_STATS);
+    }
+
+    /**
+     * {@code NO_STATS} is recognised by identity as saying that statistics were not collected, so merging it with
+     * itself must give the object itself, however the merge is done.
+     */
+    @Test
+    public void testMergeOfNoStatsIsNoStats()
+    {
+        for (int count = 0; count <= 4; ++count)
+            Assert.assertSame("Merging " + count,
+                              EncodingStats.NO_STATS,
+                              EncodingStats.merge(Collections.nCopies(count, EncodingStats.NO_STATS), Function.identity()));
+        Assert.assertSame(EncodingStats.NO_STATS, EncodingStats.NO_STATS.mergeWith(EncodingStats.NO_STATS));
+
+        // Anything else is unchanged by it, whichever side it is on.
+        EncodingStats some = new EncodingStats(1, 2, 3);
+        Assert.assertEquals(some, EncodingStats.NO_STATS.mergeWith(some));
+        Assert.assertEquals(some, some.mergeWith(EncodingStats.NO_STATS));
+        Assert.assertEquals(some, EncodingStats.merge(ImmutableList.of(EncodingStats.NO_STATS, some), Function.identity()));
+        Assert.assertEquals(some, EncodingStats.merge(ImmutableList.of(some, EncodingStats.NO_STATS), Function.identity()));
     }
 
     @Test
