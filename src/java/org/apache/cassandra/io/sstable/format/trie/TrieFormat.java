@@ -44,11 +44,11 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
-import org.apache.cassandra.io.sstable.format.SortedTableScrubber;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.JVMStabilityInspector;
@@ -238,7 +238,18 @@ public class TrieFormat extends AbstractSSTableFormat<TrieTableReader, TrieTable
     @Override
     public void deleteOrphanedComponents(Descriptor descriptor, Set<Component> components)
     {
-        SortedTableScrubber.deleteOrphanedComponents(descriptor, components);
+        File dataFile = descriptor.fileFor(SSTableFormat.Components.DATA);
+        if (components.contains(SSTableFormat.Components.DATA) && dataFile.length() > 0)
+            return;
+
+        // without the data file the other components are of no use
+        logger.warn("Removing orphans for {}: {}", descriptor, components);
+        for (Component component : components)
+        {
+            File file = descriptor.fileFor(component);
+            if (file.exists())
+                file.delete();
+        }
     }
 
     @Override

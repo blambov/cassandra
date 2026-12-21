@@ -25,8 +25,9 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IOOptions;
 import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
-import org.apache.cassandra.io.sstable.format.SortedTableReaderLoadingBuilder;
+import org.apache.cassandra.io.sstable.format.SSTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
@@ -43,7 +44,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 
 /// Opens an existing sstable of the trie format: the statistics with the serialization header, the bloom filter and
 /// the data file. The first and last key come from the statistics.
-public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilder<TrieTableReader, TrieTableReader.Builder>
+public class TrieTableReaderLoadingBuilder extends SSTableReaderLoadingBuilder<TrieTableReader, TrieTableReader.Builder>
 {
     public TrieTableReaderLoadingBuilder(SSTable.Builder<?, ?> builder)
     {
@@ -83,7 +84,8 @@ public class TrieTableReaderLoadingBuilder extends SortedTableReaderLoadingBuild
             validatePartitioner(builder.getTableMetadataRef().getLocal(), validationMetadata);
 
             // A filter that is missing or cannot be loaded is not rebuilt.
-            IFilter filter = online ? loadFilter(validationMetadata) : null;
+            IFilter filter = online ? FilterComponent.maybeLoadBloomFilter(descriptor, components, tableMetadataRef.get(), validationMetadata)
+                                    : null;
             builder.setFilter(filter != null ? filter : FilterFactory.AlwaysPresent);
 
             IPartitioner partitioner = tableMetadataRef.getLocal().partitioner;
