@@ -122,6 +122,33 @@ public class TrieBackedRowTest
         assertEquals(deletionTimestamp, row.minTimestamp());
     }
 
+    /// A row that has cells but no primary key liveness has an empty liveness in its trie to mark the row. The
+    /// timestamp of that must not be taken for one of the row's.
+    @Test
+    public void testRowMinTimestampWithoutPrimaryKeyLiveness()
+    {
+        int v1CellTimestamp = 1000;
+        int v2CellTimestamp = 500;
+        Row row = row(4, cell(v1Metadata, 1, v1CellTimestamp), cell(v2Metadata, 1, v2CellTimestamp)).build();
+        assertTrue(row.primaryKeyLivenessInfo().isEmpty());
+        assertEquals(v2CellTimestamp, row.minTimestamp());
+        assertEquals(v1CellTimestamp, row.maxTimestamp());
+        assertEquals(BTreeRow.asBTreeRow(row).minTimestamp(), row.minTimestamp());
+
+        long nowInSec = FBUtilities.nowInSeconds();
+        DeletionTime rowDeletion = DeletionTime.build(100, nowInSec);
+        DeletionTime columnDeletion = DeletionTime.build(200, nowInSec);
+        for (boolean withLiveness : new boolean[] { false, true })
+            for (DeletionTime deletion : new DeletionTime[] { null, rowDeletion })
+                for (DeletionTime complexDeletion : new DeletionTime[] { null, columnDeletion })
+                {
+                    Row trieRow = buildRow(new TrieBackedRow.Builder(complexMetadata.regularColumns()), withLiveness, deletion, complexDeletion, complexDeletion);
+                    Row btreeRow = buildRow(BTreeRow.unsortedBuilder(), withLiveness, deletion, complexDeletion, complexDeletion);
+                    assertEquals(trieRow.toString(), btreeRow.minTimestamp(), trieRow.minTimestamp());
+                    assertEquals(trieRow.toString(), btreeRow.maxTimestamp(), trieRow.maxTimestamp());
+                }
+    }
+
     @Test
     public void testToBTreeRow()
     {
