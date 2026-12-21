@@ -30,6 +30,8 @@ import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.quicktheories.core.Gen;
 
@@ -367,6 +369,165 @@ public class TrieTombstoneMarkerTest
         // On their own, level markers are only worth keeping for what is under them.
         for (TrieTombstoneMarker.LevelMarker level : TrieTombstoneMarker.LevelMarker.values())
             assertFalse(TrieBackedRow.shouldPreserveContentWithoutChildren(level));
+    }
+
+    // ========== Deleted Cell Tests ==========
+
+    @Test
+    public void testCellDeletionCreation()
+    {
+        TrieTombstoneMarker.Covering enclosing = TrieTombstoneMarker.covering(DeletionTime.build(100, 50), TrieTombstoneMarker.Kind.ROW);
+        for (TrieTombstoneMarker.Covering sides : new TrieTombstoneMarker.Covering[] { null, enclosing })
+        {
+            TrieTombstoneMarker marker = TrieTombstoneMarker.cellDeletion(150, 55, sides);
+            assertTrue(marker.isBoundary());
+            assertEquals(DeletionTime.build(150, 55), marker.cellDeletion());
+            assertEquals(TrieTombstoneMarker.Kind.CELL, marker.cellDeletion().deletionKind());
+            assertSame(marker.cellDeletion(), marker.pointDeletion());
+            assertSame(marker.cellDeletion(), marker.applicableToPointForward());
+            assertSame(marker.cellDeletion(), marker.applicableToPointReverse());
+            // The deletion that encloses the cell continues on both sides.
+            assertSame(sides, marker.leftDeletion());
+            assertSame(sides, marker.rightDeletion());
+            assertSame(sides, marker.precedingState(Direction.FORWARD));
+            assertSame(sides, marker.precedingState(Direction.REVERSE));
+            assertFalse(marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW));
+            assertNull(marker.withoutPointDeletion());
+        }
+
+        // Other markers do not store deleted cells.
+        assertNull(enclosing.cellDeletion());
+        assertNull(TrieTombstoneMarker.point(DeletionTime.build(150, 55), TrieTombstoneMarker.Kind.ROW).cellDeletion());
+        assertNull(TrieTombstoneMarker.make(null, enclosing, TrieTombstoneMarker.LevelMarker.ROW).cellDeletion());
+        assertNull(TrieTombstoneMarker.LevelMarker.ROW.cellDeletion());
+        assertSame(enclosing, enclosing.withoutPointDeletion());
+    }
+
+    @Test
+    public void testCellDeletionTime()
+    {
+        ColumnMetadata column = ColumnMetadata.regularColumn("ks", "tbl", "v", Int32Type.instance);
+        // A tombstone has the time of its deletion.
+        assertEquals(1000, TrieTombstoneMarker.cellDeletionTime(BufferCell.tombstone(column, 5, 1000)));
+        // An expired cell becomes a tombstone made when the cell was written, as it does when purged.
+        Cell<?> expiring = BufferCell.expiring(column, 5, 100, 1000, ByteBufferUtil.bytes(1));
+        assertEquals(1100, expiring.localDeletionTime());
+        assertEquals(1000, TrieTombstoneMarker.cellDeletionTime(expiring));
+        assertEquals(expiring.purge((timestamp, localDeletionTime) -> false, 1100).localDeletionTime(),
+                     TrieTombstoneMarker.cellDeletionTime(expiring));
+    }
+
+    /// A deleted cell is shadowed like a live one: by any deletion whose timestamp is not lower, whatever the local
+    /// deletion times.
+    @Test
+    public void testCellDeletionMergeWithCovering()
+    {
+        qt().forAll(deletionTimeGen(), deletionTimeGen())
+            .checkAssert((cellDt, coveringDt) -> {
+                TrieTombstoneMarker cell = TrieTombstoneMarker.cellDeletion(cellDt.markedForDeleteAt(), cellDt.localDeletionTime(), null);
+                TrieTombstoneMarker.Covering covering = TrieTombstoneMarker.covering(coveringDt, TrieTombstoneMarker.Kind.ROW);
+                boolean survives = cellDt.markedForDeleteAt() > coveringDt.markedForDeleteAt();
+
+                for (TrieTombstoneMarker merged : new TrieTombstoneMarker[] { cell.mergeWith(covering), covering.mergeWith(cell) })
+                {
+                    if (survives)
+                    {
+                        assertEquals(cellDt, merged.cellDeletion());
+                        assertEquals(coveringDt, merged.leftDeletion());
+                        assertEquals(coveringDt, merged.rightDeletion());
+                    }
+                    else
+                    {
+                        // Only the covering deletion remains, which is not a boundary to be reported.
+                        assertFalse(merged.isBoundary());
+                        assertEquals(coveringDt, merged);
+                    }
+                }
+
+                TrieTombstoneMarker dropped = cell.dropShadowed(covering);
+                if (survives)
+                    assertEquals(cell, dropped);
+                else
+                    assertNull(dropped);
+            });
+    }
+
+    @Test
+    public void testCellDeletionMergeWithCellDeletion()
+    {
+        qt().forAll(deletionTimeGen(), deletionTimeGen(), deletionTimeGen())
+            .checkAssert((dt1, dt2, enclosingDt) -> {
+                TrieTombstoneMarker.Covering enclosing = TrieTombstoneMarker.covering(enclosingDt, TrieTombstoneMarker.Kind.COLUMN);
+                TrieTombstoneMarker c1 = TrieTombstoneMarker.cellDeletion(dt1.markedForDeleteAt(), dt1.localDeletionTime(), null);
+                TrieTombstoneMarker c2 = TrieTombstoneMarker.cellDeletion(dt2.markedForDeleteAt(), dt2.localDeletionTime(), null);
+                DeletionTime higher = dt1.supersedes(dt2) ? dt1 : dt2;
+
+                // As between two tombstones of a cell, the higher timestamp wins, then the higher local deletion time.
+                assertEquals(higher, c1.mergeWith(c2).cellDeletion());
+                assertEquals(higher, c2.mergeWith(c1).cellDeletion());
+
+                // One of the two can be under a deletion that shadows the other. Nothing shadowed may remain.
+                if (dt2.markedForDeleteAt() > enclosingDt.markedForDeleteAt())
+                {
+                    TrieTombstoneMarker c2Enclosed = TrieTombstoneMarker.cellDeletion(dt2.markedForDeleteAt(), dt2.localDeletionTime(), enclosing);
+                    for (TrieTombstoneMarker merged : new TrieTombstoneMarker[] { c1.mergeWith(c2Enclosed), c2Enclosed.mergeWith(c1) })
+                    {
+                        assertEquals(higher, merged.cellDeletion());
+                        assertEquals(enclosingDt, merged.leftDeletion());
+                        assertEquals(enclosingDt, merged.rightDeletion());
+                    }
+                }
+            });
+    }
+
+    @Test
+    public void testCellDeletionMergeWithCellDeletionUnderDeletion()
+    {
+        TrieTombstoneMarker.Covering enclosing = TrieTombstoneMarker.covering(DeletionTime.build(100, 50), TrieTombstoneMarker.Kind.ROW);
+        // Survives the deletion that encloses it.
+        TrieTombstoneMarker enclosed = TrieTombstoneMarker.cellDeletion(120, 50, enclosing);
+        // Does not survive that deletion, and is itself superseded by the other.
+        TrieTombstoneMarker shadowed = TrieTombstoneMarker.cellDeletion(100, 60, null);
+        for (TrieTombstoneMarker merged : new TrieTombstoneMarker[] { enclosed.mergeWith(shadowed), shadowed.mergeWith(enclosed) })
+        {
+            assertEquals(DeletionTime.build(120, 50), merged.cellDeletion());
+            assertEquals(enclosing, merged.leftDeletion());
+            assertEquals(enclosing, merged.rightDeletion());
+        }
+
+        // When both are under deletions that they survive, the result is under the higher of the deletions, which the
+        // higher of the cells survives.
+        TrieTombstoneMarker.Covering newer = TrieTombstoneMarker.covering(DeletionTime.build(130, 50), TrieTombstoneMarker.Kind.ROW);
+        TrieTombstoneMarker underNewer = TrieTombstoneMarker.cellDeletion(140, 50, newer);
+        for (TrieTombstoneMarker merged : new TrieTombstoneMarker[] { enclosed.mergeWith(underNewer), underNewer.mergeWith(enclosed) })
+        {
+            assertEquals(DeletionTime.build(140, 50), merged.cellDeletion());
+            assertEquals(newer, merged.leftDeletion());
+            assertEquals(newer, merged.rightDeletion());
+        }
+    }
+
+    /// Purging and other mappings of deletion times apply to deleted cells as they do to other deletions.
+    @Test
+    public void testCellDeletionMap()
+    {
+        TrieTombstoneMarker.Covering enclosing = TrieTombstoneMarker.covering(DeletionTime.build(100, 50), TrieTombstoneMarker.Kind.ROW);
+        TrieTombstoneMarker cell = TrieTombstoneMarker.cellDeletion(150, 55, enclosing);
+
+        assertSame(cell, cell.map(dt -> dt));
+        // The deleted cell is purged, the enclosing deletion remains.
+        TrieTombstoneMarker mapped = cell.map(dt -> dt.markedForDeleteAt() == 150 ? null : dt);
+        assertNull(mapped.cellDeletion());
+        assertFalse(mapped.isBoundary());
+        assertEquals(enclosing, mapped);
+        // The enclosing deletion is purged, the deleted cell remains.
+        mapped = cell.map(dt -> dt.markedForDeleteAt() == 100 ? null : dt);
+        assertEquals(DeletionTime.build(150, 55), mapped.cellDeletion());
+        assertEquals(TrieTombstoneMarker.Kind.CELL, mapped.cellDeletion().deletionKind());
+        assertNull(mapped.leftDeletion());
+        assertNull(mapped.rightDeletion());
+        // Both are purged.
+        assertNull(cell.map(dt -> null));
     }
 
     // ========== Point Marker Tests ==========

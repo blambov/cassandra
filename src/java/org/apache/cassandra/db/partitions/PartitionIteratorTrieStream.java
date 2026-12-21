@@ -55,8 +55,17 @@ import static org.apache.cassandra.db.tries.EntryStreamTrie.IS_ON_RETURN_PATH;
 /// (e.g. cells deleted by a column deletion). As sorting this out does not cost us much, we always filter out
 /// self-deletions.
 ///
+/// The stream can also be asked to present deleted cells as deletions. In this mode a cell that is not live at the
+/// given time (a tombstone, or an expiring cell that has expired) is not presented as content, but as a point deletion
+/// at the cell's path in the deletion branch (see [TrieTombstoneMarker#cellDeletion]), which walks over the live data
+/// do not see. This is for content that is to be stored as it is given (i.e. sstables). It is not used for writes to
+/// memtables: these cannot move a cell when it expires, and thus have to deal with deleted cells in the live branch
+/// anyway.
+///
 /// The resulting cursor may have some unproductive markers (e.g. row-level markers) when it is not easy
-/// or possible to check in advance if relevant child content is present (e.g. because of self-deletion).
+/// or possible to check in advance if relevant child content is present (e.g. because of self-deletion, because
+/// all the cells of a row or complex column are presented as deletions, or because none of the cells of a complex
+/// column are).
 class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object, TrieTombstoneMarker>
 {
     private enum Stage
@@ -71,7 +80,11 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
     final TableMetadata metadata;
     final ClusteringComparator comparator;
     final UnfilteredPartitionIterator source;
+    /// The time used to decide if a row may have deletions and, if [#deletedCellsAsDeletions] is set, which cells are
+    /// deleted.
     final long nowInSeconds;
+    /// Whether cells that are not live at [#nowInSeconds] are presented as deletions.
+    final boolean deletedCellsAsDeletions;
     final Object2IntHashMap<ColumnIdentifier> columnIdsStatic;
     final Object2IntHashMap<ColumnIdentifier> columnIdsRegular;
     Object2IntHashMap<ColumnIdentifier> columnIds;
@@ -89,11 +102,16 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
     TrieTombstoneMarker.Covering rowDeletion;
     Iterator<ColumnData> columns;
     boolean rowHasDeletions;
+    /// True if the cells of the current row must be checked for liveness to present the deleted ones as deletions.
+    boolean rowMayHaveDeletedCells;
 
     /// Position of the end of the column key in the composite trie key (i.e. length of partition key plus length of
     /// clustering key plus length of column id). Used to reset the path length when moving to another complex cell.
     int columnKeyEndLength;
     TrieTombstoneMarker.Covering columnDeletion;
+    /// Whether the current complex column has been given a column marker in the deletion branch, which we must then
+    /// also issue on the return path.
+    boolean columnHasMarker;
     Iterator<Cell<?>> complexCells;
 
     /// Content selected to be presented by [#content].
@@ -106,11 +124,19 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
 
     Stage nextStage;
 
-    PartitionIteratorTrieStream(UnfilteredPartitionIterator source, long nowInSeconds)
+    /// @param nowInSeconds The time for which to check if a row has deletions (see [Row#hasDeletion]). If
+    ///                     `deletedCellsAsDeletions` is set, this must be the current time, as it also decides which
+    ///                     cells are deleted. Otherwise the value only makes a difference to the unproductive markers
+    ///                     that are presented: a row with content that expires by the given time is given row markers
+    ///                     in the deletion branch even if it has no deletions (`CellData.MAX_DELETION_TIME - 1` does
+    ///                     so for all rows with expiring content).
+    /// @param deletedCellsAsDeletions Whether to present the cells that are not live at `nowInSeconds` as deletions.
+    PartitionIteratorTrieStream(UnfilteredPartitionIterator source, long nowInSeconds, boolean deletedCellsAsDeletions)
     {
         this.metadata = source.metadata();
         this.comparator = metadata.comparator;
         this.nowInSeconds = nowInSeconds;
+        this.deletedCellsAsDeletions = deletedCellsAsDeletions;
         this.columnIdsStatic = metadata.hasStaticColumns() ? TrieBackedRow.columnIdsMap(metadata.staticColumns()) : null;
         this.columnIdsRegular = TrieBackedRow.columnIdsMap(metadata.regularColumns());
 
@@ -152,7 +178,7 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
                         return issueComplexCell(complexCells.next(), receiver);
 
                     // no more cells, end the column
-                    if (columnDeletion != rowDeletion)
+                    if (columnHasMarker)
                     {
                         receiver.resetPathLength(columnKeyEndLength);
                         return issueBoundary(columnDeletion, rowDeletion, TrieTombstoneMarker.LevelMarker.COLUMN, IS_ON_RETURN_PATH, Stage.GET_COLUMN);
@@ -203,10 +229,15 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
         int features = HAS_CONTENT;
         currentContent = PARTITION_MARKER;
 
+        // The statistics only tell us if something in the source has a local deletion time. That can be a deletion,
+        // but also a cell or liveness that is still to expire, which needs no deletion branch. They cannot tell the
+        // two apart (in particular, comparing with the current time does not: a deletion made by a node whose clock
+        // is ahead of ours has a local deletion time in our future), thus we root a deletion branch whenever there
+        // is a local deletion time, and leave it empty if the rows turn out to have no deletions.
         // Updates made without collecting statistics have NO_STATS, which does not tell if they have deletions.
         EncodingStats stats = rowIterator.stats();
         long minLocalDeletionTime = stats.getMinLocalDeletionTime();
-        boolean partitionHasDeletions = minLocalDeletionTime <= nowInSeconds ||
+        boolean partitionHasDeletions = minLocalDeletionTime < CellData.MAX_DELETION_TIME ||
                                         minLocalDeletionTime == CellData.INVALID_DELETION_TIME ||
                                         stats == EncodingStats.NO_STATS;
         if (partitionHasDeletions)
@@ -247,7 +278,11 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
 
     private int enterRow(Row row)
     {
+        // This is true if the row has a row or complex column deletion or a cell tombstone, as well as if it has
+        // expiring content with expiration time up to nowInSeconds. Thus, if it is false, all cells of the row are
+        // live at nowInSeconds.
         rowHasDeletions = row.hasDeletion(nowInSeconds);
+        rowMayHaveDeletedCells = deletedCellsAsDeletions && rowHasDeletions;
         columnIds = row.isStatic() ? columnIdsStatic : columnIdsRegular;
         columns = row.iterator();
         int features = 0;
@@ -311,14 +346,23 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
         {
             assert rowHasDeletions;
             columnDeletion = TrieTombstoneMarker.covering(deletion, TrieTombstoneMarker.Kind.COLUMN);
-            currentMarker = makeBoundary(rowDeletion, columnDeletion, TrieTombstoneMarker.LevelMarker.COLUMN);
-            features |= HAS_DELETION;
+            columnHasMarker = true;
         }
         else
         {
             columnDeletion = rowDeletion;
-            currentMarker = null;
+            // The column also needs a marker in the deletion branch if any of its cells are presented as deletions.
+            // We don't know that in advance, and thus the marker may turn out to be unproductive.
+            columnHasMarker = rowMayHaveDeletedCells && complexCells.hasNext();
         }
+
+        if (columnHasMarker)
+        {
+            currentMarker = makeBoundary(rowDeletion, columnDeletion, TrieTombstoneMarker.LevelMarker.COLUMN);
+            features |= HAS_DELETION;
+        }
+        else
+            currentMarker = null;
 
         nextStage = Stage.GET_COMPLEX_CELL;
         return features;
@@ -335,9 +379,20 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
     {
         if (applicableDeletion != null && applicableDeletion.deletes(cell))
             return 0;
+        nextStage = moveToStage;
+        if (rowMayHaveDeletedCells && !cell.isLive(nowInSeconds))
+        {
+            // Present the cell as a deletion of the cell's position. We are inside a row that has deletions, i.e. we
+            // have issued a row marker in the deletion branch and will close it after the row's columns. The cell is
+            // a leaf, thus the applicable deletion continues after it.
+            currentContent = null;
+            currentMarker = TrieTombstoneMarker.cellDeletion(cell.timestamp(),
+                                                             TrieTombstoneMarker.cellDeletionTime(cell),
+                                                             applicableDeletion);
+            return HAS_DELETION;
+        }
         currentContent = cell;
         currentMarker = null;
-        nextStage = moveToStage;
         return HAS_CONTENT;
     }
 

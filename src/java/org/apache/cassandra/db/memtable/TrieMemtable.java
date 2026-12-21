@@ -1409,6 +1409,11 @@ public class TrieMemtable extends AbstractShardedMemtable
         private int serializeTombstoneMarker(TrieTombstoneMarker marker, boolean shouldPresentAfterBranch, UnsafeBuffer buffer, int inBufferPos)
         {
             assert marker.isBoundary();
+            // A marker's cell only has space for its two sides. In particular, memtables cannot take deleted cells
+            // that are stored as deletions (see TrieTombstoneMarker#cellDeletion); they keep them in the live branch.
+            // Fail rather than silently drop a deletion.
+            if (marker.pointDeletion() != null)
+                throw new IllegalArgumentException("Trie memtables cannot store point deletions: " + marker);
             TrieTombstoneMarker.Covering left = marker.leftDeletion();
             TrieTombstoneMarker.Covering right = marker.rightDeletion();
             TrieTombstoneMarker.LevelMarker levelMarker = marker.levelMarker();

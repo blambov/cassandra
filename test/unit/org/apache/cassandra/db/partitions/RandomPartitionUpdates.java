@@ -46,12 +46,16 @@ public class RandomPartitionUpdates
     public static final String TABLE_COLUMNS = "pk int, ck1 int, ck2 int, r1 int, r2 text, c1 set<int>, c2 set<int>, " +
                                                "s1 int static, ss set<int> static, PRIMARY KEY (pk, ck1, ck2)";
     static final long NOW = 1_000_000;
+    static final int TTL = 100;
+    /// The time at which the generated expiring cells expire, unless [#withExpirationSpread] is used.
+    static final long EXPIRATION = NOW + TTL;
 
     final TableMetadata metadata;
     final PartitionUpdate.Factory factory;
     final Random rand;
     final boolean distinctDeletions;
     final boolean useExpiringCells;
+    int expirationSpread = 0;
     long nextDeletionTimestamp = 1000;
 
     public RandomPartitionUpdates(TableMetadata metadata, PartitionUpdate.Factory factory, Random rand, boolean distinctDeletions)
@@ -68,6 +72,20 @@ public class RandomPartitionUpdates
         this.rand = rand;
         this.distinctDeletions = distinctDeletions;
         this.useExpiringCells = useExpiringCells;
+    }
+
+    /// Makes the expiring cells generated from now on expire at a random time between `EXPIRATION - spread` and
+    /// `EXPIRATION + spread`, instead of all at `EXPIRATION`.
+    public RandomPartitionUpdates withExpirationSpread(int spread)
+    {
+        this.expirationSpread = spread;
+        return this;
+    }
+
+    /// The time when the next expiring cell is written.
+    long writeTime()
+    {
+        return expirationSpread > 0 ? NOW - expirationSpread + rand.nextInt(2 * expirationSpread + 1) : NOW;
     }
 
     DecoratedKey key(int value)
@@ -146,7 +164,7 @@ public class RandomPartitionUpdates
         if (!isStatic && rand.nextBoolean())
         {
             builder.addPrimaryKeyLivenessInfo(rand.nextInt(4) == 0 && useExpiringCells
-                                              ? LivenessInfo.expiring(timestamp(), 100, NOW)
+                                              ? LivenessInfo.expiring(timestamp(), TTL, NOW)
                                               : LivenessInfo.create(timestamp(), NOW));
             empty = false;
         }
@@ -199,7 +217,7 @@ public class RandomPartitionUpdates
                     return BufferCell.tombstone(column, timestamp(), NOW, path);
             case 1:
                 if (useExpiringCells)
-                    return BufferCell.expiring(column, timestamp(), 100, NOW, value, path);
+                    return BufferCell.expiring(column, timestamp(), TTL, writeTime(), value, path);
             default:
                 return BufferCell.live(column, timestamp(), value, path);
         }

@@ -57,8 +57,10 @@ If a cell is deleted (which is a rare occurence for cells in a memtable), we sti
 [^1]: The main reason for this is the fact that cells can become deleted without any change other than time
 elapsed, and we will always have the possibility of deleted cells being present in the live branches.
 Because expiration should be very rare for data in memtables, we don't expect the accumulation of this
-kind of tombstones to become a problem. This point is to be revisited when we implement on-disk tries and
-compaction.
+kind of tombstones to become a problem. The trie representation of data does have a place for deleted cells in the
+deletion branch, as point deletions at the cell's path (see `TrieTombstoneMarker.cellDeletion`), and this is where
+they are to be put when content is written out (see `PartitionUpdateTrieView.of(update, nowInSeconds)`) so that
+walks over live data do not have to step over them. The memtable cannot hold such deletions.
 
 ### Complex column
 
