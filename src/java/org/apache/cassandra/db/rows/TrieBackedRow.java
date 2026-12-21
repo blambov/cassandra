@@ -1138,6 +1138,17 @@ public class TrieBackedRow extends AbstractRow
                                       DeletionAwareTrie<Object, TrieTombstoneMarker> data,
                                       Cloner cloner)
     {
+        return toBTreeRow(metadata.regularAndStaticColumns().columns(clustering == Clustering.STATIC_CLUSTERING), clustering, data, cloner);
+    }
+
+    /// As above, for a row branch that numbers its columns by their position in `columns` (see [#columnIdsMap])
+    /// rather than among the static or regular columns of the table, as the rows of an sstable do with the columns of
+    /// its serialization header.
+    public static BTreeRow toBTreeRow(Columns columns,
+                                      Clustering<?> clustering,
+                                      DeletionAwareTrie<Object, TrieTombstoneMarker> data,
+                                      Cloner cloner)
+    {
         BTreeRow.Builder builder = BTreeRow.sortedBuilder();
         builder.newRow(clustering);
         builder.addPrimaryKeyLivenessInfo(getLivenessInfo(data));
@@ -1147,7 +1158,6 @@ public class TrieBackedRow extends AbstractRow
         if (rowDeletionTime != null)
             builder.addRowDeletion(Deletion.regular(DeletionTime.build(rowDeletionTime.markedForDeleteAt(), rowDeletionTime.localDeletionTime())));
 
-        Columns columns = metadata.regularAndStaticColumns().columns(clustering == Clustering.STATIC_CLUSTERING);
         return data.mergedTrie(TrieBackedRow::cellOrComplexDeletion)
                    .process(Direction.FORWARD, new BTreeRowCopier(columns, builder, cloner));
     }
