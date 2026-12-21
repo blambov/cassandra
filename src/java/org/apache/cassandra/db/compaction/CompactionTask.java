@@ -65,6 +65,7 @@ import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.ScannerList;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieFormat;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.CompactionParams;
@@ -316,7 +317,8 @@ public class CompactionTask extends AbstractCompactionTask
                                      || strategy != null && !strategy.supportsCursorCompaction()  // strategy does not support it
                                      || controller.shouldProvideTombstoneSources()  // garbagecollect
                                      || realm.getIndexManager().hasIndexes()  // indexes
-                                     || realm.metadata().enforceStrictLiveness();   // strict liveness
+                                     || realm.metadata().enforceStrictLiveness()   // strict liveness
+                                     || Iterables.any(actuallyCompact, sstable -> TrieFormat.is(sstable.descriptor.getFormat()));  // sources whose data file is not made of rows
 
         logger.debug("Compacting in {} by {}: {} {} {} {} {}",
                      realm.toString(),

@@ -386,6 +386,38 @@ public class TriePartitionUpdateSerializer
         }
     }
 
+    // The payloads of the trie of a partition update are also the payloads of other tries with the same content, e.g.
+    // the trie of an sstable, which the following give access to. The header gives the base of the timestamps, deletion
+    // times and TTLs, and the form of deletion times.
+
+    /// The serializer of the payloads of the live branch of a trie of partitions: [CellData], [LivenessInfo], and the
+    /// complex column and partition markers.
+    public static OnDiskTrieWriter.DataSerializer<Object> contentSerializer(SerializationHeader header)
+    {
+        return new ContentSerDe(header);
+    }
+
+    /// The deserializer of what [#contentSerializer] writes with the same header. Cells are read as [CellData], which
+    /// do not hold a column: the cell's key in the trie gives it.
+    ///
+    /// @param isCounterTable whether the trie is of a counter table, all of whose cells that are not deleted are counters
+    public static OnDiskCursor.DataDeserializer<Object> contentDeserializer(SerializationHeader header, DeserializationHelper helper, boolean isCounterTable)
+    {
+        return new ContentSerDe(header, helper, isCounterTable);
+    }
+
+    /// The serializer of the deletion markers of the deletion branches of a trie of partitions.
+    public static OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> markerSerializer(SerializationHeader header)
+    {
+        return new MarkerSerDe(header);
+    }
+
+    /// The deserializer of what [#markerSerializer] writes with the same header.
+    public static OnDiskCursor.DataDeserializer<TrieTombstoneMarker> markerDeserializer(SerializationHeader header)
+    {
+        return new MarkerSerDe(header);
+    }
+
     /// A payload is read to the end of its slot and no further, so a read that stops anywhere else has been given bytes
     /// the writer did not write.
     private static void checkReadToEnd(DataInputPlus in, long start, int length) throws IOException

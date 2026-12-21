@@ -222,8 +222,9 @@ public class TrieBackedPartition implements Partition
     }
 
     /// Conversion from row branch to [Row]. [WithCopyingToHeap] overrides this to do the necessary copying
-    /// (hence the non-static method).
-    Row toRow(DeletionAwareTrie<Object, TrieTombstoneMarker> rowContent, Clustering<?> clustering)
+    /// (hence the non-static method), and so can a partition of a trie that does not number its columns by their
+    /// position among the columns of the table (e.g. an sstable, which numbers them by its serialization header).
+    protected Row toRow(DeletionAwareTrie<Object, TrieTombstoneMarker> rowContent, Clustering<?> clustering)
     {
         return rowContent != null ? TrieBackedRow.create(metadata, clustering, rowContent) : null;
     }
@@ -592,7 +593,9 @@ public class TrieBackedPartition implements Partition
         @Override
         public void close()
         {
-            // nothing to close
+            // Only matters when the iterator is abandoned before it is exhausted, over a trie that is read from a
+            // file: its cursor holds a buffer until it is closed.
+            super.close();
         }
 
         @Override
@@ -690,7 +693,7 @@ public class TrieBackedPartition implements Partition
         /// convert rows to `BTreeRow` anyway (e.g. `ImmutableBTreePartition` via `BTreeRow.asBTreeRow`), so this
         /// does the one copy that is needed instead of rebuilding the row as a new on-heap trie.
         @Override
-        Row toRow(DeletionAwareTrie<Object, TrieTombstoneMarker> data, Clustering<?> clustering)
+        protected Row toRow(DeletionAwareTrie<Object, TrieTombstoneMarker> data, Clustering<?> clustering)
         {
             if (data == null)
                 return null;
