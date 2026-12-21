@@ -26,6 +26,7 @@ import java.util.function.Predicate;
 
 import com.google.common.base.Preconditions;
 
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
@@ -197,9 +198,9 @@ public interface RangeTrie<S extends RangeState<S>> extends BaseTrie<S, RangeCur
     }
 
     @Override
-    default Iterable<Map.Entry<ByteComparable.Preencoded, RangeTrie<S>>> tailTries(Direction direction, Predicate<? super S> predicate)
+    default CloseableIterator<Map.Entry<ByteComparable.Preencoded, RangeTrie<S>>> tailTries(Direction direction, Predicate<? super S> predicate)
     {
-        return () -> new TrieTailsIterator.AsEntriesRange<>(cursor(direction), predicate);
+        return new TrieTailsIterator.AsEntriesRange<>(cursor(direction), predicate);
     }
 
     /// Returns a view of this trie where all content is processed through the given mapping function.

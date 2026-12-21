@@ -65,6 +65,7 @@ import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
@@ -364,13 +365,16 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     @Override
     public void validate()
     {
-        for (Iterator<Row> it = rowsIncludingStatic(); it.hasNext();)
+        try (CloseableIterator<Row> it = rowsIncludingStatic())
         {
-            Row row = it.next();
-            metadata().comparator.validate(row.clustering());
+            while (it.hasNext())
+            {
+                Row row = it.next();
+                metadata().comparator.validate(row.clustering());
 
-            for (Cell<?> cell : row.cells())
-                cell.validate();
+                for (Cell<?> cell : row.cells())
+                    cell.validate();
+            }
         }
     }
 
@@ -388,8 +392,11 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
             if (rightDeletion != null)
                 maxTimestamp = Math.max(maxTimestamp, rightDeletion.markedForDeleteAt());
         }
-        for (Iterator<Row> it = rowsIncludingStatic(); it.hasNext();)
-            maxTimestamp = Math.max(maxTimestamp, Rows.collectMaxTimestamp(it.next()));
+        try (CloseableIterator<Row> it = rowsIncludingStatic())
+        {
+            while (it.hasNext())
+                maxTimestamp = Math.max(maxTimestamp, Rows.collectMaxTimestamp(it.next()));
+        }
 
         return maxTimestamp;
     }
@@ -401,10 +408,10 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         // We will take aliases on the rows of this update, and update them in-place. So we should be sure the
         // update is now immutable for all intent and purposes.
         List<CounterMark> marks = new ArrayList<>();
-        for (Iterator<Row> it = rowsIncludingStatic(); it.hasNext();)
+        try (CloseableIterator<Row> it = rowsIncludingStatic())
         {
-            Row row = it.next();
-            addMarksForRow(row, marks);
+            while (it.hasNext())
+                addMarksForRow(it.next(), marks);
         }
         return marks;
     }
@@ -512,18 +519,21 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         for (Iterator<RangeTombstone> it = deletionInfo.rangeIterator(false); it.hasNext();)
             builder.add(it.next());
         ColumnFilter allColumns = ColumnFilter.all(metadata);
-        for (Iterator<Row> it = source.rowsIncludingStatic(); it.hasNext();)
+        try (CloseableIterator<Row> it = source.rowsIncludingStatic())
         {
-            TrieBackedRow row = (TrieBackedRow) it.next();
-            boolean isStatic = row.isStatic();
-            Row local = TrieBackedRow.withColumnIndexes(metadata,
-                                                        row.clustering(),
-                                                        row.trie(),
-                                                        source.columns().columns(isStatic),
-                                                        isStatic ? staticColumnIds : regularColumnIds)
-                                     .filter(allColumns, metadata);
-            if (local != null)
-                builder.add(local);
+            while (it.hasNext())
+            {
+                TrieBackedRow row = (TrieBackedRow) it.next();
+                boolean isStatic = row.isStatic();
+                Row local = TrieBackedRow.withColumnIndexes(metadata,
+                                                            row.clustering(),
+                                                            row.trie(),
+                                                            source.columns().columns(isStatic),
+                                                            isStatic ? staticColumnIds : regularColumnIds)
+                                         .filter(allColumns, metadata);
+                if (local != null)
+                    builder.add(local);
+            }
         }
         return builder.build();
     }

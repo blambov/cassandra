@@ -17,7 +17,6 @@
  */
 package org.apache.cassandra.db.memtable;
 
-import java.util.Iterator;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -55,6 +54,7 @@ import org.apache.cassandra.metrics.TrieMemtableMetricsView;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.memory.MemtableAllocator;
@@ -327,13 +327,13 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
     implements Memtable.MemtableUnfilteredPartitionIterator
     {
         private final TableMetadata metadata;
-        private final Iterator<? extends Partition> iter;
+        private final CloseableIterator<? extends Partition> iter;
         private final ColumnFilter columnFilter;
         private final DataRange dataRange;
         private final long minLocalDeletionTime;
 
         protected MemtableUnfilteredPartitionIterator(TableMetadata metadata,
-                                                      Iterator<? extends Partition> iter,
+                                                      CloseableIterator<? extends Partition> iter,
                                                       ColumnFilter columnFilter,
                                                       DataRange dataRange,
                                                       long minLocalDeletionTime)
@@ -367,6 +367,12 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
             ClusteringIndexFilter filter = dataRange.clusteringIndexFilter(key);
 
             return filter.getUnfilteredRowIterator(columnFilter, partition);
+        }
+
+        @Override
+        public void close()
+        {
+            iter.close();
         }
     }
 

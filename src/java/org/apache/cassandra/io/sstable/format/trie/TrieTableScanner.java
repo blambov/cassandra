@@ -96,7 +96,8 @@ public class TrieTableScanner implements ISSTableScanner
                 {
                     if (partitions.hasNext())
                         return true;
-                    partitions = null;  // an exhausted iterator has released what it held
+                    partitions.close();
+                    partitions = null;
                 }
 
                 if (!rangeIterator.hasNext())

@@ -199,18 +199,22 @@ public class OnDiskDeletionAwareTailTrieTest extends DeletionAwareTailTrieTest
         for (Direction direction : Direction.values())
             for (boolean includeCoveringDeletions : new boolean[]{ true, false })
             {
-                var expectedTails = trie.tailTries(direction, Predicates.alwaysTrue(), includeCoveringDeletions).iterator();
-                for (var actualTail : onDisk.tailTries(direction, Predicates.alwaysTrue(), includeCoveringDeletions))
+                try (var expectedTails = trie.tailTries(direction, Predicates.alwaysTrue(), includeCoveringDeletions);
+                     var actualTails = onDisk.tailTries(direction, Predicates.alwaysTrue(), includeCoveringDeletions))
                 {
-                    assertTrue("Fewer tails in memory than on disk", expectedTails.hasNext());
-                    var expectedTail = expectedTails.next();
-                    assertEquals(0, ByteComparable.compare(expectedTail.getKey(), actualTail.getKey(), VERSION));
-                    assertTailsEqual("tailTries(" + direction + ", " + includeCoveringDeletions + ") at "
-                                     + actualTail.getKey().byteComparableAsString(VERSION),
-                                     expectedTail.getValue(),
-                                     actualTail.getValue());
+                    while (actualTails.hasNext())
+                    {
+                        var actualTail = actualTails.next();
+                        assertTrue("Fewer tails in memory than on disk", expectedTails.hasNext());
+                        var expectedTail = expectedTails.next();
+                        assertEquals(0, ByteComparable.compare(expectedTail.getKey(), actualTail.getKey(), VERSION));
+                        assertTailsEqual("tailTries(" + direction + ", " + includeCoveringDeletions + ") at "
+                                         + actualTail.getKey().byteComparableAsString(VERSION),
+                                         expectedTail.getValue(),
+                                         actualTail.getValue());
+                    }
+                    assertTrue("More tails in memory than on disk", !expectedTails.hasNext());
                 }
-                assertTrue("More tails in memory than on disk", !expectedTails.hasNext());
             }
     }
 

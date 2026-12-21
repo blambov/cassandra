@@ -29,6 +29,7 @@ import java.util.function.Predicate;
 import com.google.common.collect.ImmutableList;
 
 import org.agrona.DirectBuffer;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
@@ -746,13 +747,13 @@ extends BaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>>, BasicDe
     /// Note: if a tail is positioned below a deletion branch root and a deletion applies to the prefix, the tail
     /// will include it as a deletion branch at the root of the returned tail trie.
     @Override
-    default Iterable<Map.Entry<ByteComparable.Preencoded, DeletionAwareTrie<T, D>>> tailTries(Direction direction, Predicate<? super T> predicate)
+    default CloseableIterator<Map.Entry<ByteComparable.Preencoded, DeletionAwareTrie<T, D>>> tailTries(Direction direction, Predicate<? super T> predicate)
     {
         return tailTries(direction, predicate, true);
     }
 
-    /// Returns an entry set containing all tail tries constructed at the points that contain content passing
-    /// the given predicate.
+    /// Returns an iterator over all tail tries constructed at the points that contain content passing the given
+    /// predicate, with the paths to them. The iterator must be closed.
     ///
     /// When the tail falls below a deletion branch root and a deletion covers the whole tail branch,
     /// this method will include that deletion to cover the root of the returned trie if `includeCoveringDeletions` is
@@ -760,10 +761,10 @@ extends BaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>>, BasicDe
     /// remove the application of that covering deletion. That is, any contained deletion that switches from or to the
     /// covering deletion will be changed to drop that side, in order to maintain a valid sequence of ranges.
     default
-    Iterable<Map.Entry<ByteComparable.Preencoded, DeletionAwareTrie<T, D>>>
+    CloseableIterator<Map.Entry<ByteComparable.Preencoded, DeletionAwareTrie<T, D>>>
     tailTries(Direction direction, Predicate<? super T> predicate, boolean includeCoveringDeletions)
     {
-        return () -> new TrieTailsIterator.AsEntriesDeletionAware<>(cursor(direction), predicate, includeCoveringDeletions);
+        return new TrieTailsIterator.AsEntriesDeletionAware<>(cursor(direction), predicate, includeCoveringDeletions);
     }
 
     /// Returns a view of this trie where all live content is processed through the given mapping function.
