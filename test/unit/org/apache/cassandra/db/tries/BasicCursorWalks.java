@@ -36,7 +36,7 @@ public class BasicCursorWalks
         public final Object content;
         public final Object deletion;
 
-        Step(byte[] path, boolean onReturnPath, boolean isDeletionBranchRoot, Object content, Object deletion)
+        public Step(byte[] path, boolean onReturnPath, boolean isDeletionBranchRoot, Object content, Object deletion)
         {
             this.path = path;
             this.onReturnPath = onReturnPath;

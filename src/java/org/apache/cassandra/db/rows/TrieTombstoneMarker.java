@@ -50,10 +50,10 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 ///
 /// There are two of them, placed on both the descent and the return path of the root of what they mark:
 /// - `ROW` marks the root of a row that has anything in the deletion branch (a row deletion, or deletions of its
-///   columns),
-/// - `COLUMN` marks the root of a complex column that has anything in the deletion branch (i.e. a complex deletion).
-///   This is the deletion branch's counterpart of the complex column marker that the live branch has when the column
-///   has cells.
+///   columns or cells),
+/// - `COLUMN` marks the root of a complex column that has anything in the deletion branch (a complex deletion, or
+///   deleted cells, see below). This is the deletion branch's counterpart of the complex column marker that the live
+///   branch has when the column has cells.
 ///
 /// A level marker that ends up with nothing under it and no deletion of its own has no meaning, and is dropped where
 /// possible (see `TrieBackedRow.shouldPreserveContentWithoutChildren`).
@@ -64,8 +64,18 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 /// (currently point markers are used to mark deleted rows, which is the lowest level reached by `TrieMemtableStage3`)
 /// to improve efficiency compared to bracketing the point with boundaries on both sides.
 ///
+/// Point markers are also how deleted cells are stored: a cell that is a tombstone, or one that has expired, can be
+/// placed in the deletion branch as a point deletion of kind `CELL` at the path of the cell (see [#cellDeletion]),
+/// instead of remaining as a cell in the live branch. Walks over the live data then do not have to step over it.
+/// Cells are the leaves of the data hierarchy, thus the point's sides are always equal, and give the deletion (of the
+/// row, complex column, range or partition) that encloses the cell. A deleted cell is shadowed like a live one, by any
+/// deletion whose timestamp is not lower than its own, and must then be dropped. Not every container can hold deleted
+/// cells in this form: memtables keep them in the live branch, because a cell that expires in place cannot be moved,
+/// and their storage of markers has no room for a point deletion. All readers must thus be prepared to find deleted
+/// cells in the live branch.
+///
 /// To aid with some interpretation decisions, our covering markers also include a `deletionKind` which specifies the
-/// type of deletion this range comes from (column, row, range or partition).
+/// type of deletion this range comes from (cell, column, row, range or partition).
 public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IMeasurableMemory
 {
     /// The kind of covering deletion specifies the origin of the range that is in effect with a given deletion time.
@@ -76,8 +86,9 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         PARTITION,
         RANGE,
         ROW,
-        COLUMN
-        // we don't yet use cell-level tombstones
+        COLUMN,
+        /// A deleted or expired cell. Only used for the point deletion of a [Point] marker placed at the cell's path.
+        CELL
     }
 
     /// The deletion that is in effect to the left of the current position (i.e. preceding in the forward direction).
@@ -103,6 +114,20 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
     default Covering pointDeletion()
     {
         return null;
+    }
+
+    /// If this marker stores a deleted cell (see [#cellDeletion(long, long, Covering)]), the deletion time of that
+    /// cell. Null otherwise.
+    default Covering cellDeletion()
+    {
+        return null;
+    }
+
+    /// Returns this marker without its point deletion, if it has one. The result is the remaining boundary if the
+    /// marker also switches between deletions, and null otherwise.
+    default @Nullable TrieTombstoneMarker withoutPointDeletion()
+    {
+        return this;
     }
 
     /// The deletion that applies to the specific key on which we are positioned when going in the forward direction.
@@ -201,6 +226,27 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         return new Point(covering(deletedAt, localDeletionTime, kind), null);
     }
 
+    /// Make the marker that stores a deleted cell in the deletion branch, to be placed at the path of the cell.
+    ///
+    /// @param timestamp the cell's timestamp
+    /// @param localDeletionTime the local deletion time of the tombstone the cell is, or has become by expiring
+    ///                          (see [#cellDeletionTime])
+    /// @param enclosingDeletion the deletion in effect around the cell (of its row, complex column, or a range or
+    ///                          partition deletion), if any. The caller must make sure that it does not delete the
+    ///                          cell; a deleted cell that is itself shadowed must be dropped.
+    static Point cellDeletion(long timestamp, long localDeletionTime, @Nullable Covering enclosingDeletion)
+    {
+        return new Point(covering(timestamp, localDeletionTime, Kind.CELL), enclosingDeletion);
+    }
+
+    /// The local deletion time of the tombstone that the given cell is, if it is a tombstone, or that it becomes when
+    /// it expires. The latter is the time the cell was written (its expiration time less its TTL), the same as when
+    /// purging turns an expired cell into a tombstone (see `AbstractCell.purge`).
+    static long cellDeletionTime(CellData<?, ?> cell)
+    {
+        return cell.isExpiring() ? cell.localDeletionTime() - cell.ttl() : cell.localDeletionTime();
+    }
+
     /// Returns whichever of `left` and `right` supersedes the other, or the one with the broader kind if their deletion
     /// times are equal. The result must not depend on argument order: some `mergeWith` implementations swap their
     /// receiver, and a kind that changes inside a range produces [RangeTombstoneMarker]s that do not pair up.
@@ -235,6 +281,21 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
             return null;
     }
 
+    /// Returns the point deletion `point` if it survives `deletion`.
+    ///
+    /// A deleted cell is shadowed in the same way as a live one, i.e. by any deletion whose timestamp is not lower
+    /// than the cell's. Other point deletions must supersede the deletion to survive.
+    static Covering applyDeletionToPoint(Covering point, Covering deletion)
+    {
+        if (point == null)
+            return null;
+        if (deletion == null)
+            return point;
+        if (point.deletionKind == Kind.CELL)
+            return deletion.deletes(point.markedForDeleteAt()) ? null : point;
+        return point.supersedes(deletion) ? point : null;
+    }
+
     /// Make a marker with a suitable type for the given parameters.
     static TrieTombstoneMarker make(Covering left, Covering right, LevelMarker levelMarkerIfPresent)
     {
@@ -259,7 +320,6 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
 
         return new Boundary(left, right, levelMarkerIfPresent);
     }
-
 
     private static RangeTombstoneMarker makeRangeTombstoneMarker(@Nullable Covering leftDeletion,
                                                                  @Nullable Covering rightDeletion,
@@ -734,7 +794,7 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
                 point = combine(pointDeletion, existingPoint.pointDeletion);
             }
             else if (existing instanceof Covering)
-                point = applyDeletion(pointDeletion, (Covering) existingMarker);
+                point = applyDeletionToPoint(pointDeletion, (Covering) existingMarker);
             else
                 point = dropIfCoveredByBoth(pointDeletion, existingMarker.leftDeletion(), existingMarker.rightDeletion());
 
@@ -755,10 +815,10 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
             if (deletion instanceof Point)
             {
                 Point deletionPoint = (Point) deletion;
-                point = applyDeletion(pointDeletion, deletionPoint.pointDeletion);
+                point = applyDeletionToPoint(pointDeletion, deletionPoint.pointDeletion);
             }
             else if (deletion instanceof Covering)
-                point = applyDeletion(pointDeletion, (Covering) deletionMarker);
+                point = applyDeletionToPoint(pointDeletion, (Covering) deletionMarker);
             else
                 point = dropIfCoveredByBoth(pointDeletion, deletionMarker.leftDeletion(), deletionMarker.rightDeletion());
 
@@ -769,6 +829,20 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         public Covering pointDeletion()
         {
             return pointDeletion;
+        }
+
+        @Override
+        public Covering cellDeletion()
+        {
+            return pointDeletion.deletionKind == Kind.CELL ? pointDeletion : null;
+        }
+
+        @Override
+        public @Nullable TrieTombstoneMarker withoutPointDeletion()
+        {
+            // Either a boundary, or a covering state which must not be reported.
+            TrieTombstoneMarker remaining = make(leftDeletion, rightDeletion, null);
+            return remaining != null && remaining.isBoundary() ? remaining : null;
         }
 
         @Override
@@ -794,7 +868,9 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
 
         private Covering dropIfCoveredByBoth(Covering point, Covering left, Covering right)
         {
-            return (left == null || right == null || point.supersedes(left) || point.supersedes(right))
+            if (point == null || left == null || right == null)
+                return point;
+            return applyDeletionToPoint(point, left) != null || applyDeletionToPoint(point, right) != null
                    ? point
                    : null;
         }
@@ -897,7 +973,6 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         {
             return this;
         }
-
 
         @Override
         public RangeTombstoneMarker toRangeTombstoneMarker(ByteComparable clusteringPrefixAsByteComparable,
