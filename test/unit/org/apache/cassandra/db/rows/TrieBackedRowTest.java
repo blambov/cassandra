@@ -41,10 +41,12 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.memory.HeapCloner;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class TrieBackedRowTest
@@ -147,6 +149,50 @@ public class TrieBackedRowTest
                     assertEquals(trieRow.toString(), btreeRow.minTimestamp(), trieRow.minTimestamp());
                     assertEquals(trieRow.toString(), btreeRow.maxTimestamp(), trieRow.maxTimestamp());
                 }
+    }
+
+    /// The row's deletion is not the complex deletion of its columns: looking up a complex column must give the same
+    /// as finding it among the row's columns, and nothing if the row has nothing for the column.
+    @Test
+    public void testGetComplexColumnDataUnderRowDeletion()
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        DeletionTime rowDeletion = DeletionTime.build(100, nowInSec);
+        DeletionTime columnDeletion = DeletionTime.build(200, nowInSec);
+
+        for (DeletionTime deletion : new DeletionTime[] { null, rowDeletion })
+            for (DeletionTime complexDeletion : new DeletionTime[] { null, columnDeletion })
+            {
+                Row row = buildRow(new TrieBackedRow.Builder(complexMetadata.regularColumns()), false, deletion, complexDeletion, complexDeletion);
+                Row expected = buildRow(BTreeRow.unsortedBuilder(), false, deletion, complexDeletion, complexDeletion);
+                // also as read from a trie that is not the row's own
+                Row tail = TrieBackedRow.create(complexMetadata, row.clustering(), ((TrieBackedRow) row).trie().tailTrie(ByteComparable.EMPTY));
+                for (Row actual : List.of(row, tail))
+                {
+                    String message = actual.toString();
+                    for (ColumnMetadata column : List.of(sMetadata, mMetadata))
+                    {
+                        ComplexColumnData expectedColumn = expected.getComplexColumnData(column);
+                        ComplexColumnData actualColumn = actual.getComplexColumnData(column);
+                        ComplexColumnData iterated = null;
+                        for (ColumnData cd : actual)
+                            if (cd.column().equals(column))
+                                iterated = (ComplexColumnData) cd;
+
+                        if (expectedColumn == null)
+                        {
+                            // The set column without a deletion of its own has nothing.
+                            assertNull(message, actualColumn);
+                            assertNull(message, iterated);
+                            continue;
+                        }
+                        assertEquals(message, expectedColumn.complexDeletion(), actualColumn.complexDeletion());
+                        assertEquals(message, expectedColumn.complexDeletion(), iterated.complexDeletion());
+                        assertEquals(message, cells(expectedColumn), cells(actualColumn));
+                        assertEquals(message, cells(expectedColumn), cells(iterated));
+                    }
+                }
+            }
     }
 
     @Test
@@ -325,7 +371,9 @@ public class TrieBackedRowTest
                 continue;
             ComplexColumnData ccdUpdated = ccd.updateAllTimestamp(newTimestamp);
             String columnMessage = "Updating column " + ccd + " gave " + ccdUpdated;
-            assertEquals(columnMessage, effectiveDeletion(expected, column), effectiveDeletion(row, ccdUpdated));
+            // The column does not include the row's deletion, thus what applies to the updated column is given by
+            // the deletion of the updated row.
+            assertEquals(columnMessage, effectiveDeletion(expected, column), effectiveDeletion(updated, ccdUpdated));
             assertEquals(columnMessage, cells(expected.getComplexColumnData(column)), cells(ccdUpdated));
         }
 
