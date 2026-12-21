@@ -101,6 +101,19 @@ public interface SSTableFormat<R extends SSTableReader, W extends SSTableWriter>
 
     MetricsProviders getFormatSpecificMetricsProviders();
 
+    /**
+     * Whether the sstables of this format can be the sources of a compaction that is done with cursors, which read
+     * the data file directly as a sequence of partitions and rows. A compaction that has an sstable of a format
+     * that does not support them among its sources is done with iterators.
+     */
+    boolean supportsCursorCompaction();
+
+    /**
+     * Whether the sstables of this format can be streamed. What is sent of an sstable is sections of its data file,
+     * or all of its components, for the receiver to read as a sequence of partitions and rows.
+     */
+    boolean supportsStreaming();
+
     void deleteOrphanedComponents(Descriptor descriptor, Set<Component> components);
 
     /**

@@ -63,6 +63,9 @@ public class CassandraOutgoingFile implements OutgoingStream
         this.sections = sections;
 
         SSTableReader sstable = ref.get();
+        if (!sstable.descriptor.getFormat().supportsStreaming())
+            throw new UnsupportedOperationException("Streaming is not supported for sstables of the " + sstable.descriptor.getFormat().name() +
+                                                    " format: " + sstable.descriptor);
 
         this.filename = sstable.getFilename();
         this.shouldStreamEntireSSTable = computeShouldStreamEntireSSTables();

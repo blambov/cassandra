@@ -312,13 +312,15 @@ public class CompactionTask extends AbstractCompactionTask
 
 
         // Cursors currently don't support:
+        boolean sourcesWithoutCursorSupport = Iterables.any(actuallyCompact, sstable -> !sstable.descriptor.getFormat().supportsCursorCompaction());
         boolean compactByIterators = !ALLOW_CURSOR_COMPACTION.getBoolean()
                                      || strategy != null && !strategy.supportsCursorCompaction()  // strategy does not support it
                                      || controller.shouldProvideTombstoneSources()  // garbagecollect
                                      || realm.getIndexManager().hasIndexes()  // indexes
-                                     || realm.metadata().enforceStrictLiveness();   // strict liveness
+                                     || realm.metadata().enforceStrictLiveness()   // strict liveness
+                                     || sourcesWithoutCursorSupport;  // sstable formats that cursors cannot read
 
-        logger.debug("Compacting in {} by {}: {} {} {} {} {}",
+        logger.debug("Compacting in {} by {}: {} {} {} {} {} {}",
                      realm.toString(),
                      compactByIterators ? "iterators" : "cursors",
                      ALLOW_CURSOR_COMPACTION.getBoolean() ? "" : "cursors disabled",
@@ -327,7 +329,8 @@ public class CompactionTask extends AbstractCompactionTask
                                                                              : "",
                      controller.shouldProvideTombstoneSources() ? "tombstone sources" : "",
                      realm.getIndexManager().hasIndexes() ? "has indexes" : "",
-                     realm.metadata().enforceStrictLiveness() ? "strict liveness" : "");
+                     realm.metadata().enforceStrictLiveness() ? "strict liveness" : "",
+                     sourcesWithoutCursorSupport ? "sstable format without cursor support" : "");
 
         if (compactByIterators)
             return new CompactionOperationIterator(controller, actuallyCompact, fullyExpiredSSTables.size());
