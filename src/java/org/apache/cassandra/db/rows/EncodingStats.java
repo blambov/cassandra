@@ -45,8 +45,10 @@ import org.apache.cassandra.utils.ObjectSizes;
  * meaning unknown. It may be loose, but never above. The memtable's minimum timestamp is merged from the
  * stats of each update it takes, and compaction uses it to decide which tombstones it may purge; and
  * {@code TriePartitionUpdateSerializer} reads in place an update of a column dropped and added again when
- * the bound is above the drop. {@link #mergeWith} and {@link #merge} treat {@link #TIMESTAMP_EPOCH} as absent,
- * so a merge over-states the bound when one side is unknown or has content exactly at that value.
+ * the bound is above the drop. {@link #merge} gives {@link #NO_STATS} when the statistics of any of its inputs were
+ * not collected, i.e. are that object. Other than that, it and {@link #mergeWith} treat {@link #TIMESTAMP_EPOCH} as
+ * absent, so a merge over-states the bound when one side is unknown (for {@link #mergeWith}, also when it is
+ * {@link #NO_STATS}) or has content exactly at that value.
  */
 public class EncodingStats implements IMeasurableMemory
 {
@@ -112,11 +114,12 @@ public class EncodingStats implements IMeasurableMemory
      * The comments of {@link SerializationHeader#make} applies here too, i.e. the result of
      * merging will be not totally accurate but we can live with that.
      * <p>
-     * Merging {@link #NO_STATS} with itself gives that very object, see {@link #merge}.
+     * Unlike {@link #merge}, this takes {@link #NO_STATS} as having nothing to add to the other side, because that
+     * is what the statistics that are accumulated with this method start from (e.g. the ones of a memtable). Merging
+     * it with itself gives that very object.
      */
     public EncodingStats mergeWith(EncodingStats that)
     {
-        // NO_STATS has nothing to add to the other side.
         if (that == NO_STATS)
             return this;
         if (this == NO_STATS)
@@ -157,9 +160,9 @@ public class EncodingStats implements IMeasurableMemory
     /**
      * Merge one or more EncodingStats, that are lazily materialized from some list of arbitrary type by the provided function
      * <p>
-     * When all of them are {@link #NO_STATS}, the result is that very object and not a copy of it. Content whose
-     * statistics were not collected reports that object, and is recognised by it (see
-     * {@code PartitionUpdateTrieView}); a merge of such content must report the same.
+     * When any of them is {@link #NO_STATS}, the result is that very object. Content whose statistics were not
+     * collected reports that object, and is recognised by it (see {@code PartitionUpdateTrieView}): if the statistics
+     * of one of the sources are not known, neither are the ones of the merge, whatever the others say.
      */
     public static <V, F extends Function<V, EncodingStats>> EncodingStats merge(List<V> values, F function)
     {
@@ -167,14 +170,12 @@ public class EncodingStats implements IMeasurableMemory
             return function.apply(values.get(0));
 
         Collector collector = new Collector();
-        boolean allNoStats = true;
         for (int i=0, isize=values.size(); i<isize; i++)
         {
             V v = values.get(i);
             EncodingStats stats = function.apply(v);
             if (stats == NO_STATS)
-                continue;
-            allNoStats = false;
+                return NO_STATS;
             if (stats.minTimestamp != TIMESTAMP_EPOCH)
                 collector.updateTimestamp(stats.minTimestamp);
             if(stats.minLocalDeletionTime != DELETION_TIME_EPOCH)
@@ -182,7 +183,7 @@ public class EncodingStats implements IMeasurableMemory
             if(stats.minTTL != TTL_EPOCH)
                 collector.updateTTL(stats.minTTL);
         }
-        return allNoStats ? NO_STATS : collector.get();
+        return collector.get();
     }
 
     @Override

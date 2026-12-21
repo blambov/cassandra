@@ -18,7 +18,9 @@
 
 package org.apache.cassandra.db.rows;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.function.Function;
 
 import com.google.common.collect.ImmutableList;
@@ -33,6 +35,12 @@ import static org.quicktheories.generators.SourceDSL.longs;
 
 public class EncodingStatsTest
 {
+    /**
+     * Statistics that were collected and found nothing. They have the values of {@code NO_STATS}, which says that
+     * statistics were not collected, without being that object.
+     */
+    private static final EncodingStats NOTHING = new EncodingStats.Collector().get();
+
     @Test
     public void testCollectWithNoStats()
     {
@@ -45,24 +53,59 @@ public class EncodingStatsTest
     }
 
     /**
-     * {@code NO_STATS} is recognised by identity as saying that statistics were not collected, so merging it with
-     * itself must give the object itself, however the merge is done.
+     * {@code NO_STATS} says that statistics were not collected, and is recognised by identity. A merge that has it
+     * among its inputs has no statistics either, whatever the others say, and must give the object itself.
      */
     @Test
-    public void testMergeOfNoStatsIsNoStats()
+    public void testMergeWithNoStatsIsNoStats()
     {
-        for (int count = 0; count <= 4; ++count)
+        EncodingStats some = new EncodingStats(1, 2, 3);
+        EncodingStats other = new EncodingStats(4, 5, 6);
+        for (int count = 1; count <= 4; ++count)
+        {
             Assert.assertSame("Merging " + count,
                               EncodingStats.NO_STATS,
                               EncodingStats.merge(Collections.nCopies(count, EncodingStats.NO_STATS), Function.identity()));
+
+            // in any position among others
+            for (int position = 0; position < count; ++position)
+            {
+                List<EncodingStats> stats = new ArrayList<>(Collections.nCopies(count, some));
+                stats.set(position, EncodingStats.NO_STATS);
+                Assert.assertSame("At " + position + " of " + count,
+                                  EncodingStats.NO_STATS,
+                                  EncodingStats.merge(stats, Function.identity()));
+                if (count > 1)
+                {
+                    stats.set((position + 1) % count, other);
+                    Assert.assertSame("At " + position + " of " + count,
+                                      EncodingStats.NO_STATS,
+                                      EncodingStats.merge(stats, Function.identity()));
+                }
+            }
+        }
+
+        // Statistics that were collected and found nothing say the same but are not that object, and do not win.
+        Assert.assertEquals(EncodingStats.NO_STATS, NOTHING);
+        Assert.assertNotSame(EncodingStats.NO_STATS, NOTHING);
+        Assert.assertEquals(some, EncodingStats.merge(ImmutableList.of(NOTHING, some), Function.identity()));
+        Assert.assertEquals(some, EncodingStats.merge(ImmutableList.of(some, NOTHING), Function.identity()));
+    }
+
+    /**
+     * {@code mergeWith} accumulates statistics starting from {@code NO_STATS}, which thus has nothing to add to the
+     * other side. Merged with itself it must give the object itself.
+     */
+    @Test
+    public void testMergeWithOfNoStats()
+    {
         Assert.assertSame(EncodingStats.NO_STATS, EncodingStats.NO_STATS.mergeWith(EncodingStats.NO_STATS));
 
-        // Anything else is unchanged by it, whichever side it is on.
         EncodingStats some = new EncodingStats(1, 2, 3);
         Assert.assertEquals(some, EncodingStats.NO_STATS.mergeWith(some));
         Assert.assertEquals(some, some.mergeWith(EncodingStats.NO_STATS));
-        Assert.assertEquals(some, EncodingStats.merge(ImmutableList.of(EncodingStats.NO_STATS, some), Function.identity()));
-        Assert.assertEquals(some, EncodingStats.merge(ImmutableList.of(some, EncodingStats.NO_STATS), Function.identity()));
+        Assert.assertEquals(some, NOTHING.mergeWith(some));
+        Assert.assertEquals(some, some.mergeWith(NOTHING));
     }
 
     @Test
@@ -81,10 +124,10 @@ public class EncodingStatsTest
     {
         EncodingStats single = new EncodingStats(1, LivenessInfo.NO_EXPIRATION_TIME, 0);
         EncodingStats result = EncodingStats.merge(ImmutableList.of(
-            EncodingStats.NO_STATS,
-            EncodingStats.NO_STATS,
+            NOTHING,
+            NOTHING,
             single,
-            EncodingStats.NO_STATS
+            NOTHING
         ), Function.identity());
         Assert.assertEquals(single, result);
     }
@@ -94,9 +137,9 @@ public class EncodingStatsTest
     {
         EncodingStats single = new EncodingStats(LivenessInfo.NO_TIMESTAMP, 1, 0);
         EncodingStats result = EncodingStats.merge(ImmutableList.of(
-        EncodingStats.NO_STATS,
+        NOTHING,
         single,
-        EncodingStats.NO_STATS
+        NOTHING
         ), Function.identity());
         Assert.assertEquals(single, result);
     }
@@ -106,9 +149,9 @@ public class EncodingStatsTest
     {
         EncodingStats single = new EncodingStats(LivenessInfo.NO_TIMESTAMP, LivenessInfo.NO_EXPIRATION_TIME, 1);
         EncodingStats result = EncodingStats.merge(ImmutableList.of(
-            EncodingStats.NO_STATS,
+            NOTHING,
             single,
-            EncodingStats.NO_STATS
+            NOTHING
         ), Function.identity());
         Assert.assertEquals(single, result);
     }
@@ -179,9 +222,9 @@ public class EncodingStatsTest
             .check((timestamp, expires, ttl, stats) ->
                    {
                        EncodingStats result = EncodingStats.merge(ImmutableList.of(
-                           EncodingStats.NO_STATS,
+                           NOTHING,
                            stats,
-                           EncodingStats.NO_STATS
+                           NOTHING
                        ), Function.identity());
                        return result.minTTL == ttl
                               && result.minLocalDeletionTime == expires

@@ -34,6 +34,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -186,6 +187,36 @@ public class PartitionUpdateTrieViewTest
                 if (i != j)
                     compare(factory.merge(Arrays.asList(updates.get(i), updates.get(j))), true);
         compare(factory.merge(updates), true);
+    }
+
+    /// An update made without collecting statistics, merged with one whose statistics were collected and say that it
+    /// has no deletions. The merge can have the deletions of the first, so its statistics must not be the ones of the
+    /// second.
+    @Test
+    public void testUpdatesWithoutCollectedStatsMergedWithOnesWith()
+    {
+        List<PartitionUpdate> updates = updatesWithoutCollectedStats(metadata, factory);
+        DecoratedKey key = updates.get(0).partitionKey();
+        RandomPartitionUpdates g = new RandomPartitionUpdates(metadata, factory, new Random(4), true);
+        ColumnMetadata r1 = metadata.getColumn(ByteBufferUtil.bytes("r1"));
+
+        PartitionUpdate.Builder builder = factory.builder(metadata, key, metadata.regularAndStaticColumns(), 1);
+        Row.Builder rb = BTreeRow.sortedBuilder();
+        rb.newRow(g.clustering(1, 4));
+        rb.addCell(BufferCell.live(r1, 40, ByteBufferUtil.bytes(2)));
+        builder.add(rb.build());
+        PartitionUpdate live = builder.build();
+        assertEquals("No deletion or expiration time is expected in " + live.stats(),
+                     LivenessInfo.NO_EXPIRATION_TIME, live.stats().getMinLocalDeletionTime());
+
+        for (PartitionUpdate update : updates)
+        {
+            compare(factory.merge(Arrays.asList(update, live)), true);
+            compare(factory.merge(Arrays.asList(live, update)), true);
+        }
+        List<PartitionUpdate> all = new ArrayList<>(updates);
+        all.add(1, live);
+        compare(factory.merge(all), true);
     }
 
     /// A partition deletion, a row deletion and a complex deletion in updates that the factory makes without collecting
