@@ -176,7 +176,7 @@ public class TriePartitionUpdater
             currentPartition.markInsertedRows(-1);
         if (o instanceof TrieTombstoneMarker && ((TrieTombstoneMarker) o).rightDeletion() != null)
         {
-            // Dropping ineffective row level markers does not change tombstoneCount.
+            // Dropping ineffective row and complex column level markers does not change tombstoneCount.
             dataSize -= dataSizeOfMarker((TrieTombstoneMarker) o);
         }
     }

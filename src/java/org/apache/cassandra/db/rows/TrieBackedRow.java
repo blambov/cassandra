@@ -193,13 +193,14 @@ public class TrieBackedRow extends AbstractRow
     /// markers that can remain after deletions.
     public static boolean shouldPreserveContentWithoutChildren(Object o)
     {
-        if (o == LivenessInfo.EMPTY || o == COMPLEX_COLUMN_MARKER || o == TrieTombstoneMarker.LevelMarker.ROW)
+        if (o == LivenessInfo.EMPTY || o == COMPLEX_COLUMN_MARKER || o instanceof TrieTombstoneMarker.LevelMarker)
             return false;
         if (!(o instanceof TrieTombstoneMarker))
             return true;
         TrieTombstoneMarker m = (TrieTombstoneMarker) o;
-        if (!m.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW))
+        if (m.levelMarker() == null)
             return true;
+        // A row or complex column marker inside a deletion that does not change at it.
         return !Objects.equals(m.leftDeletion(), m.rightDeletion());
     }
 
@@ -284,14 +285,19 @@ public class TrieBackedRow extends AbstractRow
 
     private static RangeTrie<TrieTombstoneMarker> rowDeletionTrie(DeletionTime deletion)
     {
-        return deletionTrie(ByteComparable.EMPTY, deletion, TrieTombstoneMarker.Kind.ROW);
+        return withDeletionRoot(RangeTrie.branch(ByteComparable.EMPTY,
+                                                 BYTE_COMPARABLE_VERSION,
+                                                 TrieTombstoneMarker.covering(deletion, TrieTombstoneMarker.Kind.ROW)));
     }
 
-    private static RangeTrie<TrieTombstoneMarker> deletionTrie(ByteComparable prefix, DeletionTime deletion, TrieTombstoneMarker.Kind kind)
+    /// The deletion trie of a row for the complex deletion of the column with the given key. Like the row, the column
+    /// is given a level marker at its root.
+    private static RangeTrie<TrieTombstoneMarker> complexDeletionTrie(ByteComparable columnKey, DeletionTime deletion)
     {
-        return withDeletionRoot(RangeTrie.branch(prefix,
-                                                 BYTE_COMPARABLE_VERSION,
-                                                 TrieTombstoneMarker.covering(deletion, kind)));
+        RangeTrie<TrieTombstoneMarker> trie = RangeTrie.branch(columnKey,
+                                                               BYTE_COMPARABLE_VERSION,
+                                                               TrieTombstoneMarker.covering(deletion, TrieTombstoneMarker.Kind.COLUMN));
+        return withDeletionRoot(withLevelMarker(trie, columnKey, TrieTombstoneMarker.LevelMarker.COLUMN));
     }
 
     public static TrieBackedRow emptyDeletedRow(Clustering<?> clustering, DeletionTime deletion)
@@ -305,16 +311,18 @@ public class TrieBackedRow extends AbstractRow
     /// Adjust the given deletion trie to include a row-level marker.
     private static RangeTrie<TrieTombstoneMarker> withDeletionRoot(RangeTrie<TrieTombstoneMarker> trie)
     {
+        return withLevelMarker(trie, ByteComparable.EMPTY, TrieTombstoneMarker.LevelMarker.ROW);
+    }
+
+    /// Adjust the given deletion trie to include the given level marker at the given key.
+    private static RangeTrie<TrieTombstoneMarker> withLevelMarker(RangeTrie<TrieTombstoneMarker> trie,
+                                                                  ByteComparable key,
+                                                                  TrieTombstoneMarker.LevelMarker levelMarker)
+    {
         // Range tries present separate content in the two directions. We need to add a marker in both.
-        return trie.mergeWith(RangeTrie.point(ByteComparable.EMPTY,
-                                              BYTE_COMPARABLE_VERSION,
-                                              true,
-                                              TrieTombstoneMarker.LevelMarker.ROW),
+        return trie.mergeWith(RangeTrie.point(key, BYTE_COMPARABLE_VERSION, true, levelMarker),
                               TrieTombstoneMarker::mergeUpdate)
-                   .mergeWith(RangeTrie.point(ByteComparable.EMPTY,
-                                              BYTE_COMPARABLE_VERSION,
-                                              false,
-                                              TrieTombstoneMarker.LevelMarker.ROW),
+                   .mergeWith(RangeTrie.point(key, BYTE_COMPARABLE_VERSION, false, levelMarker),
                               TrieTombstoneMarker::mergeUpdate);
     }
 
@@ -697,32 +705,22 @@ public class TrieBackedRow extends AbstractRow
         };
     }
 
-    /// Combine data in the live and deletion branches to identify column roots.
-    private static Object combineDataAndDeletionForColumnIterator(Object content, TrieTombstoneMarker marker, Direction direction)
+    /// Combine data in the live and deletion branches to identify column roots: a cell of a simple column, or the
+    /// root of a complex column, which the live branch marks if the column has cells, and the deletion branch if it
+    /// has a complex deletion (see [TrieTombstoneMarker.LevelMarker#COLUMN]).
+    ///
+    /// The deletion branch marks a complex column on both the descent and the return path. The branch of the column
+    /// is skipped by the users of this, thus only the first of the two is met (in any direction).
+    private static Object combineDataAndDeletionForColumnIterator(Object content, TrieTombstoneMarker marker)
     {
         if (content instanceof CellData)
             return content;
         if (content == COMPLEX_COLUMN_MARKER)
             return content;
-        // We may also have a complex column in the deletion trie, introducing a COLUMN-level deletion.
         if (marker == null)
             return null; // any other content in the live part of the trie is not a column root
-        TrieTombstoneMarker.Covering introducedDeletion = marker.succedingState(direction);
-        if (introducedDeletion != null && introducedDeletion.deletionKind() == TrieTombstoneMarker.Kind.COLUMN)
-            return COMPLEX_COLUMN_MARKER;
-        // This is a complex column deletion marker. Return it as a complex column, which will also result in skipping
-        // the return path marker.
-        return null;
-    }
-
-    private static Object combineDataAndDeletionForColumnIteratorForward(Object content, TrieTombstoneMarker marker)
-    {
-        return combineDataAndDeletionForColumnIterator(content, marker, Direction.FORWARD);
-    }
-
-    private static Object combineDataAndDeletionForColumnIteratorReverse(Object content, TrieTombstoneMarker marker)
-    {
-        return combineDataAndDeletionForColumnIterator(content, marker, Direction.REVERSE);
+        // Other markers (the row's) are not column roots.
+        return marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN) ? COMPLEX_COLUMN_MARKER : null;
     }
 
     static class ColumnDataIterator extends TrieTailsIterator.DeletionAware<Object, TrieTombstoneMarker, Object, ColumnData>
@@ -731,11 +729,7 @@ public class TrieBackedRow extends AbstractRow
 
         ColumnDataIterator(Columns columns, DeletionAwareTrie<Object, TrieTombstoneMarker> trie, Direction direction)
         {
-            super(trie,
-                  direction,
-                  direction.select(TrieBackedRow::combineDataAndDeletionForColumnIteratorForward,
-                                   TrieBackedRow::combineDataAndDeletionForColumnIteratorReverse),
-                  false);
+            super(trie, direction, TrieBackedRow::combineDataAndDeletionForColumnIterator, false);
             this.columns = columns;
         }
 
@@ -748,7 +742,6 @@ public class TrieBackedRow extends AbstractRow
 
             return new TrieBackedComplexColumn(columnMetadataFromPath(bytes, byteLength, columns), tailTrie);
         }
-
     }
 
     public static ColumnMetadata columnMetadataFromPath(byte[] bytes, int byteLength, Columns columns)
@@ -784,7 +777,7 @@ public class TrieBackedRow extends AbstractRow
         }
 
         Counter counter = new Counter();
-        data.mergedTrie(TrieBackedRow::combineDataAndDeletionForColumnIteratorForward)
+        data.mergedTrie(TrieBackedRow::combineDataAndDeletionForColumnIterator)
             .processSkippingBranches(Direction.FORWARD, counter);
         return counter.count;
     }
@@ -1519,7 +1512,7 @@ public class TrieBackedRow extends AbstractRow
             ByteComparable key = columnKey(columnIds, column);
             try
             {
-                mutator.delete(deletionTrie(key, deletion, TrieTombstoneMarker.Kind.COLUMN));
+                mutator.delete(complexDeletionTrie(key, deletion));
             }
             catch (TrieSpaceExhaustedException e)
             {

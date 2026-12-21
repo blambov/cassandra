@@ -273,6 +273,102 @@ public class TrieTombstoneMarkerTest
         assertNull(neither);
     }
 
+    // ========== Level Marker Tests ==========
+
+    @Test
+    public void testLevelMarkers()
+    {
+        TrieTombstoneMarker.Covering rowDeletion = TrieTombstoneMarker.covering(DeletionTime.build(100, 50), TrieTombstoneMarker.Kind.ROW);
+        TrieTombstoneMarker.Covering columnDeletion = TrieTombstoneMarker.covering(DeletionTime.build(150, 55), TrieTombstoneMarker.Kind.COLUMN);
+
+        for (TrieTombstoneMarker.LevelMarker level : TrieTombstoneMarker.LevelMarker.values())
+        {
+            // on its own
+            assertTrue(level.isBoundary());
+            assertSame(level, level.levelMarker());
+            assertNull(level.leftDeletion());
+            assertNull(level.rightDeletion());
+            assertSame(level, TrieTombstoneMarker.make(null, null, level));
+            assertSame(level, level.mergeWith(level));
+            for (TrieTombstoneMarker.LevelMarker other : TrieTombstoneMarker.LevelMarker.values())
+                assertEquals(level == other, level.hasLevelMarker(other));
+
+            // as part of a boundary
+            TrieTombstoneMarker boundary = TrieTombstoneMarker.make(rowDeletion, columnDeletion, level);
+            assertTrue(boundary.isBoundary());
+            assertSame(level, boundary.levelMarker());
+            assertTrue(boundary.hasLevelMarker(level));
+            assertEquals(rowDeletion, boundary.leftDeletion());
+            assertEquals(columnDeletion, boundary.rightDeletion());
+            // it survives what removes the deletions
+            assertSame(level, boundary.map(dt -> null));
+            assertSame(level, boundary.restrict(false, false));
+
+            // added to a covering deletion, in either order
+            for (TrieTombstoneMarker merged : new TrieTombstoneMarker[] { level.mergeWith(rowDeletion), rowDeletion.mergeWith(level) })
+            {
+                assertSame(level, merged.levelMarker());
+                assertEquals(rowDeletion, merged.leftDeletion());
+                assertEquals(rowDeletion, merged.rightDeletion());
+            }
+        }
+
+        // Markers do not have a level marker unless they are given one, and a position cannot have both.
+        assertNull(rowDeletion.levelMarker());
+        assertNull(TrieTombstoneMarker.make(rowDeletion, columnDeletion, null).levelMarker());
+        assertNull(TrieTombstoneMarker.point(DeletionTime.build(150, 55), TrieTombstoneMarker.Kind.ROW).levelMarker());
+        try
+        {
+            TrieTombstoneMarker.LevelMarker.ROW.mergeWith(TrieTombstoneMarker.LevelMarker.COLUMN);
+            fail("Different level markers should not merge");
+        }
+        catch (AssertionError e)
+        {
+            // Expected
+        }
+        // Nor can a point deletion be at the root of a row or complex column.
+        try
+        {
+            TrieTombstoneMarker.point(DeletionTime.build(150, 55), TrieTombstoneMarker.Kind.ROW).mergeWith(TrieTombstoneMarker.LevelMarker.COLUMN);
+            fail("A point deletion should not merge with a level marker");
+        }
+        catch (AssertionError e)
+        {
+            // Expected
+        }
+    }
+
+    /// A level marker inside a deletion that does not change at it has the same state on both sides, also when it is
+    /// made from states that are of different kinds (as happens when a complex deletion is mapped to the same time as
+    /// the row's). The marker must not be taken as one that introduces a deletion.
+    @Test
+    public void testLevelMarkerInsideUnchangedDeletion()
+    {
+        TrieTombstoneMarker.Covering rowDeletion = TrieTombstoneMarker.covering(DeletionTime.build(100, 50), TrieTombstoneMarker.Kind.ROW);
+        TrieTombstoneMarker.Covering columnDeletion = TrieTombstoneMarker.covering(DeletionTime.build(150, 55), TrieTombstoneMarker.Kind.COLUMN);
+        TrieTombstoneMarker.Covering sameAsRow = TrieTombstoneMarker.covering(DeletionTime.build(100, 50), TrieTombstoneMarker.Kind.COLUMN);
+
+        for (TrieTombstoneMarker marker : new TrieTombstoneMarker[] {
+            TrieTombstoneMarker.make(rowDeletion, sameAsRow, TrieTombstoneMarker.LevelMarker.COLUMN),
+            TrieTombstoneMarker.make(sameAsRow, rowDeletion, TrieTombstoneMarker.LevelMarker.COLUMN),
+            TrieTombstoneMarker.make(rowDeletion, columnDeletion, TrieTombstoneMarker.LevelMarker.COLUMN).map(dt -> DeletionTime.build(200, 60)) })
+        {
+            assertTrue(marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.COLUMN));
+            assertSame(marker.leftDeletion(), marker.rightDeletion());
+            // the broader of the kinds, as when deletions are combined
+            assertEquals(TrieTombstoneMarker.Kind.ROW, marker.rightDeletion().deletionKind());
+            assertFalse(TrieBackedRow.shouldPreserveContentWithoutChildren(marker));
+        }
+
+        // One that does introduce a deletion is kept.
+        TrieTombstoneMarker introducing = TrieTombstoneMarker.make(rowDeletion, columnDeletion, TrieTombstoneMarker.LevelMarker.COLUMN);
+        assertEquals(TrieTombstoneMarker.Kind.COLUMN, introducing.rightDeletion().deletionKind());
+        assertTrue(TrieBackedRow.shouldPreserveContentWithoutChildren(introducing));
+        // On their own, level markers are only worth keeping for what is under them.
+        for (TrieTombstoneMarker.LevelMarker level : TrieTombstoneMarker.LevelMarker.values())
+            assertFalse(TrieBackedRow.shouldPreserveContentWithoutChildren(level));
+    }
+
     // ========== Point Marker Tests ==========
 
     @Test

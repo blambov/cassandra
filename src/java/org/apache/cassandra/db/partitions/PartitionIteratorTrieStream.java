@@ -155,7 +155,7 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
                     if (columnDeletion != rowDeletion)
                     {
                         receiver.resetPathLength(columnKeyEndLength);
-                        return issueBoundary(columnDeletion, rowDeletion, null, IS_ON_RETURN_PATH, Stage.GET_COLUMN);
+                        return issueBoundary(columnDeletion, rowDeletion, TrieTombstoneMarker.LevelMarker.COLUMN, IS_ON_RETURN_PATH, Stage.GET_COLUMN);
                     }
                     // else fall through to get the next
                 case GET_COLUMN:
@@ -311,7 +311,7 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
         {
             assert rowHasDeletions;
             columnDeletion = TrieTombstoneMarker.covering(deletion, TrieTombstoneMarker.Kind.COLUMN);
-            currentMarker = makeBoundary(rowDeletion, columnDeletion, null);
+            currentMarker = makeBoundary(rowDeletion, columnDeletion, TrieTombstoneMarker.LevelMarker.COLUMN);
             features |= HAS_DELETION;
         }
         else

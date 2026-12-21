@@ -550,11 +550,9 @@ public class TriePartitionUpdateSerializer
      */
     private static final class MarkerSerDe implements OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker>, OnDiskCursor.DataDeserializer<TrieTombstoneMarker>
     {
-        static
-        {
-            // MarkerSerDe records the level marker as one boolean, so it can only encode ROW. A second constant needs a format change.
-            assert TrieTombstoneMarker.LevelMarker.values().length == 1 : "MarkerSerDe encodes only the ROW level marker";
-        }
+        /// A marker's level marker is recorded in one byte: 0 if it has none, otherwise the level marker's ordinal
+        /// plus one (i.e. 1 for a row marker, 2 for a complex column one).
+        private static final TrieTombstoneMarker.LevelMarker[] LEVEL_MARKERS = TrieTombstoneMarker.LevelMarker.values();
 
         private final SerializationHeader header;
 
@@ -625,10 +623,10 @@ public class TriePartitionUpdateSerializer
             serializeCovering(marker.leftDeletion(), out);
             serializeCovering(marker.rightDeletion(), out);
             serializeCovering(marker.pointDeletion(), out);
-            boolean hasRowLevelMarker = marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW);
+            TrieTombstoneMarker.LevelMarker levelMarker = marker.levelMarker();
             // A point deletion is read back without a level marker; one that had it would lose it unnoticed.
-            assert marker.pointDeletion() == null || !hasRowLevelMarker : "Point deletion with a row level marker: " + marker;
-            out.writeBoolean(hasRowLevelMarker);
+            assert marker.pointDeletion() == null || levelMarker == null : "Point deletion with a level marker: " + marker;
+            out.writeByte(levelMarker != null ? levelMarker.ordinal() + 1 : 0);
         }
 
         /**
@@ -639,8 +637,10 @@ public class TriePartitionUpdateSerializer
             TrieTombstoneMarker.Covering left = deserializeCovering(in);
             TrieTombstoneMarker.Covering right = deserializeCovering(in);
             TrieTombstoneMarker.Covering point = deserializeCovering(in);
-            boolean hasRowLevelMarker = in.readBoolean();
-            TrieTombstoneMarker.LevelMarker levelMarker = hasRowLevelMarker ? TrieTombstoneMarker.LevelMarker.ROW : null;
+            int level = in.readUnsignedByte();
+            if (level > LEVEL_MARKERS.length)
+                throw new IOException("Invalid TrieTombstoneMarker.LevelMarker: " + level);
+            TrieTombstoneMarker.LevelMarker levelMarker = level > 0 ? LEVEL_MARKERS[level - 1] : null;
 
             if (point != null)
             {
