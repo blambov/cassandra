@@ -19,9 +19,12 @@
 package org.apache.cassandra.io.sstable;
 
 import java.util.Collection;
+import java.util.function.BooleanSupplier;
 
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.memtable.Flushing;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.TableId;
@@ -37,6 +40,18 @@ public interface SSTableMultiWriter extends Transactional
      * @return true if the partition was written, false otherwise
      */
     void append(UnfilteredRowIterator partition);
+
+    /**
+     * Writes what a memtable holds for flushing, until all of it is written or {@code stop} says to stop, which is
+     * asked from time to time. By default the partitions of the set are appended one by one. A writer whose sstable
+     * writers may have their own way of taking the content of a memtable (see
+     * {@link org.apache.cassandra.io.sstable.format.SSTableWriter#append(Memtable.FlushablePartitionSet, BooleanSupplier)})
+     * gives them the set, or the part of it that goes into each.
+     */
+    default void append(Memtable.FlushablePartitionSet<?> flushSet, BooleanSupplier stop)
+    {
+        Flushing.appendPartitions(flushSet, this::append, stop);
+    }
 
     Collection<SSTableReader> finish(boolean openResult, @Nullable StorageHandler handler);
     Collection<SSTableReader> finished();

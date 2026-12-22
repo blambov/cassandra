@@ -482,8 +482,16 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
         {
             return partitionCount() > 0;
         }
-    }
 
+        /**
+         * The part of this set between the given positions, which must be within the ones of this set. This is for
+         * writers that split what is flushed among several sstables.
+         */
+        default FlushablePartitionSet<?> subset(PartitionPosition from, PartitionPosition to)
+        {
+            return memtable().getFlushSet(from, to);
+        }
+    }
 
     // Lifecycle management
 

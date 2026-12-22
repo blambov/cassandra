@@ -27,6 +27,8 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.memtable.Flushing;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
@@ -34,6 +36,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.MetricsProviders;
 import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -185,6 +188,26 @@ public interface SSTableFormat<R extends SSTableReader, W extends SSTableWriter>
          * Tries to estimate the size of all the sstable files from the provided parameters.
          */
         long estimateSize(SSTableWriter.SSTableSizeParameters parameters);
+
+        /**
+         * Creates the writer that a flush gives the content of a memtable to, which starts with an sstable of the
+         * given descriptor and is made by the compaction strategy of the table, as any writer of a flush. The flush
+         * gives it the whole of the flush set
+         * ({@link SSTableMultiWriter#append(Memtable.FlushablePartitionSet, java.util.function.BooleanSupplier)}),
+         * which reaches the sstable writers of this format.
+         * <p>
+         * A format that writes what a memtable holds in a way of its own, which its sstable writers do in
+         * {@link SSTableWriter#append(Memtable.FlushablePartitionSet, java.util.function.BooleanSupplier)}, overrides
+         * this to prepare the writer for it. The default is a writer whose sstables list the columns that the set
+         * has data for in their headers.
+         */
+        default SSTableMultiWriter createFlushWriter(ColumnFamilyStore cfs,
+                                                     Memtable.FlushablePartitionSet<?> flushSet,
+                                                     LifecycleTransaction txn,
+                                                     Descriptor descriptor)
+        {
+            return Flushing.createFlushWriter(cfs, flushSet, txn, descriptor);
+        }
     }
 
     class Components

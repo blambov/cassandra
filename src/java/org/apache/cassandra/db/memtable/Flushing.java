@@ -20,13 +20,17 @@ package org.apache.cassandra.db.memtable;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Throwables;
+import com.google.common.collect.Iterators;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,11 +39,14 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.DiskBoundaries;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.partitions.Partition;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.FSDiskFullWriteError;
@@ -47,6 +54,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
@@ -135,13 +143,36 @@ public class Flushing
             descriptor = cfs.newSSTableDescriptor(cfs.getDirectories().getLocationForDisk(flushLocation), format);
         }
 
-        SSTableMultiWriter writer = createFlushWriter(cfs,
-                                                      flushSet,
-                                                      txn,
-                                                      descriptor,
-                                                      flushSet.partitionCount());
+        // The format makes the writer: it may have its own way of writing what a memtable holds.
+        SSTableMultiWriter writer = format.getWriterFactory().createFlushWriter(cfs, flushSet, txn, descriptor);
 
         return new FlushRunnable(flushSet, writer, cfs.metric, true);
+    }
+
+    /**
+     * Appends the partitions of the given flush set to a writer one by one, leaving out the ones without content,
+     * until there are no more or {@code stop} says to stop. This is how a memtable is flushed unless the writer has
+     * another way of taking its content (see {@link SSTableMultiWriter#append(Memtable.FlushablePartitionSet, BooleanSupplier)}).
+     */
+    public static void appendPartitions(Memtable.FlushablePartitionSet<?> flushSet,
+                                        Consumer<UnfilteredRowIterator> writer,
+                                        BooleanSupplier stop)
+    {
+        // (we can't clear out the map as-we-go to free up memory,
+        //  since the memtable is being used for queries in the "pending flush" category)
+        for (Partition partition : flushSet)
+        {
+            if (stop.getAsBoolean())
+                break;
+
+            if (!partition.isEmpty())
+            {
+                try (UnfilteredRowIterator iter = partition.unfilteredIterator())
+                {
+                    writer.accept(iter);
+                }
+            }
+        }
     }
 
     public static Throwable abortRunnables(List<FlushRunnable> runnables, Throwable t)
@@ -174,7 +205,6 @@ public class Flushing
 
         private final SSTableMultiWriter writer;
         private final TableMetrics metrics;
-        private final boolean isBatchLogTable;
         private final boolean logCompletion;
         private final AtomicReference<FlushRunnableWriterState> state;
 
@@ -183,10 +213,14 @@ public class Flushing
                              TableMetrics metrics,
                              boolean logCompletion)
         {
-            this.toFlush = flushSet;
+            // Each batchlog partition is a separate entry in the log. And for an entry, we only do 2
+            // operations: 1) we insert the entry and 2) we delete it. Further, BL data is strictly local,
+            // we don't need to preserve tombstones for repair. So if both operation are in this
+            // memtable (which will almost always be the case if there is no ongoing failure), we can
+            // just skip the entry (CASSANDRA-4667).
+            this.toFlush = flushSet.metadata() == SystemKeyspace.Batches ? new BatchlogFlushSet(flushSet) : flushSet;
             this.writer = writer;
             this.metrics = metrics;
-            this.isBatchLogTable = toFlush.metadata() == SystemKeyspace.Batches;
             this.logCompletion = logCompletion;
             this.state = new AtomicReference<>(FlushRunnableWriterState.IDLE);
         }
@@ -206,29 +240,7 @@ public class Flushing
 
             try
             {
-                // (we can't clear out the map as-we-go to free up memory,
-                //  since the memtable is being used for queries in the "pending flush" category)
-                for (Partition partition : toFlush)
-                {
-                    if (state.get() == FlushRunnableWriterState.ABORTING)
-                        break;
-
-                    // Each batchlog partition is a separate entry in the log. And for an entry, we only do 2
-                    // operations: 1) we insert the entry and 2) we delete it. Further, BL data is strictly local,
-                    // we don't need to preserve tombstones for repair. So if both operation are in this
-                    // memtable (which will almost always be the case if there is no ongoing failure), we can
-                    // just skip the entry (CASSANDRA-4667).
-                    if (isBatchLogTable && !partition.partitionLevelDeletion().isLive() && partition.hasRows())
-                        continue;
-
-                    if (!partition.isEmpty())
-                    {
-                        try (UnfilteredRowIterator iter = partition.unfilteredIterator())
-                        {
-                            writer.append(iter);
-                        }
-                    }
-                }
+                writer.append(toFlush, () -> state.get() == FlushRunnableWriterState.ABORTING);
             }
             finally
             {
@@ -300,14 +312,32 @@ public class Flushing
         }
     }
 
+    /**
+     * Creates the writer that the given flush set is flushed with, starting with an sstable of the given descriptor,
+     * whose sstables list the columns that the set has data for in their headers. This is what the formats give for
+     * {@link SSTableFormat.SSTableWriterFactory#createFlushWriter} unless they have their own.
+     */
+    public static SSTableMultiWriter createFlushWriter(ColumnFamilyStore cfs,
+                                                       Memtable.FlushablePartitionSet<?> flushSet,
+                                                       LifecycleTransaction txn,
+                                                       Descriptor descriptor)
+    {
+        return createFlushWriter(cfs, flushSet, txn, descriptor, flushSet.columns());
+    }
+
+    /**
+     * Creates the writer that the given flush set is flushed with, starting with an sstable of the given descriptor,
+     * whose sstables list the given columns in their headers. The compaction strategy of the table makes it, and
+     * decides how what is flushed is split into sstables.
+     */
     public static SSTableMultiWriter createFlushWriter(ColumnFamilyStore cfs,
                                                        Memtable.FlushablePartitionSet<?> flushSet,
                                                        LifecycleTransaction txn,
                                                        Descriptor descriptor,
-                                                       long partitionCount)
+                                                       RegularAndStaticColumns headerColumns)
     {
         return cfs.createSSTableMultiWriter(descriptor,
-                                            partitionCount,
+                                            flushSet.partitionCount(),
                                             ActiveRepairService.UNREPAIRED_SSTABLE,
                                             ActiveRepairService.NO_PENDING_REPAIR,
                                             false,
@@ -315,8 +345,108 @@ public class Flushing
                                                               flushSet.commitLogUpperBound()),
                                             new SerializationHeader(true,
                                                                     flushSet.metadata(),
-                                                                    flushSet.columns(),
+                                                                    headerColumns,
                                                                     flushSet.encodingStats()),
                                             txn);
+    }
+
+    /**
+     * The flush set of the batchlog table without the entries that are not worth writing (see
+     * {@link FlushRunnable}). As these are left out one by one as the partitions are iterated, the set does not give
+     * its content in any other form.
+     */
+    private static final class BatchlogFlushSet implements Memtable.FlushablePartitionSet<Partition>
+    {
+        private final Memtable.FlushablePartitionSet<?> all;
+
+        BatchlogFlushSet(Memtable.FlushablePartitionSet<?> all)
+        {
+            this.all = all;
+        }
+
+        @Override
+        public Iterator<Partition> iterator()
+        {
+            return Iterators.filter(Iterators.<Partition>unmodifiableIterator(all.iterator()),
+                                    partition -> partition.partitionLevelDeletion().isLive() || !partition.hasRows());
+        }
+
+        @Override
+        public Memtable.FlushablePartitionSet<?> subset(PartitionPosition from, PartitionPosition to)
+        {
+            return new BatchlogFlushSet(all.subset(from, to));
+        }
+
+        @Override
+        public Memtable memtable()
+        {
+            return all.memtable();
+        }
+
+        @Override
+        public PartitionPosition from()
+        {
+            return all.from();
+        }
+
+        @Override
+        public PartitionPosition to()
+        {
+            return all.to();
+        }
+
+        @Override
+        public CommitLogPosition commitLogLowerBound()
+        {
+            return all.commitLogLowerBound();
+        }
+
+        @Override
+        public CommitLogPosition commitLogUpperBound()
+        {
+            return all.commitLogUpperBound();
+        }
+
+        @Override
+        public RegularAndStaticColumns columns()
+        {
+            return all.columns();
+        }
+
+        @Override
+        public EncodingStats encodingStats()
+        {
+            return all.encodingStats();
+        }
+
+        @Override
+        public TableMetadata metadata()
+        {
+            return all.metadata();
+        }
+
+        @Override
+        public long partitionCount()
+        {
+            return all.partitionCount();
+        }
+
+        @Override
+        public boolean isEmpty()
+        {
+            return all.isEmpty();
+        }
+
+        @Override
+        public long partitionKeysSize()
+        {
+            return all.partitionKeysSize();
+        }
+
+        @Override
+        public long dataSize()
+        {
+            return all.dataSize();
+        }
     }
 }

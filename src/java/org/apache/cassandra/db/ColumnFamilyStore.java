@@ -3053,8 +3053,10 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                                                                  DO_NOT_TRACK);
             try
             {
+                // The ranges go into the same sstables one after the other, taken from a memtable that is still
+                // written to, so they are appended partition by partition whatever the format of the sstables.
                 for (Memtable.FlushablePartitionSet<?> dataSet : dataSets)
-                    new Flushing.FlushRunnable(dataSet, writer, metric, false).call();  // executes on this thread
+                    Flushing.appendPartitions(dataSet, writer::append, () -> false);  // executes on this thread
 
                 return writer;
             }

@@ -26,6 +26,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -41,6 +42,8 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.writers.SSTableDataSink;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.memtable.Flushing;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
@@ -201,6 +204,16 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
      * @throws FSWriteError if writing to the dataFile fails
      */
     public abstract AbstractRowIndexEntry append(UnfilteredRowIterator iterator);
+
+    /**
+     * Appends what a memtable holds for flushing, until all of it is appended or {@code stop} says to stop, which is
+     * asked from time to time. By default the partitions of the set are appended one by one; the writer of a format
+     * that can take the content of a memtable in another form overrides this.
+     */
+    public void append(Memtable.FlushablePartitionSet<?> flushSet, BooleanSupplier stop)
+    {
+        Flushing.appendPartitions(flushSet, this::append, stop);
+    }
 
     /**
      * Returns a position in the uncompressed data - for uncompressed files it is the same as {@link #getOnDiskFilePointer()}

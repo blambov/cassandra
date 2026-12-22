@@ -19,11 +19,13 @@ package org.apache.cassandra.io.sstable;
 
 import java.util.Collection;
 import java.util.Collections;
+import java.util.function.BooleanSupplier;
 
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -47,6 +49,12 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
     public void append(UnfilteredRowIterator partition)
     {
         writer.append(partition);
+    }
+
+    @Override
+    public void append(Memtable.FlushablePartitionSet<?> flushSet, BooleanSupplier stop)
+    {
+        writer.append(flushSet, stop);
     }
 
     public Collection<SSTableReader> finish(boolean openResult, StorageHandler storageHandler)
