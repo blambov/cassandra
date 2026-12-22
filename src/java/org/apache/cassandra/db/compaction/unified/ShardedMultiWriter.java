@@ -18,7 +18,9 @@ package org.apache.cassandra.db.compaction.unified;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 import javax.annotation.Nullable;
 
@@ -26,13 +28,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.ShardTracker;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
@@ -145,6 +151,53 @@ public class ShardedMultiWriter implements SSTableMultiWriter
         }
 
         writers[currentWriter].append(partition);
+    }
+
+    /// Gives each sstable writer the part of the flush set that is in its shard, switching writers as
+    /// [#append(UnfilteredRowIterator)] does: at the first partition that is past the end of the shard of the current
+    /// writer, if that writer has been given anything.
+    @Override
+    public void append(Memtable.FlushablePartitionSet<?> flushSet, BooleanSupplier stop)
+    {
+        PartitionPosition from = flushSet.from();
+        Memtable.FlushablePartitionSet<?> remaining = flushSet;
+        while (!stop.getAsBoolean())
+        {
+            // A writer is only made for something to write: partitions without content are not written.
+            Token firstToken = null;
+            for (Iterator<? extends Partition> partitions = remaining.iterator(); firstToken == null && partitions.hasNext(); )
+            {
+                Partition partition = partitions.next();
+                if (!partition.isEmpty())
+                    firstToken = partition.partitionKey().getToken();
+            }
+            if (firstToken == null)
+                return;
+
+            final long currentUncompressedSize = writers[currentWriter].getFilePointer();
+            if (boundaries.advanceTo(firstToken) && currentUncompressedSize > 0)
+            {
+                logger.debug("Switching writer at boundary {}/{} index {}, with uncompressed size {} for {}.{}",
+                             firstToken, boundaries.shardStart(), currentWriter,
+                             FBUtilities.prettyPrintMemory(currentUncompressedSize),
+                             realm.getKeyspaceName(), realm.getTableName());
+
+                writers[++currentWriter] = createWriter();
+            }
+
+            // The rest of the set is in this shard if the shard has no end, or ends at or after the end of the set.
+            PartitionPosition shardEnd = boundaries.shardEnd() != null ? boundaries.shardEnd().maxKeyBound() : null;
+            PartitionPosition to = flushSet.to();
+            if (shardEnd == null || to != null && !to.isMinimum() && shardEnd.compareTo(to) >= 0)
+            {
+                writers[currentWriter].append(remaining, stop);
+                return;
+            }
+
+            writers[currentWriter].append(flushSet.subset(from, shardEnd), stop);
+            from = shardEnd;
+            remaining = flushSet.subset(from, to);
+        }
     }
 
     @Override
