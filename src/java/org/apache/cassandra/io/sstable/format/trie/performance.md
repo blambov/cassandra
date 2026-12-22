@@ -24,7 +24,8 @@ so that the entries can be compared with each other.
 
 The benchmarks are the JMH ones in `test/microbench/org/apache/cassandra/test/microbench/instance`. Each trial starts a
 node inside the benchmark's JVM, writes `count` rows to a new table, flushes it to one sstable (`flush=YES`), and then
-measures reads. The table is
+measures reads; the last benchmark of the table below flushes several sstables and measures their compaction. The
+table is
 
 ```
 CREATE TABLE ... (userid bigint, picid bigint, commentid bigint, PRIMARY KEY (userid, picid))
@@ -39,6 +40,7 @@ With `extraColumns=N` the table has `N` more `bigint` columns, which the `INSERT
 | `ReadSmallPartitionsBench` | `count` partitions of one row | 1,000 reads, each of one partition, issued by 32 threads |
 | `ReadWidePartitionsBench` | `partitions` partitions of `count / partitions` rows | 1,000 reads, each of one row of a partition, issued by 32 threads |
 | `ReadAllBench` | `count / rowsPerPartition` partitions of `rowsPerPartition` rows | one `SELECT count(*)` over the table, by one thread |
+| `MajorCompactionBench` | `sstables` sstables of `count / sstables` rows each, in `count / rowsPerPartition` partitions | one major compaction of the sstables into one, by one thread |
 
 The methods of the first two say which key is read:
 
@@ -51,6 +53,15 @@ The methods of the first two say which key is read:
 | `readGreaterMatch`, `readGreater` | wide only: the first row after a clustering that is, or is not, in the partition |
 | `readReversedMatch`, `readReversed` | wide only: the same, going backwards |
 
+`MajorCompactionBench` flushes after every `count / sstables` rows, which are consecutive ones. With `overlap=0` the
+sstables have different rows: of single-row partitions each sstable has its own, and of wider ones each has a run of
+the rows of every partition. With `overlap=1` every sstable has the same `count / sstables` rows, so that the
+compaction merges every row. `cursors=false` makes compaction read the sstables of `big` and `bti` through iterators
+of rows, as it has to read those of the trie format, instead of through the cursors it uses for them by default. An
+iteration is one compaction. After it the table is emptied and given the sstables it had, from
+hard links to a snapshot, so they stay in the page cache of the operating system. A trial prints the sizes of what it
+compacts and of the result.
+
 Besides the JMH results, every trial prints to its standard error the time the writes took (`... done in`), the size of
 the memtable, the time of the flush (`Flushed in`), the number and total size of the sstables, and the size of each of
 their components in bytes (`Components:`). For sstables of the trie format it also prints what the bytes of the data
@@ -58,9 +69,10 @@ file are used for, in bytes per row (`Data file breakdown`). `TrieDataFileBreakd
 makes this list: it visits every node of the trie in the file and counts each byte once, as part of a path, of a node
 with content, or of the content itself, and what no node covers is the padding the writer left between pages.
 
-Not measured: compaction, reads that go to the disk (the data is small enough to stay cached), compressed tables,
-deletions, reads of more than one sstable, rows with large columns, and how fast rows with more than one column are
-read (only their size is recorded).
+Not measured: reads that go to the disk (the data is small enough to stay cached), compressed tables, deletions,
+reads of more than one sstable, rows with large columns, how fast rows with more than one column are read or
+compacted (only their size is recorded), and compactions that drop data, run on several threads or take more than
+four sstables.
 
 ## How to run
 
@@ -98,6 +110,16 @@ ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -
 ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -p count=2000000 -p rowsPerPartition=1,1000 -p extraColumns=4 -p sstableFormat=big,bti,trie -wi 0 -i 1 -jvmArgsAppend '$TRIAL_JVM'"
 ```
 
+The compactions, which take about 18 and 27 minutes:
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p overlap=0,1 -p sstableFormat=trie -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p overlap=0,1 -p sstableFormat=big,bti -p cursors=true,false -jvmArgsAppend '$TRIAL_JVM'"
+```
+
 What the options are for:
 
 - `-jvmArgsAppend` gives its options to the JVM of each trial. The `microbench` target runs with a heap of 1 GB, which
@@ -133,6 +155,10 @@ a 16 GB heap. `test/conf/cassandra.yaml` with the two memtable settings above, w
 `disk_access_mode: mmap_index_only`, `column_index_size: 4KiB`, a chunk cache of 2 GiB and the trie memtable with
 on-heap buffers. 4,000,000 rows, which are 137.3 MiB of serialized data in the memtable. These runs called
 `org.openjdk.jmh.Main` directly with the JVM options above, instead of going through `ant microbench`.
+
+The breakdown of the data files and the compactions were measured later, on "Revert "Make TrieTailsIterator closeable
+and leave closing it to its users"" (`f9045967c51`), which differs from the above in when a walk of a trie releases
+its cursor and writes the same files.
 
 #### Flush time and size
 
@@ -231,9 +257,9 @@ and for the 4,000,000 single-row partitions, in bytes per partition without the 
 
 The padding depends on how the sizes of the branches of the trie relate to the page size. A branch that fits a page
 is kept inside one page, so where the branches of a level of the trie are between half a page and a page in size,
-each of them gets a page of its own. With 4,000,000 single-row partitions the 61 partitions that share the first two bytes of the token take about
-3.3 KiB together, and the file has 65,606 pages for the 65,536 such groups. Single-row partitions of one column, by
-their number:
+each of them gets a page of its own. With 4,000,000 single-row partitions the 61 partitions that share the first two
+bytes of the token take about 3.3 KiB together, and the file has 65,606 pages for the 65,536 such groups. Single-row
+partitions of one column, by their number:
 
 | partitions | data file, bytes per row | of which padding | padding, share of the file |
 |---|---|---|---|
@@ -371,6 +397,56 @@ one for the row's tail when the row iterator reaches it, and three in `TrieBacke
 root of the row, the walk of its content, and its liveness info). A single-row partition takes seven: these four, the
 partition's tail, the partition's deletion and the start of its row iteration.
 
+#### Compaction
+
+`MajorCompactionBench.compact`, ms per compaction of four sstables of 1,000,000 rows each into one, by one thread.
+Each number is the mean of five compactions that follow three for warm-up. `big` and `bti` are compacted through
+cursors, which is what they get by default, and through iterators of rows, which is the only way the trie format can
+be read at present.
+
+| partitions × rows of the table | the four sstables have | big, cursors | big, iterators | bti, cursors | bti, iterators | trie | trie / bti, cursors | trie / bti, iterators |
+|---|---|---|---|---|---|---|---|---|
+| 4,000,000 × 1 | different rows | 8076 ± 1171 | 11561 ± 879 | 7369 ± 551 | 10689 ± 741 | 40403 ± 885 | 5.48 | 3.78 |
+| 1,000,000 × 1 | the same rows | 3462 ± 283 | 5765 ± 175 | 3309 ± 194 | 5594 ± 377 | 27879 ± 2214 | 8.43 | 4.98 |
+| 4,000 × 1,000 | different rows | 3635 ± 317 | 3938 ± 514 | 3455 ± 325 | 3966 ± 379 | 17643 ± 1165 | 5.11 | 4.45 |
+| 4,000 × 250 | the same rows | 1806 ± 133 | 2629 ± 249 | 1656 ± 224 | 2726 ± 809 | 17260 ± 1099 | 10.42 | 6.33 |
+
+In rows read per second, the trie format is compacted at 99,000 in the first shape and 227,000 in the third, and
+`bti` through cursors at 543,000 and 1,158,000.
+
+The data files, in MiB, of the four sstables together and of the result:
+
+| partitions × rows of the table | the four sstables have | big | bti | trie |
+|---|---|---|---|---|
+| 4,000,000 × 1 | different rows | 140.3 → 141.1 | 182.3 → 183.0 | 216.8 → 256.3 |
+| 1,000,000 × 1 | the same rows | 140.4 → 35.3 | 182.3 → 45.8 | 213.8 → 53.9 |
+| 4,000 × 1,000 | different rows | 94.8 → 95.4 | 95.0 → 95.4 | 120.3 → 125.5 |
+| 4,000 × 250 | the same rows | 94.8 → 23.9 | 95.0 → 23.9 | 119.4 → 30.4 |
+
+A compaction writes the file that a flush of the same rows writes: the results for different rows have the sizes of
+the flushed sstables above to the byte, with the same breakdown. The trie file for 4,000,000 single-row partitions is
+larger than the four it was made of because of its padding, which is 17.7% of it where a file of 1,000,000 such
+partitions has 2.3%.
+
+Where the compaction of the trie format spends its time, from CPU samples of 30 s of the compactions of different
+rows, taken with async-profiler. Two threads do the work: the compaction thread reads and merges the sstables and
+gives the rows to the writer of the new sstable, whose own thread makes the trie from them and writes it. The rows
+under a thread are shares of that thread's samples, and those of the compaction thread overlap as in the profile of
+the whole-table read.
+
+| | 4,000,000 × 1 | 4,000 × 1,000 |
+|---|---|---|
+| compaction thread: share of the time it is running | 85% | 89% |
+| making on-disk cursors | 25% | 31% |
+| chunk cache lookups | 18% | 23% |
+| converting rows to B-tree rows | 23% | 44% |
+| passing partitions and rows to the writer's thread | 23% | 12% |
+| writer's thread: share of the time it is running | 46% | 48% |
+| taking partitions and rows from the compaction thread | 45% | 41% |
+| building and writing the nodes of the trie | 31% | 36% |
+
+The compaction of `bti` through cursors is the work of one thread.
+
 #### Observations
 
 - Reads of a row in a wide partition are as fast as with `bti` (within the variation between runs) in both shapes,
@@ -395,3 +471,13 @@ partition's tail, the partition's deletion and the start of its row iteration.
 - Padding is between 0.6% and 22% of the data file in what was measured, and changes with the number and the size
   of the partitions rather than with anything a user chooses. The cases with the most are those where the branches
   of some level of the trie take most of a page each, and so get one each.
+- Compacting sstables of the trie format takes 5.1 to 5.5 times as long as compacting those of `bti` when the
+  sstables have different rows, and 8.4 to 10.4 times when they have the same rows. Against `bti` read through
+  iterators, which is how the trie format is read, it is 3.8 to 6.3 times.
+- The time of a trie compaction follows the rows it reads more than those it writes: in the wide shape, compacting
+  four sstables with the same rows takes as long as compacting four with different ones and writes a quarter of
+  them. The compaction thread, which reads, runs 85 to 89% of the time, and the thread of the writer half of it. The
+  reading costs what it costs in the whole-table read: a new on-disk cursor for every tail trie, with its chunk
+  cache lookup, and the conversion of every row to a B-tree row.
+- Passing the rows from the compaction thread to the thread of the writer takes 12 to 23% of the first one's time
+  and over 40% of the second one's.

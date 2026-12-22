@@ -1,0 +1,193 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.test.microbench.instance;
+
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.utils.FBUtilities;
+import org.openjdk.jmh.annotations.Benchmark;
+import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Fork;
+import org.openjdk.jmh.annotations.Level;
+import org.openjdk.jmh.annotations.Measurement;
+import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
+import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
+import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.TearDown;
+import org.openjdk.jmh.annotations.Threads;
+import org.openjdk.jmh.annotations.Warmup;
+
+/// Compacts all the sstables of the table into one, to measure how fast a compaction reads, merges and writes the
+/// sstables of a format.
+///
+/// The `count` rows are written in `sstables` equal parts with a flush after each, so the memtable has to be large
+/// enough to hold one part. Row `i` goes to partition `i % partitions` with the clustering `i`. With `overlap=0` the
+/// sstables have different rows: for single-row partitions each has its own partitions, which the compaction
+/// interleaves by token, and for wider ones each has a run of the rows of every partition, which it puts one after
+/// the other. With a larger `overlap` an sstable starts that share of its rows before the end of the previous one, so
+/// that the compaction also has rows to merge, and the table has fewer rows than `count`.
+///
+/// One operation is one major compaction, done by one thread ([ColumnFamilyStore#forceMajorCompaction(int)] with a
+/// parallelism of 1). An iteration is one operation; after it the table is emptied and given the sstables it had
+/// before, from hard links to a snapshot of them, so the files stay in the page cache of the operating system while
+/// the node opens them anew.
+@BenchmarkMode(Mode.SingleShotTime)
+@OutputTimeUnit(TimeUnit.MILLISECONDS)
+@Warmup(iterations = 3)
+@Measurement(iterations = 5)
+@Fork(value = 1)
+@Threads(1)
+@State(Scope.Benchmark)
+public class MajorCompactionBench extends SimpleTableWriter
+{
+    private static final String SNAPSHOT = "inputs";
+
+    /// The number of sstables to compact.
+    @Param({"4"})
+    int sstables = 4;
+
+    /// The share of the rows of an sstable that the next one writes again, between 0 and 1.
+    @Param({"0"})
+    double overlap = 0;
+
+    /// Whether the compaction may read the sstables through cursors instead of iterators of rows, which it does by
+    /// default for the formats that support it.
+    @Param({"true"})
+    boolean cursors = true;
+
+    private long rows;
+    private List<File> inputFiles;
+    private boolean reported;
+
+    @Setup(Level.Trial)
+    public void setup() throws Throwable
+    {
+        if (sstables < 1 || overlap < 0 || overlap > 1)
+            throw new IllegalArgumentException("sstables " + sstables + " overlap " + overlap);
+
+        super.commonSetup();
+        CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION.setBoolean(cursors);
+        DatabaseDescriptor.setCompactionThroughputMebibytesPerSec(0);
+        // Emptying the table writes to the system tables every time; keep their compactions out of the measurements.
+        Keyspace.system().forEach(system -> system.getColumnFamilyStores().forEach(ColumnFamilyStore::disableAutoCompaction));
+
+        int rowsPerSSTable = count / sstables;
+        long step = Math.round(rowsPerSSTable * (1 - overlap));
+        rows = step * (sstables - 1) + rowsPerSSTable;
+        System.err.format("Writing %d sstables of %d rows, %d rows in all%n", sstables, rowsPerSSTable, rows);
+        long writeStart = System.currentTimeMillis();
+        for (int sstable = 0; sstable < sstables; ++sstable)
+        {
+            long start = sstable * step;
+            long end = start + rowsPerSSTable;
+            for (long i = start; i < end; i += BATCH)
+                performWrite(i, (int) Math.min(BATCH, end - i));
+            cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.USER_FORCED);
+        }
+        System.err.format("... done in %.3f s.%n", (System.currentTimeMillis() - writeStart) / 1000.0);
+
+        if (cfs.getLiveSSTables().size() != sstables)
+            throw new IllegalStateException("The table has " + cfs.getLiveSSTables().size() + " sstables instead of " + sstables +
+                                            ": the memtable must be large enough for " + rowsPerSSTable + " rows");
+        printSSTables("Compacting");
+
+        cfs.snapshot(SNAPSHOT);
+        inputFiles = cfs.getDirectories().sstableLister(Directories.OnTxnErr.IGNORE).snapshots(SNAPSHOT).listFiles();
+    }
+
+    private void printSSTables(String what)
+    {
+        Set<SSTableReader> live = cfs.getLiveSSTables();
+        long size = 0;
+        for (SSTableReader sstable : live)
+            size += sstable.onDiskLength();
+        System.err.format("%s %d sstables (%s), total %s%n",
+                          what,
+                          live.size(),
+                          live.iterator().next().descriptor.getFormat().name() + ' ' + live.iterator().next().descriptor.version,
+                          FBUtilities.prettyPrintMemory(size));
+        System.err.format("Components: %s%n", componentSizes());
+    }
+
+    @Override
+    public Object[] writeArguments(long i)
+    {
+        return new Object[] { i % partitions, i, i };
+    }
+
+    @Benchmark
+    public void compact()
+    {
+        cfs.forceMajorCompaction(1);
+    }
+
+    /// Puts the sstables that the compaction started with in the place of its result.
+    @TearDown(Level.Invocation)
+    public void restoreSSTables()
+    {
+        if (cfs.getLiveSSTables().size() >= sstables && sstables > 1)
+            throw new IllegalStateException("Nothing was compacted: the table has " + cfs.getLiveSSTables().size() + " sstables");
+        if (!reported)
+        {
+            reported = true;
+            printSSTables("Compacted into");
+            printDataFileBreakdown(rows);
+        }
+
+        cfs.truncateBlocking();
+        LifecycleTransaction.waitForDeletions();
+        if (!cfs.getLiveSSTables().isEmpty())
+            throw new IllegalStateException("Truncation left " + cfs.getLiveSSTables().size() + " sstables");
+
+        for (File directory : cfs.getDirectories().getCFDirectories())
+            for (File file : directory.tryList())
+                if (!file.isDirectory())
+                    FileUtils.delete(file);
+
+        for (File file : inputFiles)
+            FileUtils.createHardLink(file, new File(file.parent().parent().parent(), file.name()));
+        cfs.loadNewSSTables();
+
+        if (cfs.getLiveSSTables().size() != sstables)
+            throw new IllegalStateException("Restored " + cfs.getLiveSSTables().size() + " sstables of " + sstables);
+    }
+
+    @Override
+    void doExtraChecks()
+    {
+    }
+
+    @Override
+    String extraInfo()
+    {
+        return String.format(" sstables %d overlap %s cursors %s", sstables, overlap, cursors);
+    }
+}
