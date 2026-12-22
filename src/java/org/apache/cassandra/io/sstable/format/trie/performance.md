@@ -1,0 +1,489 @@
+<!---
+Copyright IBM Corp.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+# Performance of the trie sstable format
+
+This file records how the trie sstable format performs next to the `big` and `bti` formats. Every change that is
+expected to move these numbers adds a dated entry to [Results](#results), newest first, made with the procedure below,
+so that the entries can be compared with each other.
+
+## What is measured
+
+The benchmarks are the JMH ones in `test/microbench/org/apache/cassandra/test/microbench/instance`. Each trial starts a
+node inside the benchmark's JVM, writes `count` rows to a new table, flushes it to one sstable (`flush=YES`), and then
+measures reads; the last benchmark of the table below flushes several sstables and measures their compaction. The
+table is
+
+```
+CREATE TABLE ... (userid bigint, picid bigint, commentid bigint, PRIMARY KEY (userid, picid))
+WITH compression = {'enabled': false}
+```
+
+With `extraColumns=N` the table has `N` more `bigint` columns, which the `INSERT` of a row writes together with
+`commentid` and with the same value, so that a row has `N + 1` cells with the row's timestamp.
+
+| benchmark | data | one operation |
+|---|---|---|
+| `ReadSmallPartitionsBench` | `count` partitions of one row | 1,000 reads, each of one partition, issued by 32 threads |
+| `ReadWidePartitionsBench` | `partitions` partitions of `count / partitions` rows | 1,000 reads, each of one row of a partition, issued by 32 threads |
+| `ReadAllBench` | `count / rowsPerPartition` partitions of `rowsPerPartition` rows | one `SELECT count(*)` over the table, by one thread |
+| `MajorCompactionBench` | `sstables` sstables of `count / sstables` rows each, in `count / rowsPerPartition` partitions | one major compaction of the sstables into one, by one thread |
+
+The methods of the first two say which key is read:
+
+| method | reads |
+|---|---|
+| `readFixed` | the same key every time, which is in the table |
+| `readRandomInside` | a random key that is in the table |
+| `readRandomWOutside` | a random key; about one in seven (small) or one in six (wide) is not in the table |
+| `readOutside` | the same key every time, which is not in the table: a missing partition (small), or a missing row of a partition that exists (wide) |
+| `readGreaterMatch`, `readGreater` | wide only: the first row after a clustering that is, or is not, in the partition |
+| `readReversedMatch`, `readReversed` | wide only: the same, going backwards |
+
+`MajorCompactionBench` flushes after every `count / sstables` rows, which are consecutive ones. With `overlap=0` the
+sstables have different rows: of single-row partitions each sstable has its own, and of wider ones each has a run of
+the rows of every partition. With `overlap=1` every sstable has the same `count / sstables` rows, so that the
+compaction merges every row. `cursors=false` makes compaction read the sstables of `big` and `bti` through iterators
+of rows, as it has to read those of the trie format, instead of through the cursors it uses for them by default. An
+iteration is one compaction. After it the table is emptied and given the sstables it had, from
+hard links to a snapshot, so they stay in the page cache of the operating system. A trial prints the sizes of what it
+compacts and of the result.
+
+Besides the JMH results, every trial prints to its standard error the time the writes took (`... done in`), the size of
+the memtable, the time of the flush (`Flushed in`), the number and total size of the sstables, and the size of each of
+their components in bytes (`Components:`). For sstables of the trie format it also prints what the bytes of the data
+file are used for, in bytes per row (`Data file breakdown`). `TrieDataFileBreakdown` in the benchmarks' directory
+makes this list: it visits every node of the trie in the file and counts each byte once, as part of a path, of a node
+with content, or of the content itself, and what no node covers is the padding the writer left between pages.
+
+Not measured: reads that go to the disk (the data is small enough to stay cached), compressed tables, deletions,
+reads of more than one sstable, rows with large columns, how fast rows with more than one column are read or
+compacted (only their size is recorded), and compactions that drop data, run on several threads or take more than
+four sstables.
+
+## How to run
+
+```bash
+TRIAL_JVM="-Xms16g -Xmx16g -Dcassandra.test.storage_compatibility_mode=NONE -Dcassandra.config.allow_system_properties=true -Dcassandra.settings.memtable_heap_space=8GiB -Dcassandra.settings.memtable_offheap_space=8GiB -Dlogback.configurationFile=test/conf/logback-jmh.xml -Dcassandra.logdir=build/test/logs"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.ReadSmallPartitionsBench -Djmh.args="-p flush=YES -p count=4000000 -p rowsPerPartition=1 -p sstableFormat=big,bti,trie -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.ReadWidePartitionsBench -Djmh.args="-p flush=YES -p count=4000000 -p rowsPerPartition=1 -p partitions=1000,4 -p sstableFormat=big,bti,trie -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -p count=4000000 -p rowsPerPartition=1,1000 -p sstableFormat=big,bti,trie -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+On the machine of the recorded runs these take about 14, 52 and 13 minutes. Each run also writes its results to
+`build/test/jmh-result.json`, over those of the run before.
+
+The sizes and the data file breakdown are printed while a trial is set up, before anything is measured. The runs that
+are made only for them skip the warm-up and measure once (`-wi 0 -i 1`), and take about 5 minutes each:
+
+```bash
+ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -p count=4000000 -p rowsPerPartition=1,1000,4000,1000000 -p sstableFormat=trie -wi 0 -i 1 -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -p count=200000,1000000,2500000,8000000 -p rowsPerPartition=1 -p sstableFormat=trie -wi 0 -i 1 -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -p count=2000000 -p rowsPerPartition=1,1000 -p extraColumns=4 -p sstableFormat=big,bti,trie -wi 0 -i 1 -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+The compactions, which take about 18 and 27 minutes:
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p overlap=0,1 -p sstableFormat=trie -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p overlap=0,1 -p sstableFormat=big,bti -p cursors=true,false -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+What the options are for:
+
+- `-jvmArgsAppend` gives its options to the JVM of each trial. The `microbench` target runs with a heap of 1 GB, which
+  is too small for this data, hence `-Xms16g -Xmx16g`.
+- `-Dcassandra.test.storage_compatibility_mode=NONE`: the trie format is registered only when no storage compatibility
+  mode is in effect, and the tests run in one by default. Without this, `sstableFormat=trie` fails the trial.
+- The two memtable settings let the memtable hold all of the data, so that the only flush is the one the benchmark
+  asks for and every format gets one sstable. The limit is a quarter of the heap otherwise.
+- `logback-jmh.xml` keeps the debug logging of the tests out of the measurements, and `cassandra.logdir` is where it
+  writes its log files.
+- `rowsPerPartition=1` for the first two benchmarks: neither uses that parameter (the wide one takes its shape from
+  `partitions`), and giving it one value stops JMH from running everything once for each of its default ones.
+- To measure with another disk access mode, add `-Dcassandra.settings.disk_access_mode=mmap` (or `standard`) to the
+  appended JVM options.
+
+Reading the results: all times are milliseconds per operation, lower is better. The error JMH reports comes from the
+variation between the iterations of one trial. The variation between two trials of the same benchmark is larger:
+about 10% for the point reads (compare the two runs of the wide benchmark in the first entry). Differences between
+formats below that should not be taken as real without repeating the run.
+
+Trials made at different times differ by more. With the same code, a compaction of 4,000,000 single-row partitions of
+the trie format took 40.4 s in one trial and 33 s in another within the hour, and the read of the whole table took
+22.8 s in the runs of the first entry and 25.1 s half a day later. The times of two entries are therefore not to be
+compared closer than about 20%. To see what a change does, measure the code before and after it in alternating
+trials, and compare entries by their ratios to `bti`, which come from the same run, rather than by their times.
+
+## Results
+
+### 2026-12-22: the minimal format
+
+The format as of "Leave closing the partitions of the trie sstable scanner to its users". This is the minimal format:
+one data file that holds the page-packed trie of all partitions, written from the rows that flush and compaction give
+to an ordinary sstable writer and read back through the interfaces of the other formats, which means that every row
+that is read is converted to a B-tree row. Nothing in it has been tuned yet. This entry is the baseline for what
+follows.
+
+Setup: Intel Core i7-6700K (4 cores, 8 threads), 64 GB of memory, NVMe disk, Linux 6.8, Oracle JDK 17.0.1 with G1 and
+a 16 GB heap. `test/conf/cassandra.yaml` with the two memtable settings above, which means
+`disk_access_mode: mmap_index_only`, `column_index_size: 4KiB`, a chunk cache of 2 GiB and the trie memtable with
+on-heap buffers. 4,000,000 rows, which are 137.3 MiB of serialized data in the memtable. These runs called
+`org.openjdk.jmh.Main` directly with the JVM options above, instead of going through `ant microbench`.
+
+The breakdown of the data files and the compactions were measured later, on "Revert "Make TrieTailsIterator closeable
+and leave closing it to its users"", which differs from the above in when a walk of a trie releases its cursor and
+writes the same files.
+
+#### Flush time and size
+
+The write time does not depend on the format (37.5 s on average over all trials, between 33 and 45 s). The flush time
+is the mean of the trials of that shape, with the range in brackets.
+
+| partitions × rows | | big | bti | trie |
+|---|---|---|---|---|
+| 4,000,000 × 1 | flush, s (6 trials) | 16.2 (15.5–16.9) | 17.0 (16.2–18.0) | 17.6 (16.7–18.1) |
+| | sstable size, MiB | 203.6 | 222.8 | 261.1 |
+| | components, MiB | Data 141.0, Index 57.2, Filter 4.8, Summary 0.6 | Data 183.0, Partitions 35.0, Filter 4.8 | Data 256.3, Filter 4.8 |
+| | data file bytes per row | 37.0 | 48.0 | 67.2 |
+| 4,000 × 1,000 | flush, s (2 trials) | 10.0 (9.7–10.3) | 9.8 (9.8–9.8) | 8.8 (8.7–8.8) |
+| | sstable size, MiB | 96.2 | 95.8 | 125.5 |
+| | components, MiB | Data 95.3, Index 0.9 | Data 95.4, Rows 0.4 | Data 125.5 |
+| | data file bytes per row | 25.0 | 25.0 | 32.9 |
+| 1,000 × 4,000 | flush, s (48 trials) | 9.4 (8.2–11.6) | 9.5 (8.4–10.5) | 8.9 (8.2–9.9) |
+| | sstable size, MiB | 96.1 | 95.5 | 119.3 |
+| | components, MiB | Data 95.3, Index 0.8 | Data 95.3, Rows 0.2 | Data 119.3 |
+| | data file bytes per row | 25.0 | 25.0 | 31.3 |
+| 4 × 1,000,000 | flush, s (8 trials) | 8.9 (8.1–9.6) | 9.3 (8.6–10.2) | 8.6 (8.3–9.3) |
+| | sstable size, MiB | 96.0 | 95.5 | 122.3 |
+| | components, MiB | Data 95.3, Index 0.7 | Data 95.3, Rows 0.2 | Data 122.3 |
+| | data file bytes per row | 25.0 | 25.0 | 32.1 |
+
+Components smaller than 0.05 MiB are left out. The data file of `bti` is 11 bytes per partition larger than the one of
+`big` because the version of `bti` that is written by default (`cc`) stores the partition deletion time in 12 bytes
+instead of one.
+
+#### What the bytes of the data file are used for
+
+The `Data file breakdown` of `ReadAllBench` trials, in bytes per row. The files are the same as in the table above:
+their sizes agree to the byte.
+
+4,000,000 rows of one `bigint` column:
+
+| partitions × rows | 4,000,000 × 1 | 4,000 × 1,000 | 1,000 × 4,000 | 4 × 1,000,000 |
+|---|---|---|---|---|
+| partition key path | 20.60 | 0.02 | 0.01 | 0.00 |
+| partition marker | 3.00 | 0.00 | 0.00 | 0.00 |
+| clustering path | 6.74 | 6.15 | 5.54 | 4.54 |
+| row marker | 7.98 | 7.98 | 7.98 | 7.98 |
+| column path | 2.00 | 2.00 | 2.00 | 2.00 |
+| cell | 14.98 | 14.98 | 14.98 | 14.98 |
+| padding | 11.89 | 1.75 | 0.76 | 2.56 |
+| total | 67.18 | 32.89 | 31.27 | 32.06 |
+
+What the lines are made of:
+
+- Partition key path: the key of a partition takes 21 bytes of path, which are a separator, the 8 bytes of the token,
+  a separator, the 8 bytes of the key with one more for its run of zeros and one for its end, and a terminator. With
+  4,000,000 partitions 17.0 of them are not shared with another partition. The rest of the line is node codes (1.1),
+  pointers (1.9) and the bitmaps of bitmap nodes (0.5).
+- Partition marker: a node code, the length of the content, and the tag that is the content.
+- Clustering path: 5.7 transition bytes and a node code where the partition has one row. The rows of a wide partition
+  share all but the end of the path, and a row has 1.0 to 3.0 transition bytes, 2.0 bytes of pointers (the nodes
+  that list rows use two-byte pointers), 1.0 of node codes and up to 0.5 of bitmaps.
+- Row marker: a node code, the length of the content, a tag, the flag that says whether the row expires, and the
+  timestamp in 4.0 bytes.
+- Column path: the byte of the column and the code of the chain node that holds it.
+- Cell: a node code, a tag, a byte of flags, the timestamp in 4.0 bytes, and the 8 bytes of the value.
+- Padding: what the writer skips to start a page. It is not a cost per row, see below.
+
+Timestamps are written as differences from the smallest timestamp of the sstable, which is in its header, like in
+the other formats; local deletion times and TTLs, of which this data has none, are written in the same way. They take
+4 bytes here because the writes of a trial span less than a minute. By the sizes of the encoding, an sstable whose
+timestamps span more than 4.5 minutes needs 5 bytes for them, and 6 beyond 9.5 hours.
+
+The same row takes 25 bytes in the row formats, as measured, which by their serializers are: a byte of flags, the
+clustering in 9 bytes (the 8 of the value and a header byte), the size of the row and of the row before it in 2, the
+timestamp in 4, and for the cell a byte of flags and the 8 bytes of the value. The cell has no timestamp: one of its
+flags says that it is the row's. A partition adds its key with a length (10 bytes), its deletion time (1 byte, and
+12 in the version `cc` of `bti`) and a byte for its end, and has 15.1 bytes in the index and summary of `big` or 9.2
+in the index of `bti`. Side by side for the 1,000 × 4,000 shape, in bytes per row:
+
+| | big, bti | trie |
+|---|---|---|
+| value | 8 | 8 |
+| timestamp of the row | 4.0 | 4.0 |
+| timestamp of the cell | | 4.0 |
+| clustering | 9 | 5.5 |
+| the rest of the row (flags and sizes; node code, length, tag and flag) | 3 | 4 |
+| the rest of the cell (flags; column path, node code, tag and flags) | 1 | 5 |
+| padding | | 0.8 |
+| total | 25.0 | 31.3 |
+
+and for the 4,000,000 single-row partitions, in bytes per partition without the bloom filter:
+
+| | big | bti | trie |
+|---|---|---|---|
+| partition key | 10.0, and 15.1 in the index and summary | 10.0, and 9.2 in the index | 20.6 |
+| deletion time and end of the partition; partition marker | 2 | 13 | 3.0 |
+| row | 25.0 | 25.0 | 31.7 |
+| padding | | | 11.9 |
+| total | 52.1 | 57.2 | 67.2 |
+
+The padding depends on how the sizes of the branches of the trie relate to the page size. A branch that fits a page
+is kept inside one page, so where the branches of a level of the trie are between half a page and a page in size,
+each of them gets a page of its own. With 4,000,000 single-row partitions the 61 partitions that share the first two
+bytes of the token take about 3.3 KiB together, and the file has 65,606 pages for the 65,536 such groups. Single-row
+partitions of one column, by their number:
+
+| partitions | data file, bytes per row | of which padding | padding, share of the file |
+|---|---|---|---|
+| 200,000 | 54.39 | 0.34 | 0.6% |
+| 1,000,000 | 56.27 | 1.31 | 2.3% |
+| 2,500,000 | 62.11 | 6.70 | 10.8% |
+| 4,000,000 | 67.18 | 11.89 | 17.7% |
+| 8,000,000 | 56.31 | 0.39 | 0.7% |
+
+A table with one column other than its key hides the cost of a cell, which is 9 bytes besides its value where the
+row formats spend one. With five `bigint` columns (`extraColumns=4`) and 2,000,000 rows:
+
+| partitions × rows | 2,000,000 × 1 | 2,000 × 1,000 |
+|---|---|---|
+| big, sstable without the bloom filter, bytes per row | 88.1 | 61.5 |
+| bti, the same | 92.4 | 61.2 |
+| trie, the same | 137.7 | 127.1 |
+| trie: partition key path | 21.42 | 0.02 |
+| trie: partition marker | 3.00 | 0.00 |
+| trie: clustering path | 6.47 | 6.09 |
+| trie: row marker | 7.96 | 7.98 |
+| trie: column path | 10.00 | 10.00 |
+| trie: cells | 74.79 | 74.89 |
+| trie: padding | 14.09 | 28.13 |
+| trie: data file | 137.72 | 127.11 |
+
+The five cells take 15 bytes each as before, and the node that lists them takes 10: its code, a byte for each column
+and a one-byte pointer for each but the first. The row formats write this row in 61 bytes: the 16 of a row with its
+clustering and timestamp, and 9 for each cell.
+
+In the 2,000 × 1,000 shape the 33 rows that share all but the last two bytes of the clustering take 3.2 KiB, which
+again gives them a page each.
+
+#### Reads of single-row partitions
+
+`ReadSmallPartitionsBench`, 4,000,000 partitions, ms per 1,000 reads.
+
+| | big | bti | trie | trie / bti | trie / big |
+|---|---|---|---|---|---|
+| readFixed | 3.13 ± 0.11 | 3.27 ± 0.08 | 4.29 ± 0.08 | 1.31 | 1.37 |
+| readRandomInside | 5.32 ± 0.53 | 3.30 ± 0.06 | 4.52 ± 0.15 | 1.37 | 0.85 |
+| readRandomWOutside | 4.92 ± 0.88 | 3.09 ± 0.08 | 4.19 ± 0.19 | 1.35 | 0.85 |
+| readOutside | 2.56 ± 0.05 | 2.45 ± 0.05 | 2.54 ± 0.16 | 1.04 | 0.99 |
+
+#### Reads in wide partitions
+
+`ReadWidePartitionsBench`, ms per 1,000 reads.
+
+1,000 partitions of 4,000 rows:
+
+| | big | bti | trie | trie / bti | trie / big |
+|---|---|---|---|---|---|
+| readFixed | 5.88 ± 0.11 | 5.49 ± 0.14 | 4.82 ± 0.11 | 0.88 | 0.82 |
+| readRandomInside | 4.70 ± 0.09 | 4.77 ± 0.15 | 5.01 ± 0.13 | 1.05 | 1.06 |
+| readRandomWOutside | 4.58 ± 0.09 | 4.75 ± 0.10 | 4.73 ± 0.10 | 1.00 | 1.03 |
+| readOutside | 4.95 ± 0.12 | 4.69 ± 0.08 | 3.82 ± 0.07 | 0.82 | 0.77 |
+| readGreaterMatch | 4.46 ± 0.17 | 4.82 ± 0.10 | 4.95 ± 0.15 | 1.03 | 1.11 |
+| readGreater | 4.57 ± 0.12 | 5.14 ± 0.14 | 4.84 ± 0.10 | 0.94 | 1.06 |
+| readReversedMatch | 9.96 ± 0.18 | 5.11 ± 0.10 | 5.16 ± 0.11 | 1.01 | 0.52 |
+| readReversed | 9.34 ± 0.29 | 4.82 ± 0.11 | 5.17 ± 0.12 | 1.07 | 0.55 |
+
+4 partitions of 1,000,000 rows:
+
+| | big | bti | trie | trie / bti | trie / big |
+|---|---|---|---|---|---|
+| readFixed | 5.37 ± 0.13 | 5.62 ± 0.14 | 5.31 ± 0.12 | 0.94 | 0.99 |
+| readRandomInside | 5.97 ± 0.10 | 4.77 ± 0.10 | 5.47 ± 0.12 | 1.15 | 0.92 |
+| readRandomWOutside | 5.61 ± 0.12 | 4.81 ± 0.09 | 5.18 ± 0.11 | 1.08 | 0.92 |
+| readOutside | 4.41 ± 0.08 | 5.39 ± 0.11 | 3.64 ± 0.09 | 0.68 | 0.83 |
+| readGreaterMatch | 5.43 ± 0.15 | 4.79 ± 0.13 | 5.29 ± 0.29 | 1.10 | 0.97 |
+| readGreater | 5.87 ± 0.15 | 4.45 ± 0.09 | 4.98 ± 0.26 | 1.12 | 0.85 |
+| readReversedMatch | 10.77 ± 0.51 | 5.46 ± 0.23 | 5.34 ± 0.13 | 0.98 | 0.50 |
+| readReversed | 10.44 ± 0.62 | 5.08 ± 0.11 | 4.84 ± 0.09 | 0.95 | 0.46 |
+
+The 1,000 × 4,000 shape was also run with JMH's default settings (5 forks of 5 iterations of 10 s each, which the
+benchmark had before it was given the settings of the small one), which shows how far two runs of the same thing are
+from each other:
+
+| | big | bti | trie | trie / bti | trie / big |
+|---|---|---|---|---|---|
+| readFixed | 5.60 ± 0.16 | 5.29 ± 0.18 | 4.98 ± 0.15 | 0.94 | 0.89 |
+| readRandomInside | 5.16 ± 0.16 | 4.86 ± 0.07 | 4.93 ± 0.14 | 1.01 | 0.96 |
+| readRandomWOutside | 5.01 ± 0.14 | 4.71 ± 0.15 | 4.82 ± 0.12 | 1.02 | 0.96 |
+| readOutside | 4.86 ± 0.17 | 4.74 ± 0.16 | 3.60 ± 0.17 | 0.76 | 0.74 |
+| readGreaterMatch | 4.97 ± 0.11 | 5.04 ± 0.19 | 4.96 ± 0.12 | 0.99 | 1.00 |
+| readGreater | 4.87 ± 0.18 | 4.90 ± 0.18 | 5.12 ± 0.08 | 1.05 | 1.05 |
+| readReversedMatch | 9.57 ± 0.20 | 5.14 ± 0.11 | 5.10 ± 0.10 | 0.99 | 0.53 |
+| readReversed | 9.62 ± 0.41 | 4.99 ± 0.09 | 5.01 ± 0.12 | 1.00 | 0.52 |
+
+#### Reads of the whole table
+
+`ReadAllBench.countAll`, ms per read of the 4,000,000 rows. An iteration is one read, so there are five measurements
+per number and the errors are large.
+
+| partitions × rows | disk access mode | big | bti | trie | trie / bti | trie / big |
+|---|---|---|---|---|---|---|
+| 4,000,000 × 1 | mmap_index_only | 8021 ± 3068 | 8683 ± 1382 | 22750 ± 1868 | 2.62 | 2.84 |
+| | standard | 8160 ± 3277 | 8143 ± 3043 | 25253 ± 6348 | 3.10 | 3.09 |
+| | mmap | 7996 ± 3287 | 9785 ± 7548 | 18928 ± 9096 | 1.93 | 2.37 |
+| 4,000 × 1,000 | mmap_index_only | 1897 ± 1123 | 1754 ± 536 | 9731 ± 1662 | 5.55 | 5.13 |
+| | standard | 1693 ± 222 | 1778 ± 690 | 9524 ± 1269 | 5.36 | 5.63 |
+| | mmap | 1769 ± 341 | 1714 ± 468 | 6463 ± 859 | 3.77 | 3.65 |
+
+The disk access mode matters much less for the point reads of single-row partitions (ms per 1,000 reads):
+
+| | disk access mode | big | bti | trie | trie / bti | trie / big |
+|---|---|---|---|---|---|---|
+| readFixed | mmap_index_only | 3.13 ± 0.11 | 3.27 ± 0.08 | 4.29 ± 0.08 | 1.31 | 1.37 |
+| | standard | 3.23 ± 0.06 | 3.26 ± 0.05 | 4.74 ± 0.07 | 1.46 | 1.47 |
+| | mmap | 2.87 ± 0.07 | 3.36 ± 0.08 | 4.31 ± 0.09 | 1.28 | 1.50 |
+| readRandomInside | mmap_index_only | 5.32 ± 0.53 | 3.30 ± 0.06 | 4.52 ± 0.15 | 1.37 | 0.85 |
+| | standard | 5.49 ± 0.54 | 3.69 ± 0.08 | 4.36 ± 0.15 | 1.18 | 0.80 |
+| | mmap | 5.00 ± 0.47 | 3.29 ± 0.07 | 4.38 ± 0.10 | 1.33 | 0.88 |
+
+#### Where the whole-table read spends its time
+
+CPU samples of the reading thread, taken with async-profiler for 20 s of the measurement in the default disk access
+mode, as shares of the time of the read. The rows for the trie format overlap: making a cursor includes its chunk
+cache lookup, and converting a row includes the cursors it makes.
+
+| share of the read | 4,000,000 × 1 | 4,000 × 1,000 |
+|---|---|---|
+| reading the sstable, bti | 32% | 50% |
+| reading the sstable, trie | 63% | 83% |
+| trie: making on-disk cursors | 28% | 44% |
+| trie: chunk cache lookups | 16% | 24% |
+| trie: of which the hit meter of the chunk cache | 7% | 12% |
+| trie: converting rows to B-tree rows | 23% | 55% |
+
+The rest of the time is the query above the sstable, which is the same code for all formats.
+
+The reader makes a new on-disk cursor for every tail trie it takes, and each new cursor looks up its page in the
+chunk cache even when it is the page the previous cursor was on. A row of a 1,000-row partition takes four of them:
+one for the row's tail when the row iterator reaches it, and three in `TrieBackedRow.toBTreeRow` (the deletion at the
+root of the row, the walk of its content, and its liveness info). A single-row partition takes seven: these four, the
+partition's tail, the partition's deletion and the start of its row iteration.
+
+#### Compaction
+
+`MajorCompactionBench.compact`, ms per compaction of four sstables of 1,000,000 rows each into one, by one thread.
+Each number is the mean of five compactions that follow three for warm-up. `big` and `bti` are compacted through
+cursors, which is what they get by default, and through iterators of rows, which is the only way the trie format can
+be read at present.
+
+| partitions × rows of the table | the four sstables have | big, cursors | big, iterators | bti, cursors | bti, iterators | trie | trie / bti, cursors | trie / bti, iterators |
+|---|---|---|---|---|---|---|---|---|
+| 4,000,000 × 1 | different rows | 8076 ± 1171 | 11561 ± 879 | 7369 ± 551 | 10689 ± 741 | 40403 ± 885 | 5.48 | 3.78 |
+| 1,000,000 × 1 | the same rows | 3462 ± 283 | 5765 ± 175 | 3309 ± 194 | 5594 ± 377 | 27879 ± 2214 | 8.43 | 4.98 |
+| 4,000 × 1,000 | different rows | 3635 ± 317 | 3938 ± 514 | 3455 ± 325 | 3966 ± 379 | 17643 ± 1165 | 5.11 | 4.45 |
+| 4,000 × 250 | the same rows | 1806 ± 133 | 2629 ± 249 | 1656 ± 224 | 2726 ± 809 | 17260 ± 1099 | 10.42 | 6.33 |
+
+In rows read per second, the trie format is compacted at 99,000 in the first shape and 227,000 in the third, and
+`bti` through cursors at 543,000 and 1,158,000.
+
+The data files, in MiB, of the four sstables together and of the result:
+
+| partitions × rows of the table | the four sstables have | big | bti | trie |
+|---|---|---|---|---|
+| 4,000,000 × 1 | different rows | 140.3 → 141.1 | 182.3 → 183.0 | 216.8 → 256.3 |
+| 1,000,000 × 1 | the same rows | 140.4 → 35.3 | 182.3 → 45.8 | 213.8 → 53.9 |
+| 4,000 × 1,000 | different rows | 94.8 → 95.4 | 95.0 → 95.4 | 120.3 → 125.5 |
+| 4,000 × 250 | the same rows | 94.8 → 23.9 | 95.0 → 23.9 | 119.4 → 30.4 |
+
+A compaction writes the file that a flush of the same rows writes: the results for different rows have the sizes of
+the flushed sstables above to the byte, with the same breakdown. The trie file for 4,000,000 single-row partitions is
+larger than the four it was made of because of its padding, which is 17.7% of it where a file of 1,000,000 such
+partitions has 2.3%.
+
+Where the compaction of the trie format spends its time, from CPU samples of 30 s of the compactions of different
+rows, taken with async-profiler. Two threads do the work: the compaction thread reads and merges the sstables and
+gives the rows to the writer of the new sstable, whose own thread makes the trie from them and writes it. The rows
+under a thread are shares of that thread's samples, and those of the compaction thread overlap as in the profile of
+the whole-table read.
+
+| | 4,000,000 × 1 | 4,000 × 1,000 |
+|---|---|---|
+| compaction thread: share of the time it is running | 85% | 89% |
+| making on-disk cursors | 25% | 31% |
+| chunk cache lookups | 18% | 23% |
+| converting rows to B-tree rows | 23% | 44% |
+| passing partitions and rows to the writer's thread | 23% | 12% |
+| writer's thread: share of the time it is running | 46% | 48% |
+| taking partitions and rows from the compaction thread | 45% | 41% |
+| building and writing the nodes of the trie | 31% | 36% |
+
+The compaction of `bti` through cursors is the work of one thread.
+
+#### Observations
+
+- Reads of a row in a wide partition are as fast as with `bti` (within the variation between runs) in both shapes,
+  and take 20 to 30% less time when the row is not there.
+- Reads of single-row partitions take 1.3 to 1.4 times as long as with `bti`. A partition that is not in the sstable
+  costs the same in all formats, as the bloom filter answers.
+- Reading the whole table takes 2.6 times as long as with `bti` for single-row partitions and 5.5 times for 1,000-row
+  ones. Mapping the data file takes a third off the second number, so the larger part of the gap is not the chunk
+  cache but the work done per row: the cursors and the conversion to B-tree rows above.
+- Flushing takes 4% longer than with `bti` for single-row partitions and 6 to 10% less for wide ones, with the
+  conversion from rows to a trie done on a second thread.
+- The data file takes 31 to 33 bytes per row in wide partitions where the other formats take 25, and the sstable is
+  25 to 31% larger. For single-row partitions the sstable is 17% larger than the one of `bti` and 28% larger than the
+  one of `big`.
+- The difference in size is not in how timestamps are encoded, which is the same as in the other formats, but in
+  three things. Every cell has its own timestamp, where a cell of the row formats refers to the row's. Every row and
+  every cell has a few bytes that say what it is and how long: a node code, a tag, flags, and for the row a length.
+  And the writer pads pages. Against that, the clustering takes less, because rows share most of its path.
+- A cell costs 9 bytes besides its value, against one in the row formats, so the difference grows with the number
+  of columns: with five `bigint` columns a row of a wide partition takes 99 bytes before padding where the row formats
+  take 61.
+- Padding is between 0.6% and 22% of the data file in what was measured, and changes with the number and the size
+  of the partitions rather than with anything a user chooses. The cases with the most are those where the branches
+  of some level of the trie take most of a page each, and so get one each.
+- Compacting sstables of the trie format takes 5.1 to 5.5 times as long as compacting those of `bti` when the
+  sstables have different rows, and 8.4 to 10.4 times when they have the same rows. Against `bti` read through
+  iterators, which is how the trie format is read, it is 3.8 to 6.3 times.
+- The time of a trie compaction follows the rows it reads more than those it writes: in the wide shape, compacting
+  four sstables with the same rows takes as long as compacting four with different ones and writes a quarter of
+  them. The compaction thread, which reads, runs 85 to 89% of the time, and the thread of the writer half of it. The
+  reading costs what it costs in the whole-table read: a new on-disk cursor for every tail trie, with its chunk
+  cache lookup, and the conversion of every row to a B-tree row.
+- Passing the rows from the compaction thread to the thread of the writer takes 12 to 23% of the first one's time
+  and over 40% of the second one's.

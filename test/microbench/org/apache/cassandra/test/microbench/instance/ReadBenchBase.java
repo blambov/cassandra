@@ -154,6 +154,11 @@ public abstract class ReadBenchBase extends SimpleTableWriter
                           FBUtilities.prettyPrintMemory(cfs.metric.liveDiskSpaceUsed.getCount()),
                           cfs.metric.estimatedPartitionCount.getValue(),
                           cfs.metric.writeLatency.tableOrKeyspaceMetric().latency.getSnapshot().getMean());
+        if (!cfs.getLiveSSTables().isEmpty())
+        {
+            System.err.format("Components: %s\n", componentSizes());
+            printDataFileBreakdown(count);
+        }
         // Needed to stabilize sstable count for off-cache sized tests (e.g. count = 100_000_000)
         while (cfs.getLiveSSTables().size() >= 15)
         {
@@ -168,6 +173,7 @@ public abstract class ReadBenchBase extends SimpleTableWriter
     }
 
 
+    /// The total size of each kind of component of the live sstables, in bytes, by the name of the component.
     long getDiffToNext()
     {
         return 1;
