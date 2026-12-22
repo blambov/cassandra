@@ -36,6 +36,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.utils.FBUtilities;
 import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Param;
@@ -64,6 +65,12 @@ public abstract class SimpleTableWriter extends CQLTester
     @Param({ "default" })
     String memtableClass = "default";
 
+    /// The name of the sstable format that flushes and compactions write, "default" for the one that is configured.
+    /// A format must be registered to be selected; the trie format is not when a storage compatibility mode is in
+    /// effect, so it needs `-Dcassandra.test.storage_compatibility_mode=NONE`.
+    @Param({ "default" })
+    String sstableFormat = "default";
+
     @Param({ "false" })
     boolean useNet = false;
 
@@ -86,6 +93,14 @@ public abstract class SimpleTableWriter extends CQLTester
         partitions = Math.max(1, count / rowsPerPartition);
         CQLTester.setUpClass();
         DatabaseDescriptor.setAutoSnapshot(false);
+        if (!sstableFormat.equals("default"))
+        {
+            SSTableFormat<?, ?> format = DatabaseDescriptor.getSSTableFormats().get(sstableFormat);
+            if (format == null)
+                throw new IllegalArgumentException("The sstable format " + sstableFormat + " is not among the registered ones: " +
+                                                   DatabaseDescriptor.getSSTableFormats().keySet());
+            DatabaseDescriptor.setSelectedSSTableFormat(format);
+        }
         logger.info("setupClass done.");
         String memtableSetup = "";
         if (!memtableClass.isEmpty())
@@ -104,7 +119,8 @@ public abstract class SimpleTableWriter extends CQLTester
         System.err.println(String.format("Prepared, batch %s threads %s flush %s", BATCH, threadCount, extraInfo()));
         System.err.println(String.format("%s writes in %s partitions x %s rows", count, partitions, rowsPerPartition));
         System.err.println("Disk access mode " + DatabaseDescriptor.getDiskAccessMode() +
-                           " index " + DatabaseDescriptor.getIndexAccessMode());
+                           " index " + DatabaseDescriptor.getIndexAccessMode() +
+                           " sstable format " + DatabaseDescriptor.getSelectedSSTableFormat().name());
 
         cfs = Keyspace.open(keyspace).getColumnFamilyStore(table);
         cfs.disableAutoCompaction();
