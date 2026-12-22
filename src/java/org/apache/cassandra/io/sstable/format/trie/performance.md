@@ -57,7 +57,8 @@ The methods of the first two say which key is read:
 sstables have different rows: of single-row partitions each sstable has its own, and of wider ones each has a run of
 the rows of every partition. With `overlap=1` every sstable has the same `count / sstables` rows, so that the
 compaction merges every row. `cursors=false` makes compaction read the sstables of `big` and `bti` through iterators
-of rows, as it has to read those of the trie format, instead of through the cursors it uses for them by default. An
+of rows instead of through the cursors it uses for them by default. `tries=false` makes it read and write the sstables
+of the trie format as rows too, through iterators, instead of merging their tries, which it does by default. An
 iteration is one compaction. After it the table is emptied and given the sstables it had, from
 hard links to a snapshot, so they stay in the page cache of the operating system. A trial prints the sizes of what it
 compacts and of the result.
@@ -110,10 +111,10 @@ ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -
 ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -p count=2000000 -p rowsPerPartition=1,1000 -p extraColumns=4 -p sstableFormat=big,bti,trie -wi 0 -i 1 -jvmArgsAppend '$TRIAL_JVM'"
 ```
 
-The compactions, which take about 18 and 27 minutes:
+The compactions, which take about 22 and 27 minutes:
 
 ```bash
-ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p overlap=0,1 -p sstableFormat=trie -jvmArgsAppend '$TRIAL_JVM'"
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p overlap=0,1 -p sstableFormat=trie -p tries=true,false -jvmArgsAppend '$TRIAL_JVM'"
 ```
 
 ```bash
@@ -147,6 +148,98 @@ compared closer than about 20%. To see what a change does, measure the code befo
 trials, and compare entries by their ratios to `bti`, which come from the same run, rather than by their times.
 
 ## Results
+
+### 2026-12-22: tries written and compacted as tries
+
+The format as of "Compact trie sstables as tries". Two things changed since the entry below, and nothing in how
+sstables are read:
+
+- A flush gives the writer the trie of the memtable, which is written as it is by the thread that flushes ("Flush
+  memtables into trie sstables as one trie"). Before, every row of the memtable was made, pushed through a pipe to a
+  helper thread and viewed as a trie again.
+- A compaction of trie sstables that number their columns the same way merges their tries, purges what it walks and
+  writes the result as tries, on the compacting thread ("Compact trie sstables as tries"). Before, it read every row
+  of the sources, merged the rows, and wrote them like the flush did.
+
+Setup as in the entry below, with JMH called directly. To compare the code before and after:
+
+- Flush: three rounds, each of them a trial of the code before the two changes (its classes, as of "Name commits by
+  subject and note run-to-run variation in performance.md", put first on the class path), followed by trials of the
+  current code for the trie format and for `bti`. The trials are `ReadAllBench` ones without warm-up
+  (`-wi 0 -i 1`), which print the flush time while they are set up.
+- Compaction: `tries=true,false`, whose trials for a shape follow each other, and `bti` after them.
+
+#### Flush time and size
+
+Seconds per flush of the 4,000,000 rows, mean of the three trials with the range in brackets.
+
+| partitions × rows | trie, before | trie | bti | trie / trie before | trie before / bti | trie / bti |
+|---|---|---|---|---|---|---|
+| 4,000,000 × 1 | 17.4 (17.3–17.5) | 10.2 (9.7–10.9) | 17.3 (16.9–17.6) | 0.59 | 1.01 | 0.59 |
+| 4,000 × 1,000 | 9.0 (8.6–9.4) | 4.2 (4.1–4.3) | 10.9 (10.5–11.4) | 0.47 | 0.83 | 0.39 |
+
+The data files are the same but for one page: 268,724,997 bytes instead of 268,720,901 for the single-row partitions,
+and 131,564,291 instead of 131,568,387 for the wide ones. What the bytes are used for is as in the entry below.
+
+The same trials read the whole table once, without warm-up, which is no measurement of the read but shows that it
+has not moved: 20.8 to 24.4 s for the single-row partitions (23.8 to 26.4 s with the sstable written by the code
+before), 9.0 to 9.8 s for the wide ones (9.7 to 10.0 s), and for `bti` 8.9 to 9.7 s and 2.4 to 3.0 s.
+
+#### Compaction
+
+`MajorCompactionBench.compact`, ms per compaction of four sstables of 1,000,000 rows each into one, by one thread.
+Each number is the mean of five compactions that follow three for warm-up. "Trie, as rows" is `tries=false`, which is
+how the format was compacted before.
+
+| partitions × rows of the table | the four sstables have | trie | trie, as rows | bti, cursors | as rows / trie | trie / bti | trie as rows / bti |
+|---|---|---|---|---|---|---|---|
+| 4,000,000 × 1 | different rows | 13785 ± 6558 | 32765 ± 1276 | 7018 ± 545 | 2.38 | 1.96 | 4.67 |
+| 1,000,000 × 1 | the same rows | 9184 ± 432 | 24390 ± 2814 | 2920 ± 1294 | 2.66 | 3.14 | 8.35 |
+| 4,000 × 1,000 | different rows | 6328 ± 1012 | 13753 ± 2211 | 3481 ± 886 | 2.17 | 1.82 | 3.95 |
+| 4,000 × 250 | the same rows | 4250 ± 417 | 12744 ± 1213 | 1594 ± 107 | 3.00 | 2.67 | 7.99 |
+
+The five compactions of the first line took 16.2, 14.9, 12.6, 12.5 and 12.8 s: three were not enough to warm it up,
+and a trial that was run later for the profile below took 11.8 to 12.5 s.
+
+In rows read per second, the trie format is now compacted at 290,000 in the first shape and 632,000 in the third,
+where it was at 99,000 and 227,000 in the entry below, and `bti` through cursors is at 570,000 and 1,149,000.
+
+The results are the same files whichever way they are made: 268,720,901, 56,476,419, 131,568,387 and 31,921,968
+bytes of data in the order of the table.
+
+Where the compaction spends its time now, from CPU samples of 30 s of the compactions of different rows, taken with
+async-profiler. One thread does all of it. The shares are of the samples of that thread inside the compaction, and
+each sample is counted once.
+
+| share of the compaction | 4,000,000 × 1 | 4,000 × 1,000 |
+|---|---|---|
+| walking the merged trie of the sources | 41% | 44% |
+| of which the cursors of the four on-disk tries | 21% | 25% |
+| of which merging them | 5% | 4% |
+| of which reading the content | 5% | 6% |
+| of which starting a partition: its key from the path, and what the purge needs | 7% | 0% |
+| of which purging | 2% | 4% |
+| of which dividing the walk among the sstables | 2% | 4% |
+| completing the nodes of the result | 57% | 53% |
+| of which laying out and writing the nodes | 31% | 31% |
+| of which serializing the content | 9% | 14% |
+| of which the bloom filter and the estimate of the number of keys | 12% | 0% |
+| of which the statistics | 4% | 6% |
+| of which deciding whether a marker has anything below it | 1% | 2% |
+
+No single thing stands out. What the two tables of the entry below are made of is gone: the cursors that were made
+for every partition and row to read them as rows, the conversion to B-tree rows, and the hand-over of every row
+between the compaction thread and the writer's.
+
+#### Observations
+
+- A flush of the trie format is now 0.4 to 0.6 of a flush of `bti`, where it was about the same. What is left of it
+  has not been profiled.
+- A compaction takes 0.33 to 0.46 of the time it takes as rows, and 1.8 to 3.1 times as long as one of `bti` through
+  cursors, where compacting as rows takes 4 to 8.4 times as long. It is furthest from `bti` where the sstables have
+  the same rows, i.e. where most of what is read is merged away.
+- What still reads rows is the queries, which this does not change. They were not measured again, beyond the single
+  reads above.
 
 ### 2026-12-22: the minimal format
 
