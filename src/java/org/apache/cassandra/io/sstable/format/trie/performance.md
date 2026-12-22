@@ -140,15 +140,21 @@ variation between the iterations of one trial. The variation between two trials 
 about 10% for the point reads (compare the two runs of the wide benchmark in the first entry). Differences between
 formats below that should not be taken as real without repeating the run.
 
+Trials made at different times differ by more. With the same code, a compaction of 4,000,000 single-row partitions of
+the trie format took 40.4 s in one trial and 33 s in another within the hour, and the read of the whole table took
+22.8 s in the runs of the first entry and 25.1 s half a day later. The times of two entries are therefore not to be
+compared closer than about 20%. To see what a change does, measure the code before and after it in alternating
+trials, and compare entries by their ratios to `bti`, which come from the same run, rather than by their times.
+
 ## Results
 
 ### 2026-12-22: the minimal format
 
-The format as of "Leave closing the partitions of the trie sstable scanner to its users" (`58b5a4f2a6f`). This is the
-minimal format: one data file that holds the page-packed trie of all partitions, written from the rows that flush and
-compaction give to an ordinary sstable writer and read back through the interfaces of the other formats, which means
-that every row that is read is converted to a B-tree row. Nothing in it has been tuned yet. This entry is the baseline
-for what follows.
+The format as of "Leave closing the partitions of the trie sstable scanner to its users". This is the minimal format:
+one data file that holds the page-packed trie of all partitions, written from the rows that flush and compaction give
+to an ordinary sstable writer and read back through the interfaces of the other formats, which means that every row
+that is read is converted to a B-tree row. Nothing in it has been tuned yet. This entry is the baseline for what
+follows.
 
 Setup: Intel Core i7-6700K (4 cores, 8 threads), 64 GB of memory, NVMe disk, Linux 6.8, Oracle JDK 17.0.1 with G1 and
 a 16 GB heap. `test/conf/cassandra.yaml` with the two memtable settings above, which means
@@ -157,8 +163,8 @@ on-heap buffers. 4,000,000 rows, which are 137.3 MiB of serialized data in the m
 `org.openjdk.jmh.Main` directly with the JVM options above, instead of going through `ant microbench`.
 
 The breakdown of the data files and the compactions were measured later, on "Revert "Make TrieTailsIterator closeable
-and leave closing it to its users"" (`f9045967c51`), which differs from the above in when a walk of a trie releases
-its cursor and writes the same files.
+and leave closing it to its users"", which differs from the above in when a walk of a trie releases its cursor and
+writes the same files.
 
 #### Flush time and size
 
