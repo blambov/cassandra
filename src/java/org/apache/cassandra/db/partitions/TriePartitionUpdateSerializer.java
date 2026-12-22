@@ -306,22 +306,25 @@ public class TriePartitionUpdateSerializer
                                          -1);
 
         // If the sender's schema numbers the columns differently from this node's, the trie's keys point at the wrong
-        // columns here, and the update is rebuilt with this node's numbering; the result is in memory. An update that
-        // may hold data of a column dropped here not newer than the drop is rebuilt as well, to leave that data out:
-        // the rebuild filters each row by the table's dropped columns, which leaves out the column's cells and complex
-        // deletions, and the rows left empty, and counts the rows and tombstones that remain. A column that is dropped
-        // here and not added again has no index here, so the update is rebuilt whatever its timestamps. A schema change
-        // can still come between reading an update and merging it, so the memtable checks the numbering again
-        // (TrieMemtable.put).
+        // columns here, and the update is presented with this node's numbering: as a view of the trie that replaces the
+        // column indexes when that is possible, which it is when this node has added columns that the sender does not
+        // have; otherwise the update is rebuilt, and the result is in memory. An update that may hold data of a column
+        // dropped here not newer than the drop is rebuilt, to leave that data out: the rebuild filters each row by the
+        // table's dropped columns, which leaves out the column's cells and complex deletions, and the rows left empty,
+        // and counts the rows and tombstones that remain. A column that is dropped here and not added again has no
+        // index here, so the update is rebuilt whatever its timestamps. A schema change can still come between reading
+        // an update and merging it, so the memtable checks the numbering again (TrieMemtable.put).
         if (mayHoldDroppedData
             || !hasLocalIndexes(TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().statics), statics, staticIndexes)
             || !hasLocalIndexes(TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().regulars), regulars, regularIndexes))
         {
             TriePartitionUpdate senderKeyed = new TriePartitionUpdate(metadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie);
-            return TriePartitionUpdate.withColumnIndexes(senderKeyed,
-                                                         metadata,
-                                                         TrieBackedRow.columnIds(statics, staticIndexes),
-                                                         TrieBackedRow.columnIds(regulars, regularIndexes));
+            TriePartitionUpdate localKeyed = TriePartitionUpdate.withColumnIndexes(senderKeyed,
+                                                                                   metadata,
+                                                                                   TrieBackedRow.columnIds(statics, staticIndexes),
+                                                                                   TrieBackedRow.columnIds(regulars, regularIndexes));
+            // As below, for the counter leader.
+            return metadata.isCounter() ? localKeyed.inMemory() : localKeyed;
         }
 
         // The counter leader rewrites the counter cells of the update it receives in place (CounterMark.setValue),

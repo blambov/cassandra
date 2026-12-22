@@ -19,6 +19,7 @@ package org.apache.cassandra.db.rows;
 
 import java.nio.ByteBuffer;
 import java.util.AbstractCollection;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.Map;
@@ -27,6 +28,8 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
+
+import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Predicates;
@@ -52,6 +55,7 @@ import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.RangeTrie;
+import org.apache.cassandra.db.tries.TransitionMap;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieEntriesIterator;
 import org.apache.cassandra.db.tries.TrieEntriesWalker;
@@ -100,6 +104,9 @@ public class TrieBackedRow extends AbstractRow
     private static final long EMPTY_SIZE = ObjectSizes.measure(new TrieBackedRow(Columns.NONE, EMPTY_COLUMN_IDS, Clustering.EMPTY, LivenessInfo.EMPTY, Row.Deletion.LIVE, 0, false, EMPTY_ROW));
 
     static final int COLUMN_NOT_PRESENT = -1;
+
+    /// The highest column index whose key is a single byte (see [#encodeUnsignedInt]), which is itself.
+    private static final int MAX_SINGLE_BYTE_COLUMN_INDEX = 0x7F;
 
     // A column with this ID cannot exist. Used to make sure we don't find anything when we are passed an unknown column definition.
     public static final ByteComparable MISSING_COLUMN_KEY = encodeUnsignedInt(Long.MAX_VALUE);
@@ -164,12 +171,39 @@ public class TrieBackedRow extends AbstractRow
     /// `columns` are the columns the row may have, and `sourceColumnIds` (see [#columnIds]) gives the index each of
     /// them is keyed by in `data`. Columns that `metadata` does not have, i.e. ones dropped on this node or since, are
     /// left out.
+    ///
+    /// If the renumbering only moves columns to higher indexes, as it does when `metadata` has all the given columns
+    /// and some new ones among them, the row is not rebuilt: it is a view of `data` that replaces the indexes (see
+    /// [#columnIndexRemapping]).
     public static TrieBackedRow withColumnIndexes(TableMetadata metadata,
                                                   Clustering<?> clustering,
                                                   DeletionAwareTrie<Object, TrieTombstoneMarker> data,
                                                   Columns columns,
                                                   Object2IntHashMap<ColumnIdentifier> sourceColumnIds)
     {
+        Columns targetColumns = metadata.regularAndStaticColumns().columns(clustering == Clustering.STATIC_CLUSTERING);
+        return withColumnIndexes(metadata,
+                                 clustering,
+                                 data,
+                                 columns,
+                                 sourceColumnIds,
+                                 columnIndexRemapping(columns, sourceColumnIds, columnIdsMap(targetColumns)));
+    }
+
+    /// As above, for callers that renumber many rows of the same kind, which is the same job for all of them.
+    ///
+    /// @param remapping what [#columnIndexRemapping] gives for the columns, their indexes in `data` and the ones that
+    ///                  `metadata` gives them; null if the row must be rebuilt
+    public static TrieBackedRow withColumnIndexes(TableMetadata metadata,
+                                                  Clustering<?> clustering,
+                                                  DeletionAwareTrie<Object, TrieTombstoneMarker> data,
+                                                  Columns columns,
+                                                  Object2IntHashMap<ColumnIdentifier> sourceColumnIds,
+                                                  @Nullable TransitionMap remapping)
+    {
+        if (remapping != null)
+            return create(metadata, clustering, withRemappedColumnIndexes(data, remapping));
+
         TrieBackedRow source = create(columns, sourceColumnIds, clustering, data);
         Builder builder = builder(metadata, clustering);
         builder.addPrimaryKeyLivenessInfo(source.primaryKeyLivenessInfo());
@@ -195,6 +229,87 @@ public class TrieBackedRow extends AbstractRow
         for (ColumnMetadata column : columns)
             columnIds.put(column.name, indexes[i++]);
         return columnIds;
+    }
+
+    /// Identifies the root of a row in the live branch of a row or partition trie, which has the row's liveness as
+    /// content whenever the row has cells below it.
+    public static boolean isRowRoot(Object content)
+    {
+        return content instanceof LivenessInfo;
+    }
+
+    /// Identifies the root of a row in the deletion branch of a row or partition trie, which is marked as one on both
+    /// sides whenever the row has deletions below it.
+    public static boolean isRowRootMarker(TrieTombstoneMarker marker)
+    {
+        return marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW);
+    }
+
+    /// Returns the map that replaces the indexes that some rows key their columns by (`sourceColumnIds`) with the
+    /// ones that other rows key the same columns by (`targetColumnIds`), to be given to [#withRemappedColumnIndexes]
+    /// (or, for a whole partition, `TrieBackedPartition.withRemappedColumnIndexes`), or null if the replacement cannot
+    /// be done in that way and the rows need to be rebuilt.
+    ///
+    /// The map replaces the index `i` of a column with `map.get(i)`, for all `i` up to the highest index among the
+    /// given columns. The indexes that none of the given columns has are mapped to unused ones in between: nothing
+    /// must be keyed by them.
+    ///
+    /// Such a map can be made when the indexes are of the kind that the trie stores in a single byte, i.e. below 128,
+    /// when the target has all the columns, and when it has them in the same order with at least as many indexes
+    /// between any two of them as the source has. In particular, this is the case when the target numbers the columns
+    /// of a table that has had some columns added since the source numbered them, and none dropped. No index gets
+    /// lower in such a mapping.
+    ///
+    /// @param columns the columns that the rows can have, which must all be static or all regular, as the two kinds
+    ///                are numbered separately
+    @Nullable
+    public static TransitionMap columnIndexRemapping(Columns columns,
+                                                     Object2IntHashMap<ColumnIdentifier> sourceColumnIds,
+                                                     Object2IntHashMap<ColumnIdentifier> targetColumnIds)
+    {
+        // The target index of each source index, for the ones that the columns have.
+        int[] targetIndexes = new int[MAX_SINGLE_BYTE_COLUMN_INDEX + 1];
+        Arrays.fill(targetIndexes, COLUMN_NOT_PRESENT);
+        int length = 0;
+        for (ColumnMetadata column : columns)
+        {
+            int source = sourceColumnIds.getValue(column.name);
+            int target = targetColumnIds.getValue(column.name);
+            if (source < 0 || source > MAX_SINGLE_BYTE_COLUMN_INDEX || target < 0 || target > MAX_SINGLE_BYTE_COLUMN_INDEX)
+                return null;
+            targetIndexes[source] = target;
+            length = Math.max(length, source + 1);
+        }
+
+        // The other indexes get the unused ones that follow the target of the closest lower index that has one, which
+        // is possible if there are enough of them before the next target.
+        int[] map = new int[length];
+        int prevSource = -1;
+        int prevTarget = -1;
+        for (int source = 0; source < length; ++source)
+        {
+            int target = targetIndexes[source];
+            if (target == COLUMN_NOT_PRESENT)
+                continue;
+            if (target - prevTarget < source - prevSource)
+                return null;
+            for (int unused = prevSource + 1; unused < source; ++unused)
+                map[unused] = prevTarget + (unused - prevSource);
+            map[source] = target;
+            prevSource = source;
+            prevTarget = target;
+        }
+        return TransitionMap.of(map);
+    }
+
+    /// Returns a view of the given row trie where the indexes that the row keys its columns by are replaced as given
+    /// by a map made by [#columnIndexRemapping], which must not be null.
+    public static DeletionAwareTrie<Object, TrieTombstoneMarker> withRemappedColumnIndexes(DeletionAwareTrie<Object, TrieTombstoneMarker> data,
+                                                                                           TransitionMap remapping)
+    {
+        if (remapping.isIdentity())
+            return data;
+        return data.remapTransitionsBelow(TrieBackedRow::isRowRoot, TrieBackedRow::isRowRootMarker, remapping);
     }
 
     /// Returns false if the given object is a level marker with no meaning of its own. Used to drop unproductive

@@ -693,9 +693,13 @@ metadata has a new comparator.)
 
 An update's trie numbers the columns as the metadata the update was made or deserialized with. When the update
 was made before a schema change and is applied after it, its column lists differ from the memtable's, and the
-memtable rebuilds it with its own numbering before merging it. The rebuild leaves out the columns the memtable's
-metadata does not have, i.e. ones dropped since, and the data of a column dropped and added again that is not
-newer than the drop. Equal lists are merged as they are, also when a column was dropped and added again in the
+memtable presents it with its own numbering before merging it (`TriePartitionUpdate.withColumnIndexes`). If the
+memtable has all the update's columns, lists none of them as dropped, and gives them indexes that the update's can
+be replaced by in place (`TrieBackedRow.columnIndexRemapping`; in essence when columns have only been added), it
+merges a view of the update's trie that replaces the indexes as it is walked, with one map for the static row and
+another for the other rows. Otherwise it rebuilds the update. The rebuild leaves out the columns
+the memtable's metadata does not have, i.e. ones dropped since, and the data of a column dropped and added again that
+is not newer than the drop. Equal lists are merged as they are, also when a column was dropped and added again in the
 same place, as reads and flushes leave out the update's data of the column that is not newer than the drop. The
 memtable remembers the last lists it found equal to its own without being the same instance, so that the updates
 of a statement prepared before a schema change that kept the columns are not compared column by column every time.

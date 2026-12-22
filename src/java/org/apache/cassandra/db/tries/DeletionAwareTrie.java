@@ -26,6 +26,7 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 
 import org.agrona.DirectBuffer;
@@ -777,6 +778,56 @@ extends BaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>>, BasicDe
     default <V, E extends RangeState<E>> DeletionAwareTrie<V, E> mapValuesAndDeletions(Function<T, V> mapper, Function<D, E> deletionMapper)
     {
         return dir -> new ContentMappingCursor.DeletionAware<>(mapper, deletionMapper, cursor(dir));
+    }
+
+    /// Returns a view of this trie where the transitions that lead to the children of some of its nodes are replaced
+    /// by others, in both the live data and the deletion branches, e.g. to make space between them for children that
+    /// another trie has. The nodes in question are the "remapping roots", for which the selectors return a map, and
+    /// `map.get(t)` is the transition that is presented in place of `t` for the children of such a node. See
+    /// [Trie#remapTransitionsBelow(TransitionMapSelector)] for what a map can do.
+    ///
+    /// The remapping roots are identified separately for the live trie, by its content, and for each deletion branch,
+    /// by its boundaries (see [RangeTrie#remapTransitionsBelow(TransitionMapSelector)], including for where the latter
+    /// must be placed). This is necessary because the two do not present the same nodes: a node can have only
+    /// deletions below it, and the content of the live trie is not seen when walking a deletion branch. The selectors
+    /// must therefore agree on the nodes that have children in both, otherwise the deletions of the resulting trie
+    /// will not apply to the paths of the data they applied to in this one.
+    ///
+    /// The path to the root of a deletion branch is a path of the live trie, and is thus remapped as such. The root of
+    /// a deletion branch that is attached to a remapping root of the live trie is always a remapping root of the
+    /// branch, with the same map. In all other cases the deletion selector is given the content of the root of a
+    /// branch together with the position of the node that the branch is attached to, where the transition that leads
+    /// to the node can be found.
+    ///
+    /// Remapping roots cannot be nested: the selectors are not applied to the content below a remapping root.
+    ///
+    /// The view is live, i.e. any write to the source will be reflected in it.
+    ///
+    /// @param selector gives the map for the transitions below the nodes of the live trie where they are to be
+    ///                 remapped, and null for all other nodes
+    /// @param deletionSelector gives the map for the transitions below the nodes of the deletion branches where they
+    ///                         are to be remapped, and null for all other nodes
+    default DeletionAwareTrie<T, D> remapTransitionsBelow(TransitionMapSelector<? super T> selector,
+                                                          TransitionMapSelector<? super D> deletionSelector)
+    {
+        return dir -> new GrowingRemappingCursor.DeletionAware<>(cursor(dir), selector, deletionSelector);
+    }
+
+    /// A version of [#remapTransitionsBelow(TransitionMapSelector, TransitionMapSelector)] where the remapping roots
+    /// are identified by their content alone, and one map is applied below all of them.
+    ///
+    /// @param remappingRoot predicate that identifies the nodes of the live trie below which transitions are remapped
+    ///                      by their content
+    /// @param deletionRemappingRoot predicate that identifies the nodes of the deletion branches below which
+    ///                              transitions are remapped by the boundaries they have
+    /// @param map the transition to present for each transition below these nodes
+    default DeletionAwareTrie<T, D> remapTransitionsBelow(Predicate<? super T> remappingRoot,
+                                                          Predicate<? super D> deletionRemappingRoot,
+                                                          TransitionMap map)
+    {
+        Preconditions.checkNotNull(map);
+        return remapTransitionsBelow((content, position) -> remappingRoot.test(content) ? map : null,
+                                     (marker, position) -> deletionRemappingRoot.test(marker) ? map : null);
     }
 
     // The methods below form the non-public implementation, whose visibility is restricted to package-level.

@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.db.tries;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 
@@ -337,6 +338,42 @@ public interface Trie<T> extends BaseTrie<T, Cursor<T>, Trie<T>>, BasicTrie<T>
     default <V> Trie<V> mapValues(Function<T, V> mapper)
     {
         return dir -> new ContentMappingCursor.Plain<>(mapper, cursor(dir));
+    }
+
+    /// Returns a view of this trie where the transitions that lead to the children of some of its nodes are replaced
+    /// by others, e.g. to make space between them for children that another trie has. The nodes in question, the
+    /// "remapping roots", are the ones for which the given selector returns a map, which it decides by the content
+    /// of a node and its position, and `map.get(t)` is the transition that is presented in place of `t` for the
+    /// children of that node. Everything else, including the branches of these children, is presented as it is in this
+    /// trie.
+    ///
+    /// A [TransitionMap] is strictly ascending, so that the remapping preserves the order of the children. This also
+    /// means that it is growing, i.e. that it does not replace any transition with a smaller one. It must cover all
+    /// the transitions that the remapping roots it is used for have: walking the view throws an
+    /// [IllegalStateException] when it reaches one that the map does not cover.
+    ///
+    /// Remapping roots cannot be nested: the selector is not applied to the content below a remapping root. Their
+    /// content must be presented before their children, thus this cannot be used with reverse walks of ordered tries
+    /// (e.g. [InMemoryTrie#shortLivedOrdered]).
+    ///
+    /// The view is live, i.e. any write to the source will be reflected in it.
+    ///
+    /// @param selector gives the map for the transitions below the nodes where they are to be remapped, and null for
+    ///                 all other nodes
+    default Trie<T> remapTransitionsBelow(TransitionMapSelector<? super T> selector)
+    {
+        return dir -> new GrowingRemappingCursor.Plain<>(cursor(dir), selector);
+    }
+
+    /// A version of [#remapTransitionsBelow(TransitionMapSelector)] where the remapping roots are identified by their
+    /// content alone, and one map is applied below all of them.
+    ///
+    /// @param remappingRoot predicate that identifies the nodes below which transitions are remapped by their content
+    /// @param map the transition to present for each transition below these nodes
+    default Trie<T> remapTransitionsBelow(Predicate<? super T> remappingRoot, TransitionMap map)
+    {
+        Preconditions.checkNotNull(map);
+        return remapTransitionsBelow((content, position) -> remappingRoot.test(content) ? map : null);
     }
 
     static <T> Trie<T> empty(ByteComparable.Version byteComparableVersion)
