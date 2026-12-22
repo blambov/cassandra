@@ -37,7 +37,9 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredSource;
+import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.metrics.TableMetrics;
@@ -492,6 +494,33 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
             return memtable().getFlushSet(from, to);
         }
     }
+
+    /**
+     * A {@link FlushablePartitionSet} that can also give its content as a trie, for the sstable formats that can
+     * write one as it is.
+     */
+    interface TrieFlushablePartitionSet<P extends Partition> extends FlushablePartitionSet<P>
+    {
+        /**
+         * The partitions of the set as one trie, in the form that
+         * {@link org.apache.cassandra.db.partitions.TrieBackedPartition} describes, each under its key:
+         * <ul>
+         * <li>the root of a partition has a {@link org.apache.cassandra.db.partitions.TrieBackedPartition.PartitionMarker},
+         *     and the partition's deletion branch if it has deletions;</li>
+         * <li>the live content is otherwise what the trie of a partition update has (row markers, complex column
+         *     markers and cells);</li>
+         * <li>the columns are numbered by their position among the static or the regular columns of
+         *     {@link #metadata()}, whether or not they have been written (see
+         *     {@link org.apache.cassandra.db.rows.TrieBackedRow#columnIdsMap});</li>
+         * <li>every partition has content: a memtable that can hold partitions with none does not give such a set
+         *     for them.</li>
+         * </ul>
+         * The trie holds what the memtable holds, including the data of columns that the table has dropped since the
+         * memtable was created, which the partitions that this set iterates leave out.
+         */
+        DeletionAwareTrie<Object, TrieTombstoneMarker> trie();
+    }
+
 
     // Lifecycle management
 

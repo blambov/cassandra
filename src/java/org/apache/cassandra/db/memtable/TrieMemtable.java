@@ -772,6 +772,9 @@ public class TrieMemtable extends AbstractShardedMemtable
     {
         long keySize = 0;
         int keyCount = 0;
+        /// The number of partitions with no row and no tombstone at the level of rows or above. Such a partition is
+        /// without content unless it has deletions below that level (see [TrieBackedPartition#isEmpty]).
+        int maybeWithoutContent = 0;
 
         @Override
         public Void complete()
@@ -784,7 +787,10 @@ public class TrieMemtable extends AbstractShardedMemtable
         {
             // This is used with processSkippingBranches which should ensure that we only see the partition roots.
             assert content instanceof PartitionData;
+            PartitionData partition = (PartitionData) content;
             ++keyCount;
+            if (partition.rowCountIncludingStatic() + partition.tombstoneCount() == 0)
+                ++maybeWithoutContent;
             byte[] keyBytes = DecoratedKey.keyFromByteSource(ByteSource.preencoded(bytes, 0, byteLength),
                                                              TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                                              metadata().partitioner);
@@ -799,41 +805,89 @@ public class TrieMemtable extends AbstractShardedMemtable
 
         var counter = new KeySizeAndCountCollector(); // need to jump over tails keys
         toFlush.processSkippingBranches(Direction.FORWARD, counter);
-        int partitionCount = counter.keyCount;
-        long partitionKeySize = counter.keySize;
 
-        return new AbstractFlushablePartitionSet<>()
+        // The trie is what is flushed if the sstable format can write one, unless it has partitions that may be
+        // without content, which are not flushed: these are left out as the partitions are iterated.
+        return counter.maybeWithoutContent == 0 ? new TrieFlushSet(from, to, toFlush, counter.keyCount, counter.keySize)
+                                                : new FlushSet(from, to, toFlush, counter.keyCount, counter.keySize);
+    }
+
+    /// The partitions of this memtable between two positions, for flushing.
+    private class FlushSet extends AbstractFlushablePartitionSet<TrieBackedPartition>
+    {
+        private final PartitionPosition from;
+        private final PartitionPosition to;
+        final DeletionAwareTrie<Object, TrieTombstoneMarker> toFlush;
+        private final int partitionCount;
+        private final long partitionKeySize;
+
+        FlushSet(PartitionPosition from,
+                 PartitionPosition to,
+                 DeletionAwareTrie<Object, TrieTombstoneMarker> toFlush,
+                 int partitionCount,
+                 long partitionKeySize)
         {
-            public Memtable memtable()
-            {
-                return TrieMemtable.this;
-            }
+            this.from = from;
+            this.to = to;
+            this.toFlush = toFlush;
+            this.partitionCount = partitionCount;
+            this.partitionKeySize = partitionKeySize;
+        }
 
-            public PartitionPosition from()
-            {
-                return from;
-            }
+        @Override
+        public Memtable memtable()
+        {
+            return TrieMemtable.this;
+        }
 
-            public PartitionPosition to()
-            {
-                return to;
-            }
+        @Override
+        public PartitionPosition from()
+        {
+            return from;
+        }
 
-            public long partitionCount()
-            {
-                return partitionCount;
-            }
+        @Override
+        public PartitionPosition to()
+        {
+            return to;
+        }
 
-            public Iterator<TrieBackedPartition> iterator()
-            {
-                return new PartitionIterator(toFlush, actualMetadata, metadata.get(), false);
-            }
+        @Override
+        public long partitionCount()
+        {
+            return partitionCount;
+        }
 
-            public long partitionKeysSize()
-            {
-                return partitionKeySize;
-            }
-        };
+        @Override
+        public Iterator<TrieBackedPartition> iterator()
+        {
+            return new PartitionIterator(toFlush, actualMetadata, metadata.get(), false);
+        }
+
+        @Override
+        public long partitionKeysSize()
+        {
+            return partitionKeySize;
+        }
+    }
+
+    /// A flush set all of whose partitions have content, which can therefore be flushed as the trie that holds them.
+    private final class TrieFlushSet extends FlushSet implements TrieFlushablePartitionSet<TrieBackedPartition>
+    {
+        TrieFlushSet(PartitionPosition from,
+                     PartitionPosition to,
+                     DeletionAwareTrie<Object, TrieTombstoneMarker> toFlush,
+                     int partitionCount,
+                     long partitionKeySize)
+        {
+            super(from, to, toFlush, partitionCount, partitionKeySize);
+        }
+
+        @Override
+        public DeletionAwareTrie<Object, TrieTombstoneMarker> trie()
+        {
+            return toFlush;
+        }
     }
 
     public static class MemtableShard

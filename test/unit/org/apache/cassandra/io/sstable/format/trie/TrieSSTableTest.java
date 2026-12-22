@@ -127,9 +127,15 @@ public class TrieSSTableTest extends CQLTester
         };
     }
 
+    /// Whether this has registered the format, for the test classes that run in the same JVM as another.
+    private static boolean registeredHere;
+
     @BeforeClass
     public static void registerTrieFormat()
     {
+        if (registeredHere)
+            return;
+
         Map<String, SSTableFormat<?, ?>> formats = DatabaseDescriptor.getSSTableFormats();
         boolean registered = formats.containsKey(TrieFormat.NAME);
         assertEquals("The trie format is registered unless a storage compatibility mode is in effect",
@@ -146,6 +152,7 @@ public class TrieSSTableTest extends CQLTester
         DatabaseDescriptor.resetSSTableFormats(factories, config);
         // the same instance as before
         DatabaseDescriptor.setSelectedSSTableFormat(selected);
+        registeredHere = true;
     }
 
     /// What reads data files directly as rows asks the formats whether it can be used with their sstables.
@@ -416,13 +423,15 @@ public class TrieSSTableTest extends CQLTester
         assertEquals(written.get(0).size(), written.get(1).size());
     }
 
-    /// An sstable numbers its columns by their position among the columns of its header, which are the ones that
-    /// something was written to, not among the ones of the table: here they are the last of the regular and of the
-    /// static columns in one sstable, and ones in the middle in another.
+    /// An sstable numbers its columns by their position among the columns of its header, not among the ones of the
+    /// table. For a memtable that is flushed through its partitions, the header has the columns that something was
+    /// written to: here they are the last of the regular and of the static columns in one sstable, and ones in the
+    /// middle in another. (A memtable that is flushed as its trie gives all its columns, see [TrieFlushTest].)
     @Test
     public void testColumnsThatAreNotInTheSSTable() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk int, ck int, a int, b text, c map<int, int>, d int, s int static, t int static, PRIMARY KEY (pk, ck))");
+        createTable("CREATE TABLE %s (pk int, ck int, a int, b text, c map<int, int>, d int, s int static, t int static, PRIMARY KEY (pk, ck))" +
+                    " WITH memtable = 'skiplist'");
         disableCompaction();
         execute("INSERT INTO %s (pk, ck, d) VALUES (1, 1, 14)");
         execute("INSERT INTO %s (pk, t) VALUES (1, 19)");

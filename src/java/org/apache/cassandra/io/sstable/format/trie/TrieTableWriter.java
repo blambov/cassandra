@@ -18,9 +18,12 @@ package org.apache.cassandra.io.sstable.format.trie;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
@@ -29,22 +32,34 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ExecutorFactory;
+import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdateTrieView;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.TriePartitionUpdateSerializer;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneBoundaryMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.TrieBackedRow;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskNodeWriter;
+import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
@@ -61,9 +76,11 @@ import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
 import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
 import org.apache.cassandra.io.util.SequentialWriter;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FilterFactory;
@@ -75,11 +92,21 @@ import org.apache.cassandra.utils.concurrent.Transactional;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 
-/// Writes an sstable of the trie format (see [TrieFormat]) from the partitions it is given through the interfaces of
-/// [SSTableWriter], whole ([#append]) or piece by piece ([#startPartition], [#addUnfiltered], [#endPartition]). This is
-/// all that flushes, compactions and the other writers of sstables use, so they write this format like any other.
+/// Writes an sstable of the trie format (see [TrieFormat]): from the partitions it is given through the interfaces of
+/// [SSTableWriter], whole ([#append]) or piece by piece ([#startPartition], [#addUnfiltered], [#endPartition]), which
+/// is what compactions and the other writers of sstables use, so they write this format like any other; or, for a
+/// flush, from all that a memtable holds at once ([#append(Memtable.FlushablePartitionSet, BooleanSupplier)]).
 ///
-/// ### How the trie gets written
+/// ### How a memtable gets written
+///
+/// A flush gives the writer the flush set of the memtable, i.e. everything that goes into the sstable, so the trie
+/// can be written by the thread that flushes, as one walk of one source. The source is the trie of the memtable
+/// itself if its flush set gives one ([Memtable.TrieFlushablePartitionSet]) that numbers the columns as this
+/// sstable does, which is the case when [TrieFormat] has made the writer for that set. Otherwise it is a view of the
+/// partitions of the set as a trie ([PartitionUpdateTrieView]). Nothing can be appended after either. A flush set
+/// that comes after something else has been appended is appended partition by partition, as below.
+///
+/// ### How the trie gets written from partitions
 ///
 /// The writer of an on-disk trie ([OnDiskDeletionAwareTrieWriter]) walks one source from start to end, while this
 /// writer is handed its content a piece at a time by callers that do other things between the pieces. The two are
@@ -94,7 +121,9 @@ import static com.google.common.base.Preconditions.checkState;
 /// ended, only it touches the data file.
 ///
 /// From the partitions as they pass, the appending thread collects what the other components are made of, as the
-/// writers of the row formats do: the statistics, the bloom filter, and the first and last key.
+/// writers of the row formats do: the statistics, the bloom filter, and the first and last key. The same is collected
+/// from the partitions of a flush set that is written through a view. The trie of a memtable shows neither
+/// partitions nor rows, and has its own way (see [#appendTrie]).
 ///
 /// Like the other writers, this one is used by one thread at a time, which need not always be the same (a flush
 /// appends and completes on different threads), with the hand-over between them made visible by their users.
@@ -105,6 +134,10 @@ import static com.google.common.base.Preconditions.checkState;
 /// has the payloads of a serialized partition update ([TriePartitionUpdateSerializer]), encoded with the same header.
 /// Nothing follows it in the data file, so its root is at the end of the file. The data file is not compressed,
 /// whatever the parameters of the table are, and has the checksums of an uncompressed data file of the other formats.
+///
+/// The trie of a memtable is written with all that it holds. This can include data of columns that the table has
+/// dropped since the memtable was made, which a memtable leaves out of the partitions it gives; the header of the
+/// sstable lists such a column, and the readers leave its data out.
 ///
 /// ### Positions
 ///
@@ -141,8 +174,9 @@ public class TrieTableWriter extends SSTableWriter
     private long partitionsAppended;
     /// The number of partitions appended when [#mark] was last called.
     private long partitionsAppendedAtMark = -1;
-    /// Set when the writer was asked to take back what it cannot, which leaves it unusable.
-    private UnsupportedOperationException broken;
+    /// Set when the writer was asked to take back what it cannot, or when the writing of a whole trie did not
+    /// complete, which leaves it unusable.
+    private RuntimeException broken;
 
     public TrieTableWriter(Builder builder, LifecycleNewTracker lifecycleNewTracker, SSTable.Owner owner)
     {
@@ -206,16 +240,78 @@ public class TrieTableWriter extends SSTableWriter
     {
         checkUsable();
         checkState(currentKey == null, "Partition %s has not been ended", currentKey);
+        trieWriting.checkCanAppend();
 
         if (!verifyPartition(key))
             return false;
 
         trieWriting.pipe().startPartition(key, partitionLevelDeletion);
-        metadataCollector.updatePartitionDeletion(partitionLevelDeletion);
+        partitionStarted(key, partitionLevelDeletion);
+        return true;
+    }
 
+    // What the writers of the row formats collect as they write a partition, for the partitions that are given as
+    // rows: when they are appended, and when a flush set is written through a view of its partitions.
+
+    private void partitionStarted(DecoratedKey key, DeletionTime partitionLevelDeletion)
+    {
+        metadataCollector.updatePartitionDeletion(partitionLevelDeletion);
         currentKey = key;
         currentPartitionSize = key.getKey().remaining();
+    }
+
+    /// Returns false for what is not written: an empty static row, which is how the row formats are told that a
+    /// partition has none.
+    private boolean collect(Unfiltered unfiltered)
+    {
+        if (unfiltered.isRow())
+        {
+            Row row = (Row) unfiltered;
+            if (row.isStatic())
+            {
+                if (row.isEmpty())
+                    return false;
+            }
+            else
+                metadataCollector.updateClusteringValues(row.clustering());
+            Rows.collectStats(row, metadataCollector);
+            currentPartitionSize += row.dataSize();
+        }
+        else
+        {
+            RangeTombstoneMarker marker = (RangeTombstoneMarker) unfiltered;
+            metadataCollector.updateClusteringValuesByBoundOrBoundary(marker.clustering());
+            if (marker.isBoundary())
+            {
+                RangeTombstoneBoundaryMarker boundary = (RangeTombstoneBoundaryMarker) marker;
+                metadataCollector.update(boundary.endDeletionTime());
+                metadataCollector.update(boundary.startDeletionTime());
+            }
+            else
+            {
+                metadataCollector.update(((RangeTombstoneBoundMarker) marker).deletionTime());
+            }
+            currentPartitionSize += marker.clustering().dataSize();
+        }
         return true;
+    }
+
+    private void partitionEnded()
+    {
+        DecoratedKey key = currentKey;
+        currentKey = null;
+        ++partitionsAppended;
+
+        // The size of a partition in the trie is not known. The size of its data stands for it.
+        metadataCollector.addPartitionSizeInBytes(currentPartitionSize);
+        metadataCollector.addKey(key.getKey());
+        metadataCollector.addCellPerPartitionCount();
+        filterWriter.bf.add(key);
+
+        lastWrittenKey = key;
+        last = key;
+        if (first == null)
+            first = key;
     }
 
     /// The checks that the writers of the row formats make of a key (see `SortedTableWriter#verifyPartition`).
@@ -242,62 +338,18 @@ public class TrieTableWriter extends SSTableWriter
     {
         checkState(currentKey != null, "No partition has been started");
 
-        // What follows is what the writers of the row formats collect as they write a partition.
-        if (unfiltered.isRow())
-        {
-            Row row = (Row) unfiltered;
-            if (row.isStatic())
-            {
-                // An empty static row is how the row formats are told that a partition has none.
-                if (row.isEmpty())
-                    return;
-            }
-            else
-                metadataCollector.updateClusteringValues(row.clustering());
-            Rows.collectStats(row, metadataCollector);
-            currentPartitionSize += row.dataSize();
-        }
-        else
-        {
-            RangeTombstoneMarker marker = (RangeTombstoneMarker) unfiltered;
-            metadataCollector.updateClusteringValuesByBoundOrBoundary(marker.clustering());
-            if (marker.isBoundary())
-            {
-                RangeTombstoneBoundaryMarker boundary = (RangeTombstoneBoundaryMarker) marker;
-                metadataCollector.update(boundary.endDeletionTime());
-                metadataCollector.update(boundary.startDeletionTime());
-            }
-            else
-            {
-                metadataCollector.update(((RangeTombstoneBoundMarker) marker).deletionTime());
-            }
-            currentPartitionSize += marker.clustering().dataSize();
-        }
-
-        trieWriting.pipe().add(unfiltered);
+        if (collect(unfiltered))
+            trieWriting.pipe().add(unfiltered);
     }
 
     @Override
     public AbstractRowIndexEntry endPartition()
     {
         checkUsable();
-        DecoratedKey key = currentKey;
-        checkState(key != null, "No partition has been started");
+        checkState(currentKey != null, "No partition has been started");
 
         trieWriting.pipe().endPartition();
-        currentKey = null;
-        ++partitionsAppended;
-
-        // The size of a partition in the trie is not known. The size of its data stands for it.
-        metadataCollector.addPartitionSizeInBytes(currentPartitionSize);
-        metadataCollector.addKey(key.getKey());
-        metadataCollector.addCellPerPartitionCount();
-        filterWriter.bf.add(key);
-
-        lastWrittenKey = key;
-        last = key;
-        if (first == null)
-            first = key;
+        partitionEnded();
 
         trieWriting.checkNotFailed();
         return new TrieTableReader.IndexEntry(getFilePointer());
@@ -320,8 +372,359 @@ public class TrieTableWriter extends SSTableWriter
         if (currentKey == null && partitionsAppended == partitionsAppendedAtMark)
             return;
 
-        broken = new UnsupportedOperationException("What has been appended to a trie sstable cannot be taken back: " + descriptor);
-        throw broken;
+        UnsupportedOperationException unsupported = new UnsupportedOperationException("What has been appended to a trie sstable cannot be taken back: " + descriptor);
+        broken = unsupported;
+        throw unsupported;
+    }
+
+    // Flushing
+
+    /// Writes what a memtable holds for flushing as one trie, on the calling thread, if nothing has been appended yet:
+    /// - the trie of the set itself, if the set has one ([Memtable.TrieFlushablePartitionSet]) that numbers the columns
+    ///   as the header of this sstable lists them ([#appendTrie]);
+    /// - otherwise a view of the partitions of the set as a trie ([#appendAsTrie]).
+    ///
+    /// Either is the whole trie of the sstable, to which nothing can be appended. If something has already been
+    /// appended, the partitions of the set are appended one by one like any others.
+    @Override
+    public void append(Memtable.FlushablePartitionSet<?> flushSet, BooleanSupplier stop)
+    {
+        checkUsable();
+        checkState(currentKey == null, "Partition %s has not been ended", currentKey);
+        if (!trieWriting.canWriteWholeTrie())
+        {
+            super.append(flushSet, stop);
+            return;
+        }
+
+        try
+        {
+            boolean written = flushSet instanceof Memtable.TrieFlushablePartitionSet
+                              && appendTrie((Memtable.TrieFlushablePartitionSet<?>) flushSet, stop);
+            if (!written)
+                appendAsTrie(flushSet, stop);
+        }
+        catch (IOException e)
+        {
+            wholeTrieFailed(e);
+            throw new FSWriteError(e, dataWriter.getFile());
+        }
+        catch (RuntimeException | Error e)
+        {
+            wholeTrieFailed(e);
+            throw e;
+        }
+        trieWriting.wholeTrieWritten(first != null);
+    }
+
+    /// Whatever part of a trie has reached the data file cannot be added to.
+    private void wholeTrieFailed(Throwable cause)
+    {
+        if (broken == null)
+            broken = new IllegalStateException("The trie of " + descriptor + " was not written to its end", cause);
+    }
+
+    /// Writes the trie of the given flush set as it is, which is the data file. As this shows the writer neither
+    /// partitions nor rows, what the other components are made of is collected differently:
+    /// - the keys (for the bloom filter, the first and last key and the number of partitions) are taken from the
+    ///   partitions of the set before the trie is written;
+    /// - the statistics are collected from the content of the trie as it is serialized
+    ///   ([ContentCollector], [DeletionCollector]);
+    /// - the clusterings are not collected, and the sstable is recorded as covering all of them.
+    ///
+    /// Returns false, having written nothing, if the trie cannot be written as it is; true otherwise, also if `stop`
+    /// stopped the flush, which leaves this writer unusable.
+    private boolean appendTrie(Memtable.TrieFlushablePartitionSet<?> flushSet, BooleanSupplier stop) throws IOException
+    {
+        if (!header.columns().equals(flushSet.metadata().regularAndStaticColumns()))
+            return false;
+
+        DecoratedKey firstKey = null;
+        DecoratedKey lastKey = null;
+        long partitions = 0;
+        for (Partition partition : flushSet)
+        {
+            if (stop.getAsBoolean())
+            {
+                broken = stopped();
+                return true;
+            }
+
+            DecoratedKey key = partition.partitionKey();
+            // A partition with such a key is left out when the partitions are written one by one. What has been
+            // collected of the keys until now does no harm when it is collected again.
+            if (key.getKey().remaining() > FBUtilities.MAX_UNSIGNED_SHORT)
+                return false;
+
+            metadataCollector.addKey(key.getKey());
+            filterWriter.bf.add(key);
+            if (firstKey == null)
+                firstKey = key;
+            lastKey = key;
+            ++partitions;
+        }
+        if (firstKey == null)
+            return true;
+
+        metadataCollector.updateClusteringValuesByBoundOrBoundary(ClusteringBound.TOP);
+        metadataCollector.updateClusteringValuesByBoundOrBoundary(ClusteringBound.BOTTOM);
+
+        try
+        {
+            OnDiskDeletionAwareTrieWriter.write(flushSet.trie(),
+                                                new ContentCollector(stop),
+                                                new DeletionCollector(),
+                                                dataWriter,
+                                                OnDiskNodeWriter.Type.PAGE_AWARE);
+        }
+        catch (StoppedException e)
+        {
+            broken = stopped();
+            return true;
+        }
+
+        first = firstKey;
+        last = lastKey;
+        lastWrittenKey = lastKey;
+        partitionsAppended += partitions;
+        return true;
+    }
+
+    /// Writes the partitions of the given flush set through a view of them as one trie, which is the data file.
+    /// The partitions without content are left out, and what the other components are made of is collected from the
+    /// partitions and their rows as the view reads them, as it is from the partitions that are appended.
+    private void appendAsTrie(Memtable.FlushablePartitionSet<?> flushSet, BooleanSupplier stop) throws IOException
+    {
+        FlushedPartitions partitions = new FlushedPartitions(flushSet, stop);
+        // The view has markers for rows and complex columns that may turn out to have nothing below them, which are
+        // left out as they are from the trie of a memtable. It closes the partitions when its cursor is closed.
+        OnDiskDeletionAwareTrieWriter.write(PartitionUpdateTrieView.of(partitions, header.columns()),
+                                            TriePartitionUpdateSerializer.contentSerializer(header),
+                                            TriePartitionUpdateSerializer.markerSerializer(header),
+                                            dataWriter,
+                                            OnDiskNodeWriter.Type.PAGE_AWARE,
+                                            TrieBackedRow::shouldPreserveContentWithoutChildren);
+        partitions.close();
+        if (partitions.stopped)
+            broken = stopped();
+    }
+
+    /// What breaks a writer whose flush was stopped: whatever it has written is not all that it was given.
+    private IllegalStateException stopped()
+    {
+        return new IllegalStateException("The flush into " + descriptor + " was stopped");
+    }
+
+    /// The partitions of a flush set that are written, for the view that presents them as a trie
+    /// ([PartitionUpdateTrieView]), which reads each to its end before it asks for the next.
+    private final class FlushedPartitions implements UnfilteredPartitionIterator
+    {
+        private final TableMetadata metadata;
+        private final Iterator<? extends Partition> partitions;
+        private final BooleanSupplier stop;
+        /// The partition to return next, if it has been looked for.
+        private UnfilteredRowIterator next;
+        /// The partition that was returned last, until it is ended.
+        private UnfilteredRowIterator current;
+        boolean stopped;
+
+        FlushedPartitions(Memtable.FlushablePartitionSet<?> flushSet, BooleanSupplier stop)
+        {
+            this.metadata = flushSet.metadata();
+            this.partitions = flushSet.iterator();
+            this.stop = stop;
+        }
+
+        @Override
+        public TableMetadata metadata()
+        {
+            return metadata;
+        }
+
+        private void endCurrent()
+        {
+            if (current == null)
+                return;
+            current.close();
+            current = null;
+            partitionEnded();
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            if (next != null)
+                return true;
+
+            endCurrent();
+            while (!stopped && partitions.hasNext())
+            {
+                if (stop.getAsBoolean())
+                {
+                    stopped = true;
+                    break;
+                }
+
+                Partition partition = partitions.next();
+                if (partition.isEmpty() || !verifyPartition(partition.partitionKey()))
+                    continue;
+
+                next = partition.unfilteredIterator();
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public UnfilteredRowIterator next()
+        {
+            if (!hasNext())
+                throw new NoSuchElementException();
+
+            UnfilteredRowIterator partition = next;
+            next = null;
+            current = partition;
+            partitionStarted(partition.partitionKey(), partition.partitionLevelDeletion());
+            collect(partition.staticRow());
+            return new Collected(partition);
+        }
+
+        @Override
+        public void close()
+        {
+            endCurrent();
+            if (next != null)
+                next.close();
+            next = null;
+        }
+    }
+
+    /// A partition of a flush set, whose rows and range tombstone markers are collected from as they are read. Its
+    /// statistics are given as not collected: the view decides by them whether a partition can have deletions.
+    private final class Collected implements WrappingUnfilteredRowIterator
+    {
+        private final UnfilteredRowIterator partition;
+
+        Collected(UnfilteredRowIterator partition)
+        {
+            this.partition = partition;
+        }
+
+        @Override
+        public UnfilteredRowIterator wrapped()
+        {
+            return partition;
+        }
+
+        @Override
+        public Unfiltered next()
+        {
+            Unfiltered unfiltered = partition.next();
+            collect(unfiltered);
+            return unfiltered;
+        }
+
+        @Override
+        public EncodingStats stats()
+        {
+            return EncodingStats.NOT_COLLECTED;
+        }
+    }
+
+    /// Thrown to stop the writing of a trie that is taken whole.
+    private static final class StoppedException extends RuntimeException
+    {
+        StoppedException()
+        {
+            super(null, null, false, false);
+        }
+    }
+
+    /// Serializes the live content of a trie that is written as it is, and collects from it what the writers of the
+    /// row formats collect from the rows of a partition. The node writers serialize the content of a node when the
+    /// node is complete, i.e. after everything below it, so a row marker follows the cells of its row, and a
+    /// partition marker everything of its partition, deletions included.
+    ///
+    /// The marker at the root of a partition can be any [TrieBackedPartition.PartitionMarker] (the ones of a memtable
+    /// hold what it tracks of the partition), and is written as the plain one.
+    private final class ContentCollector implements OnDiskTrieWriter.DataSerializer<Object>
+    {
+        private final OnDiskTrieWriter.DataSerializer<Object> serializer = TriePartitionUpdateSerializer.contentSerializer(header);
+        private final boolean isCounterTable = metadata().isCounter();
+        private final BooleanSupplier stop;
+        /// The size of the data of the partition that is being written, which stands for the size of the partition.
+        private long partitionSize;
+        /// The cells of the row that is being written. A complex column counts as many columns as it has cells.
+        private int cellsInRow;
+
+        ContentCollector(BooleanSupplier stop)
+        {
+            this.stop = stop;
+        }
+
+        @Override
+        public void serialize(DataOutputPlus out, Object content) throws IOException
+        {
+            if (content instanceof CellData)
+            {
+                CellData<?, ?> cell = (CellData<?, ?>) content;
+                metadataCollector.update(cell);
+                if (isCounterTable && !cell.isTombstone())
+                    metadataCollector.updateHasLegacyCounterShards(hasLegacyShards(cell));
+                partitionSize += cell.dataSizeWithoutPath();
+                ++cellsInRow;
+            }
+            else if (content instanceof LivenessInfo)
+            {
+                LivenessInfo liveness = (LivenessInfo) content;
+                metadataCollector.update(liveness);
+                metadataCollector.updateColumnSetPerRow(cellsInRow);
+                partitionSize += liveness.dataSize();
+                cellsInRow = 0;
+            }
+            else if (TrieBackedPartition.isPartitionBoundary(content))
+            {
+                if (stop.getAsBoolean())
+                    throw new StoppedException();
+
+                metadataCollector.addPartitionSizeInBytes(partitionSize);
+                metadataCollector.addCellPerPartitionCount();
+                partitionSize = 0;
+                content = TrieBackedPartition.PARTITION_MARKER;
+            }
+            serializer.serialize(out, content);
+        }
+
+        private <V> boolean hasLegacyShards(CellData<V, ?> cell)
+        {
+            return CounterContext.instance().hasLegacyShards(cell.value(), cell.accessor());
+        }
+    }
+
+    /// Serializes the deletions of a trie that is written as it is, and collects their times. A deletion is seen
+    /// where it starts and where it ends, as a range tombstone is in a partition given as rows.
+    private final class DeletionCollector implements OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker>
+    {
+        private final OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> serializer = TriePartitionUpdateSerializer.markerSerializer(header);
+
+        @Override
+        public void serialize(DataOutputPlus out, TrieTombstoneMarker marker) throws IOException
+        {
+            collect(marker.leftDeletion());
+            collect(marker.rightDeletion());
+            collect(marker.pointDeletion());
+            serializer.serialize(out, marker);
+        }
+
+        private void collect(TrieTombstoneMarker.Covering deletion)
+        {
+            if (deletion == null)
+                return;
+            if (deletion.deletionKind() == TrieTombstoneMarker.Kind.PARTITION)
+                metadataCollector.updatePartitionDeletion(deletion);
+            else
+                metadataCollector.update(deletion);
+        }
     }
 
     // Positions
@@ -425,6 +828,8 @@ public class TrieTableWriter extends SSTableWriter
         /// Whether the helper thread has ended, or was never started, so that the data file is this thread's.
         private boolean ended = true;
         private boolean complete;
+        /// Whether the trie was written whole by the thread that appends, with nothing for the helper thread to do.
+        private boolean wholeTrie;
 
         /// What stopped the helper thread, if it did not complete the trie.
         private volatile Throwable failure;
@@ -432,15 +837,34 @@ public class TrieTableWriter extends SSTableWriter
         private volatile long publishedPosition;
 
         /// The pipe to push partitions into, with the helper thread at its other end.
-        PartitionPipe pipe()
+        /// Checks that the trie can still be added to, i.e. that the pipe can be used.
+        void checkCanAppend()
         {
             checkState(!complete && state() == State.IN_PROGRESS, "The writer of %s is complete or aborted", descriptor);
+            checkState(!wholeTrie, "The trie of %s has been written whole, and nothing can be appended to it", descriptor);
+        }
+
+        PartitionPipe pipe()
+        {
+            checkCanAppend();
             if (thread == null)
             {
                 ended = false;
                 thread = ExecutorFactory.Global.executorFactory().startThread("TrieTableWriter:" + descriptor.baseFile().name(), this::writeTrie);
             }
             return pipe;
+        }
+
+        /// Whether a trie can be written whole to the data file by the calling thread: nothing has been appended,
+        /// so the helper thread has not been started.
+        boolean canWriteWholeTrie()
+        {
+            return thread == null && !wholeTrie && !complete && state() == State.IN_PROGRESS;
+        }
+
+        void wholeTrieWritten(boolean written)
+        {
+            wholeTrie = written;
         }
 
         /// Run by the helper thread.

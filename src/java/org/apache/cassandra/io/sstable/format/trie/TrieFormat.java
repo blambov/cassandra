@@ -30,7 +30,10 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.memtable.Flushing;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -38,6 +41,7 @@ import org.apache.cassandra.io.sstable.GaugeProvider;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.MetricsProviders;
 import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.filter.BloomFilterMetrics;
 import org.apache.cassandra.io.sstable.format.AbstractSSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -322,6 +326,23 @@ public class TrieFormat extends AbstractSSTableFormat<TrieTableReader, TrieTable
             return (long) ((parameters.partitionKeysSize() // keys, as paths of the trie
                             + parameters.dataSize()) // data
                            * 1.2); // trie nodes, padding and the bloom filter
+        }
+
+        /// The writers of this format write what a memtable holds as one trie
+        /// ([TrieTableWriter#append(Memtable.FlushablePartitionSet, java.util.function.BooleanSupplier)]). If the
+        /// memtable gives its content as a trie, that trie is the data file as it is, which takes sstables whose
+        /// columns are numbered like the ones of the trie: by their position among all the columns of the
+        /// memtable's table rather than among the ones that have been written.
+        @Override
+        public SSTableMultiWriter createFlushWriter(ColumnFamilyStore cfs,
+                                                    Memtable.FlushablePartitionSet<?> flushSet,
+                                                    LifecycleTransaction txn,
+                                                    Descriptor descriptor)
+        {
+            RegularAndStaticColumns columns = flushSet instanceof Memtable.TrieFlushablePartitionSet
+                                              ? flushSet.metadata().regularAndStaticColumns()
+                                              : flushSet.columns();
+            return Flushing.createFlushWriter(cfs, flushSet, txn, descriptor, columns);
         }
     }
 
