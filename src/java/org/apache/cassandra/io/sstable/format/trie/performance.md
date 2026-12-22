@@ -31,6 +31,9 @@ CREATE TABLE ... (userid bigint, picid bigint, commentid bigint, PRIMARY KEY (us
 WITH compression = {'enabled': false}
 ```
 
+With `extraColumns=N` the table has `N` more `bigint` columns, which the `INSERT` of a row writes together with
+`commentid` and with the same value, so that a row has `N + 1` cells with the row's timestamp.
+
 | benchmark | data | one operation |
 |---|---|---|
 | `ReadSmallPartitionsBench` | `count` partitions of one row | 1,000 reads, each of one partition, issued by 32 threads |
@@ -50,10 +53,14 @@ The methods of the first two say which key is read:
 
 Besides the JMH results, every trial prints to its standard error the time the writes took (`... done in`), the size of
 the memtable, the time of the flush (`Flushed in`), the number and total size of the sstables, and the size of each of
-their components in bytes (`Components:`).
+their components in bytes (`Components:`). For sstables of the trie format it also prints what the bytes of the data
+file are used for, in bytes per row (`Data file breakdown`). `TrieDataFileBreakdown` in the benchmarks' directory
+makes this list: it visits every node of the trie in the file and counts each byte once, as part of a path, of a node
+with content, or of the content itself, and what no node covers is the padding the writer left between pages.
 
 Not measured: compaction, reads that go to the disk (the data is small enough to stay cached), compressed tables,
-deletions, more than one sstable, and rows with many or large columns.
+deletions, reads of more than one sstable, rows with large columns, and how fast rows with more than one column are
+read (only their size is recorded).
 
 ## How to run
 
@@ -75,6 +82,21 @@ ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -
 
 On the machine of the recorded runs these take about 14, 52 and 13 minutes. Each run also writes its results to
 `build/test/jmh-result.json`, over those of the run before.
+
+The sizes and the data file breakdown are printed while a trial is set up, before anything is measured. The runs that
+are made only for them skip the warm-up and measure once (`-wi 0 -i 1`), and take about 5 minutes each:
+
+```bash
+ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -p count=4000000 -p rowsPerPartition=1,1000,4000,1000000 -p sstableFormat=trie -wi 0 -i 1 -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -p count=200000,1000000,2500000,8000000 -p rowsPerPartition=1 -p sstableFormat=trie -wi 0 -i 1 -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -p count=2000000 -p rowsPerPartition=1,1000 -p extraColumns=4 -p sstableFormat=big,bti,trie -wi 0 -i 1 -jvmArgsAppend '$TRIAL_JVM'"
+```
 
 What the options are for:
 
@@ -139,6 +161,111 @@ is the mean of the trials of that shape, with the range in brackets.
 Components smaller than 0.05 MiB are left out. The data file of `bti` is 11 bytes per partition larger than the one of
 `big` because the version of `bti` that is written by default (`cc`) stores the partition deletion time in 12 bytes
 instead of one.
+
+#### What the bytes of the data file are used for
+
+The `Data file breakdown` of `ReadAllBench` trials, in bytes per row. The files are the same as in the table above:
+their sizes agree to the byte.
+
+4,000,000 rows of one `bigint` column:
+
+| partitions × rows | 4,000,000 × 1 | 4,000 × 1,000 | 1,000 × 4,000 | 4 × 1,000,000 |
+|---|---|---|---|---|
+| partition key path | 20.60 | 0.02 | 0.01 | 0.00 |
+| partition marker | 3.00 | 0.00 | 0.00 | 0.00 |
+| clustering path | 6.74 | 6.15 | 5.54 | 4.54 |
+| row marker | 7.98 | 7.98 | 7.98 | 7.98 |
+| column path | 2.00 | 2.00 | 2.00 | 2.00 |
+| cell | 14.98 | 14.98 | 14.98 | 14.98 |
+| padding | 11.89 | 1.75 | 0.76 | 2.56 |
+| total | 67.18 | 32.89 | 31.27 | 32.06 |
+
+What the lines are made of:
+
+- Partition key path: the key of a partition takes 21 bytes of path, which are a separator, the 8 bytes of the token,
+  a separator, the 8 bytes of the key with one more for its run of zeros and one for its end, and a terminator. With
+  4,000,000 partitions 17.0 of them are not shared with another partition. The rest of the line is node codes (1.1),
+  pointers (1.9) and the bitmaps of bitmap nodes (0.5).
+- Partition marker: a node code, the length of the content, and the tag that is the content.
+- Clustering path: 5.7 transition bytes and a node code where the partition has one row. The rows of a wide partition
+  share all but the end of the path, and a row has 1.0 to 3.0 transition bytes, 2.0 bytes of pointers (the nodes
+  that list rows use two-byte pointers), 1.0 of node codes and up to 0.5 of bitmaps.
+- Row marker: a node code, the length of the content, a tag, the flag that says whether the row expires, and the
+  timestamp in 4.0 bytes.
+- Column path: the byte of the column and the code of the chain node that holds it.
+- Cell: a node code, a tag, a byte of flags, the timestamp in 4.0 bytes, and the 8 bytes of the value.
+- Padding: what the writer skips to start a page. It is not a cost per row, see below.
+
+Timestamps are written as differences from the smallest timestamp of the sstable, which is in its header, like in
+the other formats; local deletion times and TTLs, of which this data has none, are written in the same way. They take
+4 bytes here because the writes of a trial span less than a minute. By the sizes of the encoding, an sstable whose
+timestamps span more than 4.5 minutes needs 5 bytes for them, and 6 beyond 9.5 hours.
+
+The same row takes 25 bytes in the row formats, as measured, which by their serializers are: a byte of flags, the
+clustering in 9 bytes (the 8 of the value and a header byte), the size of the row and of the row before it in 2, the
+timestamp in 4, and for the cell a byte of flags and the 8 bytes of the value. The cell has no timestamp: one of its
+flags says that it is the row's. A partition adds its key with a length (10 bytes), its deletion time (1 byte, and
+12 in the version `cc` of `bti`) and a byte for its end, and has 15.1 bytes in the index and summary of `big` or 9.2
+in the index of `bti`. Side by side for the 1,000 × 4,000 shape, in bytes per row:
+
+| | big, bti | trie |
+|---|---|---|
+| value | 8 | 8 |
+| timestamp of the row | 4.0 | 4.0 |
+| timestamp of the cell | | 4.0 |
+| clustering | 9 | 5.5 |
+| the rest of the row (flags and sizes; node code, length, tag and flag) | 3 | 4 |
+| the rest of the cell (flags; column path, node code, tag and flags) | 1 | 5 |
+| padding | | 0.8 |
+| total | 25.0 | 31.3 |
+
+and for the 4,000,000 single-row partitions, in bytes per partition without the bloom filter:
+
+| | big | bti | trie |
+|---|---|---|---|
+| partition key | 10.0, and 15.1 in the index and summary | 10.0, and 9.2 in the index | 20.6 |
+| deletion time and end of the partition; partition marker | 2 | 13 | 3.0 |
+| row | 25.0 | 25.0 | 31.7 |
+| padding | | | 11.9 |
+| total | 52.1 | 57.2 | 67.2 |
+
+The padding depends on how the sizes of the branches of the trie relate to the page size. A branch that fits a page
+is kept inside one page, so where the branches of a level of the trie are between half a page and a page in size,
+each of them gets a page of its own. With 4,000,000 single-row partitions the 61 partitions that share the first two bytes of the token take about
+3.3 KiB together, and the file has 65,606 pages for the 65,536 such groups. Single-row partitions of one column, by
+their number:
+
+| partitions | data file, bytes per row | of which padding | padding, share of the file |
+|---|---|---|---|
+| 200,000 | 54.39 | 0.34 | 0.6% |
+| 1,000,000 | 56.27 | 1.31 | 2.3% |
+| 2,500,000 | 62.11 | 6.70 | 10.8% |
+| 4,000,000 | 67.18 | 11.89 | 17.7% |
+| 8,000,000 | 56.31 | 0.39 | 0.7% |
+
+A table with one column other than its key hides the cost of a cell, which is 9 bytes besides its value where the
+row formats spend one. With five `bigint` columns (`extraColumns=4`) and 2,000,000 rows:
+
+| partitions × rows | 2,000,000 × 1 | 2,000 × 1,000 |
+|---|---|---|
+| big, sstable without the bloom filter, bytes per row | 88.1 | 61.5 |
+| bti, the same | 92.4 | 61.2 |
+| trie, the same | 137.7 | 127.1 |
+| trie: partition key path | 21.42 | 0.02 |
+| trie: partition marker | 3.00 | 0.00 |
+| trie: clustering path | 6.47 | 6.09 |
+| trie: row marker | 7.96 | 7.98 |
+| trie: column path | 10.00 | 10.00 |
+| trie: cells | 74.79 | 74.89 |
+| trie: padding | 14.09 | 28.13 |
+| trie: data file | 137.72 | 127.11 |
+
+The five cells take 15 bytes each as before, and the node that lists them takes 10: its code, a byte for each column
+and a one-byte pointer for each but the first. The row formats write this row in 61 bytes: the 16 of a row with its
+clustering and timestamp, and 9 for each cell.
+
+In the 2,000 × 1,000 shape the 33 rows that share all but the last two bytes of the clustering take 3.2 KiB, which
+again gives them a page each.
 
 #### Reads of single-row partitions
 
@@ -258,3 +385,13 @@ partition's tail, the partition's deletion and the start of its row iteration.
 - The data file takes 31 to 33 bytes per row in wide partitions where the other formats take 25, and the sstable is
   25 to 31% larger. For single-row partitions the sstable is 17% larger than the one of `bti` and 28% larger than the
   one of `big`.
+- The difference in size is not in how timestamps are encoded, which is the same as in the other formats, but in
+  three things. Every cell has its own timestamp, where a cell of the row formats refers to the row's. Every row and
+  every cell has a few bytes that say what it is and how long: a node code, a tag, flags, and for the row a length.
+  And the writer pads pages. Against that, the clustering takes less, because rows share most of its path.
+- A cell costs 9 bytes besides its value, against one in the row formats, so the difference grows with the number
+  of columns: with five `bigint` columns a row of a wide partition takes 99 bytes before padding where the row formats
+  take 61.
+- Padding is between 0.6% and 22% of the data file in what was measured, and changes with the number and the size
+  of the partitions rather than with anything a user chooses. The cases with the most are those where the branches
+  of some level of the trie take most of a page each, and so get one each.

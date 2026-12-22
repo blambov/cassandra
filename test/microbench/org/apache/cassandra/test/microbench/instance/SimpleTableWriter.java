@@ -19,8 +19,11 @@
 package org.apache.cassandra.test.microbench.instance;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -36,7 +39,10 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.utils.FBUtilities;
 import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Param;
@@ -84,6 +90,11 @@ public abstract class SimpleTableWriter extends CQLTester
     @Param({"1", "1000"})
     int rowsPerPartition = 1;
 
+    /// The number of bigint columns that the table has besides `commentid`. Each is written with the value of that
+    /// one, by the same statement, so that all the cells of a row have the row's timestamp.
+    @Param({"0"})
+    int extraColumns = 0;
+
     int partitions;
 
     public void commonSetup() throws Throwable
@@ -106,8 +117,18 @@ public abstract class SimpleTableWriter extends CQLTester
         if (!memtableClass.isEmpty())
             memtableSetup = String.format(" AND memtable = '%s'", memtableClass);
         keyspace = createKeyspace("CREATE KEYSPACE %s with replication = { 'class' : 'SimpleStrategy', 'replication_factor' : 1 } and durable_writes = " + durableWrites);
+        StringBuilder extraDefinitions = new StringBuilder();
+        StringBuilder extraNames = new StringBuilder();
+        StringBuilder extraMarkers = new StringBuilder();
+        for (int i = 1; i <= extraColumns; ++i)
+        {
+            extraDefinitions.append("c").append(i).append(" bigint, ");
+            extraNames.append(",c").append(i);
+            extraMarkers.append(",?");
+        }
         table = createTable(keyspace,
-                            "CREATE TABLE %s ( userid bigint, picid bigint, commentid bigint, PRIMARY KEY(userid, picid)) with compression = {'enabled': false}" +
+                            "CREATE TABLE %s ( userid bigint, picid bigint, commentid bigint, " + extraDefinitions +
+                            "PRIMARY KEY(userid, picid)) with compression = {'enabled': false}" +
                             memtableSetup);
         execute("use " + keyspace + ";");
         if (useNet)
@@ -115,9 +136,9 @@ public abstract class SimpleTableWriter extends CQLTester
             CQLTester.requireNetwork();
             executeNet(getDefaultVersion(), "use " + keyspace + ";");
         }
-        writeStatement = "INSERT INTO " + table + "(userid,picid,commentid)VALUES(?,?,?)";
+        writeStatement = "INSERT INTO " + table + "(userid,picid,commentid" + extraNames + ")VALUES(?,?,?" + extraMarkers + ")";
         System.err.println(String.format("Prepared, batch %s threads %s flush %s", BATCH, threadCount, extraInfo()));
-        System.err.println(String.format("%s writes in %s partitions x %s rows", count, partitions, rowsPerPartition));
+        System.err.println(String.format("%s writes in %s partitions x %s rows, %s columns", count, partitions, rowsPerPartition, 1 + extraColumns));
         System.err.println("Disk access mode " + DatabaseDescriptor.getDiskAccessMode() +
                            " index " + DatabaseDescriptor.getIndexAccessMode() +
                            " sstable format " + DatabaseDescriptor.getSelectedSSTableFormat().name());
@@ -127,7 +148,50 @@ public abstract class SimpleTableWriter extends CQLTester
         cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.USER_FORCED);
     }
 
+    /// The key and the value of row `i`: its partition key, its clustering and the value of `commentid`.
     abstract Object[] writeArguments(long i);
+
+    /// What the write statement takes for row `i`: [#writeArguments], and the value again for each extra column.
+    Object[] writeValues(long i)
+    {
+        Object[] arguments = writeArguments(i);
+        if (extraColumns == 0)
+            return arguments;
+
+        Object[] values = Arrays.copyOf(arguments, arguments.length + extraColumns);
+        Arrays.fill(values, arguments.length, values.length, arguments[arguments.length - 1]);
+        return values;
+    }
+
+    /// The sizes in bytes of the components of the table's sstables, by component.
+    String componentSizes()
+    {
+        Map<String, Long> sizes = new TreeMap<>();
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+            for (Component component : sstable.components())
+                sizes.merge(component.name(), sstable.descriptor.fileFor(component).length(), Long::sum);
+        return sizes.toString();
+    }
+
+    /// Prints what the bytes of the data files of the table's sstables are used for, per row for the given number
+    /// of rows, if the sstables are of the trie format (see [TrieDataFileBreakdown]).
+    void printDataFileBreakdown(long rows)
+    {
+        try
+        {
+            TrieDataFileBreakdown breakdown = new TrieDataFileBreakdown();
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+                if (sstable instanceof TrieTableReader)
+                    breakdown.add(sstable.descriptor.fileFor(SSTableFormat.Components.DATA));
+            if (breakdown.files() > 0)
+                System.err.print(breakdown.report(rows));
+        }
+        catch (Exception e)
+        {
+            // The breakdown reads the files in its own way and may not know everything a newer format writes.
+            System.err.println("No data file breakdown: " + e);
+        }
+    }
 
     public void performWrite(long ofs, int count) throws Throwable
     {
@@ -150,7 +214,7 @@ public abstract class SimpleTableWriter extends CQLTester
     public void performWriteSerial(long ofs, int count) throws Throwable
     {
         for (long i = ofs; i < ofs + count; ++i)
-            execute(writeStatement, writeArguments(i));
+            execute(writeStatement, writeValues(i));
     }
 
     public void performWriteThreads(long ofs, int count) throws Throwable
@@ -163,7 +227,7 @@ public abstract class SimpleTableWriter extends CQLTester
                                                {
                                                    try
                                                    {
-                                                       execute(writeStatement, writeArguments(pos));
+                                                       execute(writeStatement, writeValues(pos));
                                                        return 1;
                                                    }
                                                    catch (Throwable throwable)
@@ -182,7 +246,7 @@ public abstract class SimpleTableWriter extends CQLTester
     public void performWriteSerialNet(long ofs, int count) throws Throwable
     {
         for (long i = ofs; i < ofs + count; ++i)
-            sessionNet().execute(writeStatement, writeArguments(i));
+            sessionNet().execute(writeStatement, writeValues(i));
     }
 
     public void performWriteThreadsNet(long ofs, int count) throws Throwable
@@ -195,7 +259,7 @@ public abstract class SimpleTableWriter extends CQLTester
                                                {
                                                    try
                                                    {
-                                                       sessionNet().execute(writeStatement, writeArguments(pos));
+                                                       sessionNet().execute(writeStatement, writeValues(pos));
                                                        return 1;
                                                    }
                                                    catch (Throwable throwable)

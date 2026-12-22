@@ -21,8 +21,6 @@ package org.apache.cassandra.test.microbench.instance;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -35,8 +33,6 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.memtable.Memtable;
-import org.apache.cassandra.io.sstable.Component;
-import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.FBUtilities;
 import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Param;
@@ -159,7 +155,10 @@ public abstract class ReadBenchBase extends SimpleTableWriter
                           cfs.metric.estimatedPartitionCount.getValue(),
                           cfs.metric.writeLatency.tableOrKeyspaceMetric().latency.getSnapshot().getMean());
         if (!cfs.getLiveSSTables().isEmpty())
+        {
             System.err.format("Components: %s\n", componentSizes());
+            printDataFileBreakdown(count);
+        }
         // Needed to stabilize sstable count for off-cache sized tests (e.g. count = 100_000_000)
         while (cfs.getLiveSSTables().size() >= 15)
         {
@@ -175,15 +174,6 @@ public abstract class ReadBenchBase extends SimpleTableWriter
 
 
     /// The total size of each kind of component of the live sstables, in bytes, by the name of the component.
-    private String componentSizes()
-    {
-        Map<String, Long> sizes = new TreeMap<>();
-        for (SSTableReader sstable : cfs.getLiveSSTables())
-            for (Component component : sstable.components())
-                sizes.merge(component.name(), sstable.descriptor.fileFor(component).length(), Long::sum);
-        return sizes.toString();
-    }
-
     long getDiffToNext()
     {
         return 1;
