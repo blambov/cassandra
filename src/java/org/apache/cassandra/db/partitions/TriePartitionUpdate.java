@@ -27,6 +27,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
+import javax.annotation.Nullable;
+
 import com.google.common.base.Predicates;
 import com.google.common.collect.Iterators;
 import com.google.common.primitives.Ints;
@@ -62,6 +64,7 @@ import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
+import org.apache.cassandra.db.tries.TransitionMap;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -86,6 +89,11 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
 
     final int dataSize;
 
+    /// The update whose trie this one's is a view of, if it is one, e.g. because it keys the columns by other indexes
+    /// (see [#withColumnIndexes]). That update's trie is the one that holds the data of this update.
+    @Nullable
+    private final TriePartitionUpdate viewOf;
+
     /**
      * Package-private constructor used by {@link TriePartitionUpdateSerializer} and {@link TrieBuilder}
      * to instantiate immutable trie partition update instances.
@@ -99,8 +107,22 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                         int dataSize,
                         DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
     {
+        this(metadata, key, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, trie, null);
+    }
+
+    private TriePartitionUpdate(TableMetadata metadata,
+                                DecoratedKey key,
+                                RegularAndStaticColumns columns,
+                                EncodingStats stats,
+                                int rowCountIncludingStatic,
+                                int tombstoneCount,
+                                int dataSize,
+                                DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                                @Nullable TriePartitionUpdate viewOf)
+    {
         super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, metadata);
         this.dataSize = dataSize;
+        this.viewOf = viewOf;
     }
 
     /// This is extremely inefficient and is to be used by tests only.
@@ -330,6 +352,10 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     @Override
     public long unsharedHeapSize()
     {
+        // A view holds on to the update whose trie it presents.
+        if (viewOf != null)
+            return viewOf.unsharedHeapSize();
+
         // A deserialized update walks the bytes it arrived in and deserializes its content afresh on every access,
         // so those bytes are all it holds on to.
         if (trie instanceof OnDiskDeletionAwareTrie)
@@ -467,7 +493,17 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                        rowCountIncludingStatic,
                                        tombstoneCount,
                                        dataSize,
-                                       trie);
+                                       trie,
+                                       viewOf);
+    }
+
+    /// Returns this update with its trie in memory, which is what the methods that modify an update in place need
+    /// ([#setCounterMarkValue]): the update itself if that is already the case, and a copy of it otherwise.
+    public TriePartitionUpdate inMemory()
+    {
+        if (trie instanceof InMemoryDeletionAwareTrie)
+            return this;
+        return new TriePartitionUpdate(metadata, partitionKey, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, copyToMemory(trie));
     }
 
     /// Copies the given trie, typically one read in place from its serialized form, into a new in-memory trie that
@@ -486,17 +522,32 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         return trie;
     }
 
-    /// Rebuild an update whose trie keys its columns by indices other than the ones `metadata` gives them, so that it
+    /// Present an update whose trie keys its columns by indices other than the ones `metadata` gives them, so that it
     /// keys them by those: one read from a node whose schema numbers the columns differently from this node's, or one
     /// built or read before a schema change that renumbered them, to merge into a memtable created after the change.
     /// `staticColumnIds` and `regularColumnIds` give the index the update's trie keys each of its columns by (see
     /// [TrieBackedRow#columnIds]). Columns `metadata` does not have are left out, and so is the data of a column
     /// dropped and added again that is not newer than the drop.
+    ///
+    /// If nothing has to be left out and the renumbering only moves columns to higher indexes, as it does when columns
+    /// have been added, the result is a view of the given update's trie that replaces the indexes as it is walked (see
+    /// [#withRemappedColumnIndexes]). Otherwise the update is rebuilt, in memory.
     public static TriePartitionUpdate withColumnIndexes(TriePartitionUpdate source,
                                                         TableMetadata metadata,
                                                         Object2IntHashMap<ColumnIdentifier> staticColumnIds,
                                                         Object2IntHashMap<ColumnIdentifier> regularColumnIds)
     {
+        // What replaces the column indexes of the rows of each kind, if they are ones that can be replaced in place.
+        RegularAndStaticColumns metadataColumns = metadata.regularAndStaticColumns();
+        TransitionMap staticRemapping = TrieBackedRow.columnIndexRemapping(source.columns().statics,
+                                                                           staticColumnIds,
+                                                                           TrieBackedRow.columnIdsMap(metadataColumns.statics));
+        TransitionMap regularRemapping = TrieBackedRow.columnIndexRemapping(source.columns().regulars,
+                                                                            regularColumnIds,
+                                                                            TrieBackedRow.columnIdsMap(metadataColumns.regulars));
+        if (staticRemapping != null && regularRemapping != null && !mayHaveDroppedData(source, metadata))
+            return withRemappedColumnIndexes(source, metadata, staticRemapping, regularRemapping);
+
         RegularAndStaticColumns.Builder columns = RegularAndStaticColumns.builder();
         for (ColumnMetadata column : source.columns())
         {
@@ -514,18 +565,61 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         ColumnFilter allColumns = ColumnFilter.all(metadata);
         for (Iterator<Row> it = source.rowsIncludingStatic(); it.hasNext();)
         {
+            // The rows of a kind whose indexes can be replaced in place do not need to be rebuilt before they are added.
             TrieBackedRow row = (TrieBackedRow) it.next();
             boolean isStatic = row.isStatic();
             Row local = TrieBackedRow.withColumnIndexes(metadata,
                                                         row.clustering(),
                                                         row.trie(),
                                                         source.columns().columns(isStatic),
-                                                        isStatic ? staticColumnIds : regularColumnIds)
+                                                        isStatic ? staticColumnIds : regularColumnIds,
+                                                        isStatic ? staticRemapping : regularRemapping)
                                      .filter(allColumns, metadata);
             if (local != null)
                 builder.add(local);
         }
         return builder.build();
+    }
+
+    /// Whether the update can have data of a column that `metadata` lists as dropped, some of which may have to be
+    /// left out.
+    private static boolean mayHaveDroppedData(TriePartitionUpdate update, TableMetadata metadata)
+    {
+        if (metadata.droppedColumns.isEmpty())
+            return false;
+        for (ColumnMetadata column : update.columns())
+            if (metadata.droppedColumns.containsKey(column.name.bytes))
+                return true;
+        return false;
+    }
+
+    /// The version of [#withColumnIndexes] that does not rebuild the update: the result's trie is a view of the given
+    /// update's, where the transitions that select the column of a row are replaced (see
+    /// [TrieBackedPartition#withRemappedColumnIndexes]), and everything else is as in the given update. The view shows
+    /// all the content of the source, thus this cannot be used if some of it has to be left out.
+    ///
+    /// @param staticRemapping what replaces the column indexes of the static row (see
+    ///                        [TrieBackedRow#columnIndexRemapping]). Being able to make this map means that
+    ///                        `metadata` has all the static columns of the update.
+    /// @param regularRemapping the same for the other rows and the regular columns
+    private static TriePartitionUpdate withRemappedColumnIndexes(TriePartitionUpdate source,
+                                                                 TableMetadata metadata,
+                                                                 TransitionMap staticRemapping,
+                                                                 TransitionMap regularRemapping)
+    {
+        RegularAndStaticColumns.Builder columns = RegularAndStaticColumns.builder();
+        for (ColumnMetadata column : source.columns())
+            columns.add(metadata.getColumn(column.name));
+
+        return new TriePartitionUpdate(metadata,
+                                       source.partitionKey(),
+                                       columns.build(),
+                                       source.stats(),
+                                       source.rowCountIncludingStatic,
+                                       source.tombstoneCount,
+                                       source.dataSize,
+                                       TrieBackedPartition.withRemappedColumnIndexes(source.trie, staticRemapping, regularRemapping),
+                                       source);
     }
 
     /// Returns true iff the given marker has a new row-level deletion on its right side.

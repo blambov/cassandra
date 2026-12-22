@@ -1219,6 +1219,29 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
                    row(2, null, null, 2, null, null, 7));
     }
 
+    /**
+     * As {@link #testReceiverHasAddedColumns}, for a counter update that reaches a leader that has added a column. The
+     * leader rewrites the update's counter cells in place, thus however its columns are given the leader's numbering,
+     * the update must end up in memory.
+     */
+    @Test
+    public void testCounterLeaderHasAddedColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k text, c int, cnt counter, PRIMARY KEY(k, c))");
+        byte[] bytes = serialize(counterUpdate());
+
+        alterTable("ALTER TABLE %s ADD a counter");
+
+        for (int i = 0; i < 2; ++i)
+        {
+            TriePartitionUpdate received = deserialize(bytes);
+            assertTrue(TriePartitionUpdate.asMergableTrieWithoutPartitionPrefix(received) instanceof InMemoryDeletionAwareTrie);
+            new CounterMutation(new Mutation(received), ConsistencyLevel.ONE).applyCounterMutation();
+        }
+
+        assertRows(execute("SELECT a, cnt FROM %s WHERE k = 'key0' AND c = 1"), row(null, 10L));
+    }
+
     /** As {@link #testReceiverHasAddedColumns}, with a column the receiver has dropped and the sender has not. */
     @Test
     public void testReceiverHasDroppedColumn() throws Throwable

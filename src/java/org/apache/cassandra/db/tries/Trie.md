@@ -391,6 +391,44 @@ descendants) at the expense of possibly adding one additional comparison in the 
 As above, when we know that the head element is not equal to the heap top (i.e. it's necessarily smaller) we can
 use its `advanceMultiple` safely.
 
+## Remapping transitions
+
+Some tries have a small index at a known place in their keys, e.g. the position of a column in the list of columns
+of its table, which rows use to key their cells. To use a trie made for one such list where another is expected, e.g.
+after the table has had a column added, these indexes have to be replaced. `remapTransitionsBelow` does this as a
+view of the trie, without rebuilding it. It takes a `TransitionMapSelector`, which identifies the nodes whose children
+are selected by the index (the "remapping roots") and gives the `TransitionMap` to apply below each of them, i.e. the
+transition to present in place of each of the transitions to its children. Everything else, including the branches
+below the children, is presented as it is in the source.
+
+The selector is given the content of a node and its encoded position. The position is there to make it possible to
+apply different maps to nodes that have the same content: e.g. the static row of a partition has its own list of
+columns, has the same content at its root as any other row, and is the only row whose key ends with a certain byte,
+which is the incoming transition of the position.
+
+A map must be strictly ascending. This preserves the order of the children, which lets the cursor
+(`GrowingRemappingCursor`) be a thin wrapper of its source's: it presents the positions that the source moves to,
+after replacing the transition of the ones at the depth just below the remapping root it is in, and it translates the
+requests to skip to such a position to the closest transition of the source. A strictly ascending map of the
+transitions from 0 on is also growing, i.e. never replaces a transition with a smaller one: it can make space between
+children, but cannot remove any. Currently one transition is replaced with one other; a growing map would let
+this be extended to indexes encoded in more than one byte by only ever adding levels to the paths.
+
+The cursor finds the remapping roots as it walks. This works because the children of a node can only be reached from
+the node itself (a skip descends at most one level, and `advanceMultiple` does not pass over content), and requires
+the content that identifies a remapping root to be presented before its children. That is the case for plain tries
+unless they are ordered and walked in reverse. In a range trie the two sides of a branch swap places when the
+direction changes, thus a remapping root must have a marker that the selector gives the map for on both sides. To
+avoid looking at all the content of the remapped branches, the selector is not applied below a remapping root, i.e.
+remapping roots cannot be nested; this also means that a tail taken below a remapped transition is the source's own.
+A tail taken at a remapping root is given the map to use, as its root has no incoming transition to select it by.
+
+For a deletion-aware trie the live trie and each deletion branch are remapped separately, with a selector for each
+kind, because they do not present the same nodes: a node can have only deletions below it, and the live content is
+not seen in a walk of a deletion branch. The two selectors must agree on the nodes that both have children for. The
+root of a deletion branch has no incoming transition either; the selector is given its content with the position
+of the node that the branch is attached to (and if that node is a remapping root of the live trie, its map is used).
+
 # Trie sets
 
 The simplest way to implement a set in the trie paradigm is to define

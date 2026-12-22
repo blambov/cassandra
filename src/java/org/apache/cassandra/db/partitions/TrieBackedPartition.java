@@ -52,6 +52,8 @@ import org.apache.cassandra.db.tries.InMemoryBaseTrie;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.InMemoryRangeTrie;
 import org.apache.cassandra.db.tries.RangeTrie;
+import org.apache.cassandra.db.tries.TransitionMap;
+import org.apache.cassandra.db.tries.TransitionMapSelector;
 import org.apache.cassandra.db.tries.TrieSet;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
@@ -188,6 +190,33 @@ public class TrieBackedPartition implements Partition
         return copyToHeap
                ? new WithCopyingToHeap(partitionKey, columnMetadata, encodingStats, rowCountIncludingStatic, tombstoneCount, trie, metadata, droppedColumnsSource)
                : new WithDroppedColumnsSource(partitionKey, columnMetadata, encodingStats, rowCountIncludingStatic, tombstoneCount, trie, metadata, droppedColumnsSource);
+    }
+
+    /// The last byte of the key of the static row. The keys of the other rows do not end with it.
+    private static final int STATIC_ROW_KEY_END = ClusteringPrefix.Kind.STATIC_CLUSTERING.asByteComparableValue(BYTE_COMPARABLE_VERSION);
+
+    /// Returns a view of the given partition trie where the indexes that its rows key their columns by are replaced as
+    /// given by the maps for the two kinds of rows, which are numbered separately. The maps are ones made by
+    /// [TrieBackedRow#columnIndexRemapping] and must not be null.
+    ///
+    /// The static row has the same content at its root as any other row, and is told from the others by its key,
+    /// which is the only one that ends with [ByteSource#EXCLUDED].
+    public static DeletionAwareTrie<Object, TrieTombstoneMarker> withRemappedColumnIndexes(DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                                                                                           TransitionMap staticRemapping,
+                                                                                           TransitionMap regularRemapping)
+    {
+        if (staticRemapping.isIdentity() && regularRemapping.isIdentity())
+            return trie;
+        // A map that changes nothing is still given for the rows it applies to: this stops the walk from looking for
+        // other rows among the content of the row.
+        return trie.remapTransitionsBelow(
+            (content, position) -> TrieBackedRow.isRowRoot(content) ? rowRemapping(position, staticRemapping, regularRemapping) : null,
+            (marker, position) -> TrieBackedRow.isRowRootMarker(marker) ? rowRemapping(position, staticRemapping, regularRemapping) : null);
+    }
+
+    private static TransitionMap rowRemapping(long rowRootPosition, TransitionMap staticRemapping, TransitionMap regularRemapping)
+    {
+        return TransitionMapSelector.incomingTransition(rowRootPosition) == STATIC_ROW_KEY_END ? staticRemapping : regularRemapping;
     }
 
     /// Identifies the root of a row in a partition trie: the row's liveness info, or for a row that only has

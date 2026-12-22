@@ -297,8 +297,10 @@ public class TrieMemtable extends AbstractShardedMemtable
     /// the metadata the memtable was created with, which its contents are read and flushed with, and not that of the
     /// table's current metadata, which can be newer until a schema change that renumbers the columns has switched the
     /// memtable. An update's trie keys each column by its index among the columns of the metadata it was built or read
-    /// with, and a schema change since then can number them differently; the update is then rebuilt with this
-    /// memtable's numbering, which leaves out the columns dropped since. Done before the shard takes its lock.
+    /// with, and a schema change since then can number them differently; the update is then presented with this
+    /// memtable's numbering (see [TriePartitionUpdate#withColumnIndexes]). If the change has only added columns, this
+    /// is a view of the update's trie that replaces the column indexes as the shard walks it to merge it. Otherwise
+    /// the update is rebuilt, which leaves out the columns dropped since, before the shard takes its lock.
     ///
     /// An update that is not a trie update has no trie yet. If it has this memtable's column lists it is returned as
     /// it is, to be merged through its trie view ([PartitionUpdateTrieView]); otherwise it is converted first.

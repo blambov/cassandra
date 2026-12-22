@@ -213,6 +213,40 @@ public interface RangeTrie<S extends RangeState<S>> extends BaseTrie<S, RangeCur
         return dir -> new ContentMappingCursor.Range<>(mapper, cursor(dir));
     }
 
+    /// Returns a view of this trie where the transitions that lead to the children of some of its nodes are replaced
+    /// by others. The nodes in question, the "remapping roots", are the ones that have a boundary for which the given
+    /// selector returns a map, which it decides by the boundary and its position, and `map.get(t)` is the transition
+    /// that is presented in place of `t` for the children of that node. The ranges of the trie are otherwise
+    /// unchanged. See [Trie#remapTransitionsBelow(TransitionMapSelector)] for what a map can do.
+    ///
+    /// A node of a range trie can have a boundary on either side of its branch, and which of the two a walk sees before
+    /// the node's children depends on its direction. A remapping root must have a boundary that the selector gives
+    /// the map for on both sides, i.e. the selector should look for markers that are placed both before and after
+    /// the branch they mark, such as the ones made by two calls of [#point].
+    ///
+    /// Remapping roots cannot be nested: the selector is not applied to the content below a remapping root.
+    ///
+    /// The view is live, i.e. any write to the source will be reflected in it.
+    ///
+    /// @param selector gives the map for the transitions below the nodes where they are to be remapped, and null for
+    ///                 all other nodes
+    default RangeTrie<S> remapTransitionsBelow(TransitionMapSelector<? super S> selector)
+    {
+        return dir -> new GrowingRemappingCursor.Range<>(cursor(dir), selector);
+    }
+
+    /// A version of [#remapTransitionsBelow(TransitionMapSelector)] where the remapping roots are identified by their
+    /// boundaries alone, and one map is applied below all of them.
+    ///
+    /// @param remappingRoot predicate that identifies the nodes below which transitions are remapped by the
+    ///                      boundaries they have
+    /// @param map the transition to present for each transition below these nodes
+    default RangeTrie<S> remapTransitionsBelow(Predicate<? super S> remappingRoot, TransitionMap map)
+    {
+        Preconditions.checkNotNull(map);
+        return remapTransitionsBelow((state, position) -> remappingRoot.test(state) ? map : null);
+    }
+
     // The methods below form the non-public implementation, whose visibility is restricted to package-level.
     // The warning suppression below is necessary because we cannot limit the visibility of an interface method.
     // We need an interface to be able to implement trie methods by lambdas, which is heavily used above.
