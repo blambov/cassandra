@@ -166,19 +166,15 @@ public abstract class PrefixTailTestBase<T extends InMemoryBaseTrie<Object, ?, ?
         for (Direction td : Direction.values())
         {
             long count = 0;
-            try (var entries = trie.tailTries(td, Tail.class))
+            for (var en : trie.tailTries(td, Tail.class))
             {
-                while (entries.hasNext())
-                {
-                    var en = entries.next();
-                    System.out.println(en.getKey().byteComparableAsString(VERSION));
-                    Q tail = en.getValue();
-                    Tail t = data.get(en.getKey());
-                    assertNotNull(t);
-                    assertEquals(t, getRootContent(tail));
-                    checkContent(processContent(tail), t.data);
-                    ++count;
-                }
+                System.out.println(en.getKey().byteComparableAsString(VERSION));
+                Q tail = en.getValue();
+                Tail t = data.get(en.getKey());
+                assertNotNull(t);
+                assertEquals(t, getRootContent(tail));
+                checkContent(processContent(tail), t.data);
+                ++count;
             }
             assertEquals(COUNT_HEAD, count);
         }
@@ -393,18 +389,14 @@ public abstract class PrefixTailTestBase<T extends InMemoryBaseTrie<Object, ?, ?
 
         // Test tail iteration for metadata
         long count = 0;
-        try (var entries = cast(trie).tailTries(Direction.FORWARD, Integer.class))
+        for (var en : cast(trie).tailTries(Direction.FORWARD, Integer.class))
         {
-            while (entries.hasNext())
-            {
-                var en = entries.next();
-                System.out.println(en.getKey().byteComparableAsString(VERSION));
-                Q tt = en.getValue();
-                assertNotNull(tt);
-                assertEquals(COUNT_HEAD, ((Integer) getRootContent(tail)).intValue());
-                checkContent(processContent(tt), content);
-                ++count;
-            }
+            System.out.println(en.getKey().byteComparableAsString(VERSION));
+            Q tt = en.getValue();
+            assertNotNull(tt);
+            assertEquals(COUNT_HEAD, ((Integer) getRootContent(tail)).intValue());
+            checkContent(processContent(tt), content);
+            ++count;
         }
         assertEquals(1, count);
     }

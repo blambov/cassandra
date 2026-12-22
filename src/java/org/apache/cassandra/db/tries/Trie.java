@@ -28,7 +28,6 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
@@ -329,9 +328,9 @@ public interface Trie<T> extends BaseTrie<T, Cursor<T>, Trie<T>>, BasicTrie<T>
     }
 
     @Override
-    default CloseableIterator<Map.Entry<ByteComparable.Preencoded, Trie<T>>> tailTries(Direction direction, Predicate<? super T> predicate)
+    default Iterable<Map.Entry<ByteComparable.Preencoded, Trie<T>>> tailTries(Direction direction, Predicate<? super T> predicate)
     {
-        return new TrieTailsIterator.AsEntries<>(cursor(direction), predicate);
+        return () -> new TrieTailsIterator.AsEntries<>(cursor(direction), predicate);
     }
 
     /// Returns a view of this trie where all content is processed through the given mapping function.

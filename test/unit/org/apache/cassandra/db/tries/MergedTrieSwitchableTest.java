@@ -201,17 +201,15 @@ public class MergedTrieSwitchableTest extends DeletionAwareTestBase
                                         int switchAfter,
                                         List<String> keys)
     {
+        var iterator = new TrieTailsIterator.AsEntriesDeletionAware<>(source.cursor(direction), x -> true, true);
         List<Boolean> result = new ArrayList<>();
-        try (var iterator = new TrieTailsIterator.AsEntriesDeletionAware<>(source.cursor(direction), x -> true, true))
+        while (iterator.hasNext())
         {
-            while (iterator.hasNext())
-            {
-                var entry = iterator.next();
-                keys.add(TrieUtil.asString(entry.getKey()));
-                result.add(entry.getValue() != null && !DataPoint.deletionOnlyList(entry.getValue()).isEmpty());
-                if (result.size() - 1 == switchAfter)
-                    iterator.stopIssuingDeletions(x -> false);
-            }
+            var entry = iterator.next();
+            keys.add(TrieUtil.asString(entry.getKey()));
+            result.add(entry.getValue() != null && !DataPoint.deletionOnlyList(entry.getValue()).isEmpty());
+            if (result.size() - 1 == switchAfter)
+                iterator.stopIssuingDeletions(x -> false);
         }
         return result;
     }

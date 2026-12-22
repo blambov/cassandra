@@ -93,7 +93,6 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
-import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -408,14 +407,11 @@ public class TrieMemtable extends AbstractShardedMemtable
     /// complex column.
     private static boolean holdsDataOf(TriePartitionUpdate update, ColumnMetadata column)
     {
-        try (CloseableIterator<Row> rows = update.rowsIncludingStatic())
+        for (Iterator<Row> rows = update.rowsIncludingStatic(); rows.hasNext();)
         {
-            while (rows.hasNext())
-            {
-                Row row = rows.next();
-                if (row.isStatic() == column.isStatic() && row.getColumnData(column) != null)
-                    return true;
-            }
+            Row row = rows.next();
+            if (row.isStatic() == column.isStatic() && row.getColumnData(column) != null)
+                return true;
         }
         return false;
     }
@@ -462,19 +458,17 @@ public class TrieMemtable extends AbstractShardedMemtable
     {
         long rowCount = 0;
         TriePartitionUpdater.DataSizeWalker totalSize = new TriePartitionUpdater.DataSizeWalker();
-        try (OpOrder.Group protectData = readOrdering().start();
-             CloseableIterator<Map.Entry<ByteComparable.Preencoded, DeletionAwareTrie<Object, TrieTombstoneMarker>>> partitions =
-                 mergedTrie.tailTries(Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY))
+        try (OpOrder.Group protectData = readOrdering().start())
         {
+            Iterator<Map.Entry<ByteComparable.Preencoded, DeletionAwareTrie<Object, TrieTombstoneMarker>>> partitions =
+                mergedTrie.tailTries(Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY).iterator();
             while (rowCount < MemtableAverageRowSize.MAX_ROWS && partitions.hasNext())
             {
-                try (RowBranches rows = new RowBranches(partitions.next().getValue()))
+                RowBranches rows = new RowBranches(partitions.next().getValue());
+                while (rowCount < MemtableAverageRowSize.MAX_ROWS && rows.hasNext())
                 {
-                    while (rowCount < MemtableAverageRowSize.MAX_ROWS && rows.hasNext())
-                    {
-                        rowCount++;
-                        rows.next().process(Direction.FORWARD, totalSize);
-                    }
+                    rowCount++;
+                    rows.next().process(Direction.FORWARD, totalSize);
                 }
             }
             return new MemtableAverageRowSize(rowCount > 0 ? totalSize.dataSize() / rowCount : 0, operationCount());
@@ -1118,7 +1112,7 @@ public class TrieMemtable extends AbstractShardedMemtable
     implements Memtable.MemtableUnfilteredPartitionIterator
     {
         private final TableMetadata metadata;
-        private final CloseableIterator<TrieBackedPartition> iter;
+        private final Iterator<TrieBackedPartition> iter;
         private final ColumnFilter columnFilter;
         private final DataRange dataRange;
         private final long minLocalDeletionTime;
@@ -1160,12 +1154,6 @@ public class TrieMemtable extends AbstractShardedMemtable
             ClusteringIndexFilter filter = dataRange.clusteringIndexFilter(key);
 
             return filter.getUnfilteredRowIterator(columnFilter, partition);
-        }
-
-        @Override
-        public void close()
-        {
-            iter.close();
         }
     }
 

@@ -412,16 +412,13 @@ public class OnDiskDeletionAwareTrieTest
     private static List<String> mergedTails(DeletionAwareTrie<LivePoint, DeletionMarker> trie, Direction direction)
     {
         List<String> tails = new ArrayList<>();
-        try (var entries = trie.mergedTrieSwitchable((live, deletion) -> live != null ? live + "|" + deletion : null)
-                               .tailTries(direction, x -> true))
+        for (Map.Entry<ByteComparable.Preencoded, Trie<String>> entry :
+             trie.mergedTrieSwitchable((live, deletion) -> live != null ? live + "|" + deletion : null)
+                 .tailTries(direction, x -> true))
         {
-            while (entries.hasNext())
-            {
-                Map.Entry<ByteComparable.Preencoded, Trie<String>> entry = entries.next();
-                List<String> values = new ArrayList<>();
-                entry.getValue().values(direction).forEach(values::add);
-                tails.add(entry.getKey().byteComparableAsString(VERSION) + " -> " + values);
-            }
+            List<String> values = new ArrayList<>();
+            entry.getValue().values(direction).forEach(values::add);
+            tails.add(entry.getKey().byteComparableAsString(VERSION) + " -> " + values);
         }
         return tails;
     }
@@ -1059,12 +1056,8 @@ public class OnDiskDeletionAwareTrieTest
                 reads.put("forEachEntry " + direction, () -> read.forEachEntry(direction, (k, v) -> {}));
                 reads.put("mergedTrie values " + direction, () -> mergedValues(read, direction));
                 reads.put("deletionOnlyTrie values " + direction, () -> read.deletionOnlyTrie().values(direction).forEach(v -> {}));
-                reads.put("tailTries " + direction, () -> {
-                    try (var tails = read.tailTries(direction, v -> true))
-                    {
-                        tails.forEachRemaining(e -> mergedValues(e.getValue(), direction));
-                    }
-                });
+                reads.put("tailTries " + direction, () -> read.tailTries(direction, v -> true)
+                                                              .forEach(e -> mergedValues(e.getValue(), direction)));
                 reads.put("mergeWith values " + direction,
                           () -> mergedValues(read.mergeWith(source, DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, false),
                                              direction));

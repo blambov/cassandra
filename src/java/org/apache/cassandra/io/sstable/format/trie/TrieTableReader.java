@@ -326,7 +326,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
                               right.isMinimum() ? null : right.asComparableBound(!bounds.inclusiveRight()));
     }
 
-    /// The partitions in the given bounds (see [#subtrie]), in order. The iterator must be closed.
+    /// The partitions in the given bounds (see [#subtrie]), in order. The iterator must be closed if it is not
+    /// exhausted.
     PartitionIterator partitions(AbstractBounds<PartitionPosition> bounds)
     {
         DeletionAwareTrie<Object, TrieTombstoneMarker> subtrie = subtrie(bounds);
@@ -343,9 +344,17 @@ public class TrieTableReader extends SSTableReaderWithFilter
             inclusive = true;
         }
 
-        try (KeyIterator keys = new KeyIterator(trie().subtrie(position.isMinimum() ? null : position.asComparableBound(inclusive), null)))
+        try
         {
-            return keys.hasNext() ? keys.next() : null;
+            KeyIterator keys = new KeyIterator(trie().subtrie(position.isMinimum() ? null : position.asComparableBound(inclusive), null));
+            try
+            {
+                return keys.hasNext() ? keys.next() : null;
+            }
+            finally
+            {
+                keys.close();
+            }
         }
         catch (UncheckedIOException e)
         {

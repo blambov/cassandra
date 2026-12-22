@@ -18,6 +18,7 @@
 package org.apache.cassandra.db.tries;
 
 import java.util.AbstractMap;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.function.BiFunction;
@@ -25,18 +26,13 @@ import java.util.function.Predicate;
 
 import com.google.common.base.Predicates;
 
-import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// Iterator of trie entries that constructs tail tries for the content-bearing branches that satisfy the given predicate
 /// and skips over the returned branches. When a branch that satisfies the predicate is found, the iterator calls
 /// [#getContent] which in turn refers to a trie-specific flavour of `mapContent`; if the latter returns null, the null
 /// will not be returned by the iterator, but the branch will still be skipped.
-///
-/// The iterator holds the cursor it walks the trie with, and must be closed to release it, whether or not it has been
-/// run to its end: a cursor over a trie that is read from a file holds a buffer until it is closed. The tail tries
-/// that the iterator has handed out remain usable after it is closed (see [Cursor#close]).
-public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TriePathReconstructor implements CloseableIterator<V>
+public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TriePathReconstructor implements Iterator<V>
 {
     final C cursor;
     private final Predicate<? super T> predicate;
@@ -99,6 +95,7 @@ public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TrieP
     {
         gotNext = true;
         next = null;
+        cursor.close();     // exhausted; a file-backed cursor holds a buffer until closed
         return false;
     }
 
@@ -112,8 +109,9 @@ public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TrieP
         return v;
     }
 
-    /// Releases the cursor that the iterator holds. The tail tries handed out before this remain usable.
-    @Override
+    /// Releases what the iterator holds, for when it is abandoned before it is exhausted: an iterator over a
+    /// file-backed trie holds a buffer until its cursor is closed. The tail tries handed out before this remain usable
+    /// (see [Cursor#close]). An exhausted iterator has already released everything, and closing it does nothing.
     public void close()
     {
         cursor.close();

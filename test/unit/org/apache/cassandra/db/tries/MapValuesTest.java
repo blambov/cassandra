@@ -216,17 +216,14 @@ public class MapValuesTest
         }
 
 
-        try (var tails = mappedTrie.tailTries(Direction.FORWARD, clazz != null ? clazz::isInstance : Predicates.alwaysTrue()))
-        {
-            assertEquals(tailFilteredMap.values()
-                                        .stream()
-                                        .map(mapper)
-                                        .filter(Predicates.notNull())
-                                        .collect(Collectors.toList()),
-                         Streams.stream(tails)
-                                .map(t -> t.getValue().get(ByteComparable.EMPTY))
-                                .collect(Collectors.toList()));
-        }
+        assertEquals(tailFilteredMap.values()
+                                    .stream()
+                                    .map(mapper)
+                                    .filter(Predicates.notNull())
+                                    .collect(Collectors.toList()),
+                     Streams.stream(mappedTrie.tailTries(Direction.FORWARD, clazz != null ? clazz::isInstance : Predicates.alwaysTrue()))
+                            .map(t -> t.getValue().get(ByteComparable.EMPTY))
+                            .collect(Collectors.toList()));
         // We can't do reverse iteration because the content in an ordered trie is presented on the return path where
         // we can't take a tail trie.
     }

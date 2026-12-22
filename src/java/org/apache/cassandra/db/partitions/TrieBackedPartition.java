@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db.partitions;
 
+import java.util.Iterator;
 import java.util.NavigableSet;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
@@ -55,7 +56,6 @@ import org.apache.cassandra.db.tries.TrieSet;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.memory.HeapCloner;
@@ -216,7 +216,7 @@ public class TrieBackedPartition implements Partition
         }
     }
 
-    private CloseableIterator<Row> rowIterator(DeletionAwareTrie<Object, TrieTombstoneMarker> trie, Direction direction)
+    private Iterator<Row> rowIterator(DeletionAwareTrie<Object, TrieTombstoneMarker> trie, Direction direction)
     {
         return new RowIterator(trie, direction);
     }
@@ -419,13 +419,13 @@ public class TrieBackedPartition implements Partition
     }
 
     @Override
-    public CloseableIterator<Row> rowIterator()
+    public Iterator<Row> rowIterator()
     {
         return rowIterator(nonStaticSubtrie(), Direction.FORWARD);
     }
 
-    /// Iterator over all rows of the partition including the static one. It must be closed.
-    public CloseableIterator<Row> rowsIncludingStatic()
+    /// Iterator over all rows of the partition including the static one.
+    public Iterator<Row> rowsIncludingStatic()
     {
         return rowIterator(trie, Direction.FORWARD);
     }
@@ -433,10 +433,8 @@ public class TrieBackedPartition implements Partition
     @Override
     public Row lastRow()
     {
-        try (CloseableIterator<Row> reverseIterator = rowIterator(nonStaticSubtrie(), Direction.REVERSE))
-        {
-            return reverseIterator.hasNext() ? reverseIterator.next() : null;
-        }
+        Iterator<Row> reverseIterator = rowIterator(nonStaticSubtrie(), Direction.REVERSE);
+        return reverseIterator.hasNext() ? reverseIterator.next() : null;
     }
 
     @Override
@@ -590,6 +588,14 @@ public class TrieBackedPartition implements Partition
         public Row staticRow()
         {
             return staticRow;
+        }
+
+        @Override
+        public void close()
+        {
+            // Only matters when the iterator is abandoned before it is exhausted, over a trie that is read from a
+            // file: its cursor holds a buffer until it is closed.
+            super.close();
         }
 
         @Override

@@ -355,25 +355,21 @@ public class DeletionAwareTailTrieTest
     private void testTailTries(Direction direction, boolean includeCoveringDeletions, TailExpectations... tails)
     {
         int idx = direction.select(0, tails.length - 1);
-        try (var tailEntries = trieUnderTest().tailTries(direction, Predicates.alwaysTrue(), includeCoveringDeletions))
+        for (var tailEntry : trieUnderTest().tailTries(direction, Predicates.alwaysTrue(), includeCoveringDeletions))
         {
-            while (tailEntries.hasNext())
-            {
-                var tailEntry = tailEntries.next();
-                var tail = tails[idx];
-                System.out.println("Trie at " + tailEntry.getKey().byteComparableAsString(VERSION));
-                System.out.println(tailEntry.getValue().dump());
-                // Check the key
-                assertEquals(0, ByteComparable.compare(tail.key, tailEntry.getKey(), VERSION));
+            var tail = tails[idx];
+            System.out.println("Trie at " + tailEntry.getKey().byteComparableAsString(VERSION));
+            System.out.println(tailEntry.getValue().dump());
+            // Check the key
+            assertEquals(0, ByteComparable.compare(tail.key, tailEntry.getKey(), VERSION));
 
-                // Verify the content of the tail includes all data.
-                var list = collectEntriesAsList(tailEntry.getValue(), direction);
-                var expected = direction.isForward() ? Arrays.asList(tail.forwardExpectations)
-                                                     : makeReversedExpectations(tail.reverseExpectations);
+            // Verify the content of the tail includes all data.
+            var list = collectEntriesAsList(tailEntry.getValue(), direction);
+            var expected = direction.isForward() ? Arrays.asList(tail.forwardExpectations)
+                                                 : makeReversedExpectations(tail.reverseExpectations);
 
-                assertEquals(expected, list);
-                idx += direction.increase;
-            }
+            assertEquals(expected, list);
+            idx += direction.increase;
         }
     }
 
@@ -502,14 +498,10 @@ public class DeletionAwareTailTrieTest
 
         // Iterate with includeCoveringDeletions=true
         List<ByteComparable> keys = new ArrayList<>();
-        try (var entries = trie.tailTries(Direction.FORWARD, v -> v instanceof String, true))
+        for (var entry : trie.tailTries(Direction.FORWARD, v -> v instanceof String, true))
         {
-            while (entries.hasNext())
-            {
-                var entry = entries.next();
-                keys.add(entry.getKey());
-                assertNotNull("Tail trie should not be null", entry.getValue());
-            }
+            keys.add(entry.getKey());
+            assertNotNull("Tail trie should not be null", entry.getValue());
         }
         
         assertTrue("Should have found some tail tries", keys.size() > 0);
@@ -525,14 +517,10 @@ public class DeletionAwareTailTrieTest
 
         // Iterate with includeCoveringDeletions=false
         List<ByteComparable> keys = new ArrayList<>();
-        try (var entries = trie.tailTries(Direction.FORWARD, v -> v instanceof String, false))
+        for (var entry : trie.tailTries(Direction.FORWARD, v -> v instanceof String, false))
         {
-            while (entries.hasNext())
-            {
-                var entry = entries.next();
-                keys.add(entry.getKey());
-                assertNotNull("Tail trie should not be null", entry.getValue());
-            }
+            keys.add(entry.getKey());
+            assertNotNull("Tail trie should not be null", entry.getValue());
         }
         
         assertTrue("Should have found some tail tries", keys.size() > 0);

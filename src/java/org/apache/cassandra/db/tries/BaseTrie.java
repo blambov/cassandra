@@ -27,7 +27,6 @@ import java.util.function.Predicate;
 import com.google.common.base.Predicates;
 
 import org.agrona.DirectBuffer;
-import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// Base trie interface, providing various transformations of the trie, conversion
@@ -307,14 +306,14 @@ public interface BaseTrie<T, C extends Cursor<T>, Q extends BaseTrie<T, C, Q>> e
     /// has no way of presenting such content.)
     Q tailTrie(ByteComparable prefix);
 
-    /// Returns an iterator over all tail tries constructed at the points that contain content of the given type,
-    /// with the paths to them. The iterator must be closed.
-    default CloseableIterator<Map.Entry<ByteComparable.Preencoded, Q>> tailTries(Direction direction, Class<? extends T> clazz)
+    /// Returns an entry set containing all tail tree constructed at the points that contain content of
+    /// the given type.
+    default Iterable<Map.Entry<ByteComparable.Preencoded, Q>> tailTries(Direction direction, Class<? extends T> clazz)
     {
         return tailTries(direction, clazz::isInstance);
     }
 
-    /// Returns an iterator over all tail tries constructed at the points that contain content passing the given
-    /// predicate, with the paths to them. The iterator must be closed.
-    CloseableIterator<Map.Entry<ByteComparable.Preencoded, Q>> tailTries(Direction direction, Predicate<? super T> predicate);
+    /// Returns an entry set containing all tail tree constructed at the points that contain content passing
+    /// the given predicate.
+    Iterable<Map.Entry<ByteComparable.Preencoded, Q>> tailTries(Direction direction, Predicate<? super T> predicate);
 }

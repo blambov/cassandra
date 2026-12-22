@@ -447,12 +447,8 @@ public class OnDiskTrieTest
                 reads.put("forEachValue " + direction, () -> trie.forEachValue(direction, v -> {}));
                 reads.put("forEachEntry " + direction, () -> trie.forEachEntry(direction, (k, v) -> {}));
                 reads.put("forEachEntrySkippingBranches " + direction, () -> trie.forEachEntrySkippingBranches(direction, (k, v) -> {}));
-                reads.put("tailTries " + direction, () -> {
-                    try (var tails = trie.tailTries(direction, v -> v.length() == 2))
-                    {
-                        tails.forEachRemaining(e -> e.getValue().values(direction).forEach(v -> {}));
-                    }
-                });
+                reads.put("tailTries " + direction, () -> trie.tailTries(direction, v -> v.length() == 2)
+                                                              .forEach(e -> e.getValue().values(direction).forEach(v -> {})));
                 reads.put("subtrie values " + direction, () -> trie.subtrie(a, b).values(direction).forEach(v -> {}));
                 reads.put("tailTrie values " + direction, () -> trie.tailTrie(a).values(direction).forEach(v -> {}));
                 reads.put("mergeWith values " + direction, () -> trie.mergeWith(source, (x, y) -> x).values(direction).forEach(v -> {}));
