@@ -224,6 +224,12 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     }
 
     @Override
+    public boolean supportsTrieCompaction()
+    {
+        return false;
+    }
+
+    @Override
     public boolean supportsStreaming()
     {
         return true;

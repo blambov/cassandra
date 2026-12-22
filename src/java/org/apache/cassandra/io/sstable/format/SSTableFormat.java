@@ -112,6 +112,14 @@ public interface SSTableFormat<R extends SSTableReader, W extends SSTableWriter>
     boolean supportsCursorCompaction();
 
     /**
+     * Whether the sstables of this format can be the sources and the results of a compaction that is done with
+     * tries: its readers give the content of an sstable as a trie ({@link PartitionTrieSource}), and its writers take
+     * partitions as tries ({@link SSTableWriter#append(org.apache.cassandra.db.partitions.PartitionTrieSections, java.util.function.Predicate)}).
+     * A compaction is done this way only if this is so for the format of all of its sources and of what it writes.
+     */
+    boolean supportsTrieCompaction();
+
+    /**
      * Whether the sstables of this format can be streamed. What is sent of an sstable is sections of its data file,
      * or all of its components, for the receiver to read as a sequence of partitions and rows.
      */

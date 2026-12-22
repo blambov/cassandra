@@ -68,6 +68,7 @@ import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.SSTableReadsListener.SelectionReason;
 import org.apache.cassandra.io.sstable.SSTableReadsListener.SkippingReason;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.PartitionTrieSource;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileDataInput;
@@ -108,7 +109,7 @@ import static org.apache.cassandra.io.sstable.format.SSTableReader.Operator.GT;
 /// precedes the key, taken from where the key's token lies between the first and the last. This serves the size
 /// estimates that are made from positions. Everything that would read the data file at a position as a sequence of
 /// rows is refused.
-public class TrieTableReader extends SSTableReaderWithFilter
+public class TrieTableReader extends SSTableReaderWithFilter implements PartitionTrieSource
 {
     /// The content of the data file. Null if the reader is opened without a serialization header, as offline tools
     /// can do, in which case the content cannot be read.
@@ -324,6 +325,27 @@ public class TrieTableReader extends SSTableReaderWithFilter
 
         return trie().subtrie(left.isMinimum() ? null : left.asComparableBound(inclusiveLeft),
                               right.isMinimum() ? null : right.asComparableBound(!bounds.inclusiveRight()));
+    }
+
+    /// The partitions in the given range of tokens as a trie, for the operations that work with tries. Applies a
+    /// moved start.
+    @Override
+    public DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie(Range<Token> range)
+    {
+        if (range == null)
+        {
+            PartitionPosition minimum = getPartitioner().getMinimumToken().minKeyBound();
+            return subtrie(new Bounds<>(minimum, minimum));
+        }
+
+        assert !range.isTrulyWrapAround() : "Wrapping range " + range;
+        return subtrie(Range.makeRowRange(range));
+    }
+
+    @Override
+    public long estimatedDataBefore(PartitionPosition position)
+    {
+        return approximatePosition(position);
     }
 
     /// The partitions in the given bounds (see [#subtrie]), in order. The iterator must be closed if it is not

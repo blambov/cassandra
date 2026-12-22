@@ -903,7 +903,10 @@ public class TrieBackedRow extends AbstractRow
         return deleteData(marker, existing);
     }
 
-    private static Object deleteData(TrieTombstoneMarker marker, Object existing)
+    /// Applies a deletion to the content of a row that it covers: the liveness of the row, the marker of a complex
+    /// column or a cell. Returns what is left of the content: [LivenessInfo#EMPTY] for a deleted liveness, as that is
+    /// also what marks the row, and null for a deleted cell.
+    public static Object deleteData(TrieTombstoneMarker marker, Object existing)
     {
         DeletionTime deletion = marker.applicableToPointForward();
         if (deletion == null)
@@ -1284,7 +1287,9 @@ public class TrieBackedRow extends AbstractRow
         return new Builder(columns);
     }
 
-    private static Object mergeData(Object existing, Object update)
+    /// Merges the content that two versions of a row have at the same place: the liveness of the row, the marker of a
+    /// complex column or a cell.
+    public static Object mergeData(Object existing, Object update)
     {
         if (update instanceof LivenessInfo)
             return LivenessInfo.merge((LivenessInfo) existing, (LivenessInfo) update);

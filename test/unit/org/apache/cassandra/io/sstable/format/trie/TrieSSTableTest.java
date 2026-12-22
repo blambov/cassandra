@@ -166,6 +166,7 @@ public class TrieSSTableTest extends CQLTester
             boolean dataFileOfRows = !TrieFormat.is(format);
             assertEquals(format.name(), dataFileOfRows, format.supportsCursorCompaction());
             assertEquals(format.name(), dataFileOfRows, format.supportsStreaming());
+            assertEquals(format.name(), !dataFileOfRows, format.supportsTrieCompaction());
         }
     }
 

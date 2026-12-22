@@ -35,6 +35,7 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.CompactionTask;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
+import org.apache.cassandra.db.partitions.PartitionTrieSections;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
@@ -72,6 +73,12 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     private final List<Token> diskBoundaries;
     private int locationIndex;
     protected Directories.DataDirectory currentDirectory;
+
+    /// Set while the current sstable writer is in the middle of writing a section of a trie, when it cannot be
+    /// switched: a switch that is decided is then left for when the section has been written.
+    private boolean deferSwitch;
+    private boolean switchDeferred;
+    private Token deferredSwitchToken;
 
     protected CompactionAwareWriter(CompactionRealm realm,
                                     Directories directories,
@@ -153,6 +160,54 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     {
         maybeSwitchWriter(partition.partitionKey());
         return appendWithoutSwitchingWriters(partition);
+    }
+
+    /**
+     * Writes partitions that are given as tries, each sstable taking a section of them that is its trie: the first
+     * writer is chosen for the first partition, and a section ends before the partition for which the writer is
+     * switched as it would be if the partitions were appended one by one. The switch is decided when the walk of the
+     * section gets to the partition, which is before the preceding partitions have reached the data file, by the
+     * same methods and with the current sstable writer reporting what it can at that point.
+     * <p>
+     * This requires sstable writers that can take partitions in this form, see
+     * {@link SSTableWriter#append(PartitionTrieSections, java.util.function.Predicate)}.
+     */
+    public void append(PartitionTrieSections partitions)
+    {
+        if (partitions.hasNext())
+            maybeSwitchWriter(partitions.nextKey());
+
+        // Every section after the first starts with the key that the writer has been switched for.
+        while (partitions.hasNext())
+        {
+            deferSwitch = true;
+            try
+            {
+                sstableWriter.currentWriter().append(partitions, this::switchesWriterDeferred);
+            }
+            finally
+            {
+                deferSwitch = false;
+            }
+
+            if (switchDeferred)
+            {
+                // Nothing that the making of an sstable writer depends on has changed since the switch was decided.
+                switchDeferred = false;
+                sstableWriter.switchWriter(sstableWriter(currentDirectory, deferredSwitchToken));
+            }
+        }
+    }
+
+    /**
+     * Decides whether the writer is to be switched for the given key while the current sstable writer cannot be,
+     * leaving the switch itself for later. Returns true if it is.
+     */
+    private boolean switchesWriterDeferred(DecoratedKey key)
+    {
+        assert !switchDeferred : "A switch has already been decided";
+        maybeSwitchWriter(key);
+        return switchDeferred;
     }
 
     @Override
@@ -257,7 +312,14 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     protected void switchCompactionWriter(Directories.DataDirectory directory, DecoratedKey nextKey)
     {
         currentDirectory = directory;
-        sstableWriter.switchWriter(sstableWriter(directory, nextKey != null ? nextKey.getToken() : null));
+        Token nextToken = nextKey != null ? nextKey.getToken() : null;
+        if (deferSwitch)
+        {
+            deferredSwitchToken = nextToken;
+            switchDeferred = true;
+        }
+        else
+            sstableWriter.switchWriter(sstableWriter(directory, nextToken));
     }
 
     protected SSTableWriter sstableWriter(Directories.DataDirectory directory, Token diskBoundary)

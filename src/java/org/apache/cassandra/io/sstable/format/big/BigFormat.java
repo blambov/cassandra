@@ -237,6 +237,12 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
     }
 
     @Override
+    public boolean supportsTrieCompaction()
+    {
+        return false;
+    }
+
+    @Override
     public boolean supportsStreaming()
     {
         return true;

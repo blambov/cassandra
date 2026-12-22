@@ -83,6 +83,11 @@ public class MajorCompactionBench extends SimpleTableWriter
     @Param({"true"})
     boolean cursors = true;
 
+    /// Whether the compaction may be done with tries, which it is by default when its sources and its result are
+    /// sstables of a format that supports it.
+    @Param({"true"})
+    boolean tries = true;
+
     private long rows;
     private List<File> inputFiles;
     private boolean reported;
@@ -95,6 +100,7 @@ public class MajorCompactionBench extends SimpleTableWriter
 
         super.commonSetup();
         CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION.setBoolean(cursors);
+        CassandraRelevantProperties.ALLOW_TRIE_COMPACTION.setBoolean(tries);
         DatabaseDescriptor.setCompactionThroughputMebibytesPerSec(0);
         // Emptying the table writes to the system tables every time; keep their compactions out of the measurements.
         Keyspace.system().forEach(system -> system.getColumnFamilyStores().forEach(ColumnFamilyStore::disableAutoCompaction));

@@ -25,6 +25,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -41,6 +42,7 @@ import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.Partition;
+import org.apache.cassandra.db.partitions.PartitionTrieSections;
 import org.apache.cassandra.db.partitions.PartitionUpdateTrieView;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.TriePartitionUpdateSerializer;
@@ -94,8 +96,10 @@ import static com.google.common.base.Preconditions.checkState;
 
 /// Writes an sstable of the trie format (see [TrieFormat]): from the partitions it is given through the interfaces of
 /// [SSTableWriter], whole ([#append]) or piece by piece ([#startPartition], [#addUnfiltered], [#endPartition]), which
-/// is what compactions and the other writers of sstables use, so they write this format like any other; or, for a
-/// flush, from all that a memtable holds at once ([#append(Memtable.FlushablePartitionSet, BooleanSupplier)]).
+/// is what the writers of sstables use in general, so they write this format like any other; for a flush, from all
+/// that a memtable holds at once ([#append(Memtable.FlushablePartitionSet, BooleanSupplier)]); or, for a compaction
+/// whose sources are tries, from the partitions that go into the sstable as one trie
+/// ([#append(PartitionTrieSections, Predicate)]).
 ///
 /// ### How a memtable gets written
 ///
@@ -105,6 +109,16 @@ import static com.google.common.base.Preconditions.checkState;
 /// sstable does, which is the case when [TrieFormat] has made the writer for that set. Otherwise it is a view of the
 /// partitions of the set as a trie ([PartitionUpdateTrieView]). Nothing can be appended after either. A flush set
 /// that comes after something else has been appended is appended partition by partition, as below.
+///
+/// ### How a compaction of tries gets written
+///
+/// A compaction whose sources are tries walks their merge once, and gives it as sections that are each the trie of
+/// one sstable ([PartitionTrieSections]). The writer takes the next section and walks it into the data file on the
+/// calling thread, where the section ends being decided by the caller as the walk proceeds. What the other
+/// components are made of is collected from the content of the trie as it is serialized, as for the trie of a
+/// memtable, with the keys taken from the markers of the partitions. As after a flush, nothing can be appended to a
+/// writer that has written a section, and a section cannot be appended to a writer that has been given something
+/// else.
 ///
 /// ### How the trie gets written from partitions
 ///
@@ -122,8 +136,8 @@ import static com.google.common.base.Preconditions.checkState;
 ///
 /// From the partitions as they pass, the appending thread collects what the other components are made of, as the
 /// writers of the row formats do: the statistics, the bloom filter, and the first and last key. The same is collected
-/// from the partitions of a flush set that is written through a view. The trie of a memtable shows neither
-/// partitions nor rows, and has its own way (see [#appendTrie]).
+/// from the partitions of a flush set that is written through a view. The trie of a memtable and the sections of
+/// a compaction show neither partitions nor rows, and have their own way (see [#appendTrie], [ContentCollector]).
 ///
 /// Like the other writers, this one is used by one thread at a time, which need not always be the same (a flush
 /// appends and completes on different threads), with the hand-over between them made visible by their users.
@@ -144,8 +158,9 @@ import static com.google.common.base.Preconditions.checkState;
 /// Nodes are written when enough of them have been collected to fill a page, so the data file lags behind what has
 /// been appended, and nothing of it relates to a partition in particular. [#getFilePointer] reports how far the file
 /// had got when the helper thread last finished a partition, and never 0 once a partition has been appended, as
-/// that is how its users tell a writer that has nothing; the size recorded for a partition in the statistics is the
-/// size of its data, and the index entries returned have a position that means nothing.
+/// that is how its users tell a writer that has nothing (while a section of a compaction is being written, once the
+/// walk has presented a partition with data); the size recorded for a partition in the statistics is the size of
+/// its data, and the index entries returned have a position that means nothing.
 ///
 /// ### What is not supported
 ///
@@ -177,6 +192,8 @@ public class TrieTableWriter extends SSTableWriter
     /// Set when the writer was asked to take back what it cannot, or when the writing of a whole trie did not
     /// complete, which leaves it unusable.
     private RuntimeException broken;
+    /// The partitions of a compaction of which a section is being written, null at any other time.
+    private PartitionTrieSections sectionsBeingWritten;
 
     public TrieTableWriter(Builder builder, LifecycleNewTracker lifecycleNewTracker, SSTable.Owner owner)
     {
@@ -646,7 +663,8 @@ public class TrieTableWriter extends SSTableWriter
     /// partition marker everything of its partition, deletions included.
     ///
     /// The marker at the root of a partition can be any [TrieBackedPartition.PartitionMarker] (the ones of a memtable
-    /// hold what it tracks of the partition), and is written as the plain one.
+    /// hold what it tracks of the partition), and is written as the plain one. The ones of the sections of a
+    /// compaction ([PartitionTrieSections.Marker]) give the keys, which are collected from them.
     private final class ContentCollector implements OnDiskTrieWriter.DataSerializer<Object>
     {
         private final OnDiskTrieWriter.DataSerializer<Object> serializer = TriePartitionUpdateSerializer.contentSerializer(header);
@@ -687,12 +705,32 @@ public class TrieTableWriter extends SSTableWriter
                 if (stop.getAsBoolean())
                     throw new StoppedException();
 
+                if (content instanceof PartitionTrieSections.Marker)
+                    partitionSize += collectKey(((PartitionTrieSections.Marker) content).key());
+
                 metadataCollector.addPartitionSizeInBytes(partitionSize);
                 metadataCollector.addCellPerPartitionCount();
                 partitionSize = 0;
                 content = TrieBackedPartition.PARTITION_MARKER;
             }
             serializer.serialize(out, content);
+        }
+
+        /// Collects the key of a partition whose marker is being written, which is when everything else of the
+        /// partition has been. Returns the size of the key.
+        private int collectKey(DecoratedKey key)
+        {
+            if (lastWrittenKey != null && lastWrittenKey.compareTo(key) >= 0)
+                throw new AssertionError("Last written key " + lastWrittenKey + " >= current key " + key + " writing into " + getFilename());
+
+            metadataCollector.addKey(key.getKey());
+            filterWriter.bf.add(key);
+            if (first == null)
+                first = key;
+            last = key;
+            lastWrittenKey = key;
+            ++partitionsAppended;
+            return key.getKey().remaining();
         }
 
         private <V> boolean hasLegacyShards(CellData<V, ?> cell)
@@ -727,16 +765,83 @@ public class TrieTableWriter extends SSTableWriter
         }
     }
 
+    // Compaction of tries
+
+    /// Writes the next section of the given partitions of a compaction as the trie of this sstable, on the calling
+    /// thread. Nothing can have been appended before, and nothing can be after, unless the section turns out to have
+    /// no partition with data, in which case nothing is written.
+    ///
+    /// The trie must number the columns as the header of this sstable lists them. What the other components are
+    /// made of is collected from the trie as it is serialized ([ContentCollector], [DeletionCollector]): the keys
+    /// from the markers of the partitions, which the walk leaves in the order of the keys, and the statistics from
+    /// the content. The clusterings are not collected, and the sstable is recorded as covering all of them.
+    ///
+    /// The markers that are left with nothing below them are not written (see [PartitionTrieSections]).
+    @Override
+    public void append(PartitionTrieSections partitions, Predicate<DecoratedKey> endsBefore)
+    {
+        checkUsable();
+        checkState(currentKey == null, "Partition %s has not been ended", currentKey);
+        checkState(trieWriting.canWriteWholeTrie(),
+                   "A trie can only be written to %s as the whole of its data, and something has already been appended", descriptor);
+        if (!header.columns().equals(partitions.columns()))
+            throw new IllegalArgumentException("The partitions number their columns by " + partitions.columns() +
+                                               ", and " + descriptor + " by " + header.columns());
+
+        sectionsBeingWritten = partitions;
+        try
+        {
+            OnDiskDeletionAwareTrieWriter.write(partitions.nextSection(endsBefore),
+                                                new ContentCollector(() -> false),
+                                                new DeletionCollector(),
+                                                dataWriter,
+                                                OnDiskNodeWriter.Type.PAGE_AWARE,
+                                                PartitionTrieSections::shouldPreserveLiveWithoutChildren,
+                                                PartitionTrieSections::shouldPreserveDeletionWithoutChildren);
+        }
+        catch (IOException e)
+        {
+            wholeTrieFailed(e);
+            throw new FSWriteError(e, dataWriter.getFile());
+        }
+        catch (RuntimeException | Error e)
+        {
+            wholeTrieFailed(e);
+            throw e;
+        }
+        finally
+        {
+            sectionsBeingWritten = null;
+        }
+
+        if (first != null)
+        {
+            metadataCollector.updateClusteringValuesByBoundOrBoundary(ClusteringBound.TOP);
+            metadataCollector.updateClusteringValuesByBoundOrBoundary(ClusteringBound.BOTTOM);
+        }
+        trieWriting.wholeTrieWritten(first != null);
+    }
+
     // Positions
 
     @Override
     public long getFilePointer()
     {
         long position = trieWriting.dataPosition();
+        if (position > 0)
+            return position;
+
         // Nodes are written when they fill a page, so nothing may have reached the file yet. The users of this take
         // 0 to mean that nothing has been appended, and drop such a writer without completing it.
         boolean nothingAppended = first == null && currentKey == null && broken == null;
-        return position > 0 || nothingAppended ? position : 1;
+        if (nothingAppended)
+        {
+            // The partitions of a section become known to this writer when the walk has left them, which is after
+            // the walk has asked about the next one.
+            PartitionTrieSections partitions = sectionsBeingWritten;
+            nothingAppended = partitions == null || !partitions.sectionHasData();
+        }
+        return nothingAppended ? 0 : 1;
     }
 
     @Override

@@ -46,6 +46,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
@@ -78,6 +79,7 @@ import org.apache.cassandra.utils.concurrent.Refs;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.COMPACTION_HISTORY_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION;
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_TRIE_COMPACTION;
 import static org.apache.cassandra.db.compaction.CompactionHistoryTabularData.COMPACTION_TYPE_PROPERTY;
 import static org.apache.cassandra.utils.FBUtilities.now;
 import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;
@@ -311,6 +313,13 @@ public class CompactionTask extends AbstractCompactionTask
         assert !Iterables.any(transaction.originals(), sstable -> !sstable.descriptor.cfname.equals(realm.getTableName()));
 
 
+        String reasonForNoTries = reasonNotToCompactByTries(controller, actuallyCompact);
+        if (reasonForNoTries == null)
+        {
+            logger.debug("Compacting in {} by tries", realm);
+            return new CompactionOperationTrie(controller, actuallyCompact, fullyExpiredSSTables.size());
+        }
+
         // Cursors currently don't support:
         boolean sourcesWithoutCursorSupport = Iterables.any(actuallyCompact, sstable -> !sstable.descriptor.getFormat().supportsCursorCompaction());
         boolean compactByIterators = !ALLOW_CURSOR_COMPACTION.getBoolean()
@@ -320,9 +329,10 @@ public class CompactionTask extends AbstractCompactionTask
                                      || realm.metadata().enforceStrictLiveness()   // strict liveness
                                      || sourcesWithoutCursorSupport;  // sstable formats that cursors cannot read
 
-        logger.debug("Compacting in {} by {}: {} {} {} {} {} {}",
+        logger.debug("Compacting in {} by {}: no tries because of {}; {} {} {} {} {} {}",
                      realm.toString(),
                      compactByIterators ? "iterators" : "cursors",
+                     reasonForNoTries,
                      ALLOW_CURSOR_COMPACTION.getBoolean() ? "" : "cursors disabled",
                      strategy == null ? "no table compaction strategy"
                                       : !strategy.supportsCursorCompaction() ? "no cursor support"
@@ -336,6 +346,31 @@ public class CompactionTask extends AbstractCompactionTask
             return new CompactionOperationIterator(controller, actuallyCompact, fullyExpiredSSTables.size());
         else
             return new CompactionOperationCursor(controller, actuallyCompact, fullyExpiredSSTables.size());
+    }
+
+    /**
+     * Why this compaction of the given sstables cannot be done with tries (see {@link CompactionTrie}), null if it
+     * can: the sources must be compatible tries, what is written must be of a format that can take them, and the
+     * compaction must not need what a compaction with tries does not do.
+     */
+    private String reasonNotToCompactByTries(CompactionController controller, Set<SSTableReader> actuallyCompact)
+    {
+        if (!ALLOW_TRIE_COMPACTION.getBoolean())
+            return "tries disabled";
+        if (!DatabaseDescriptor.getSelectedSSTableFormat().supportsTrieCompaction())
+            return "sstable format written";
+        if (controller.shouldProvideTombstoneSources())
+            return "tombstone sources";
+        if (realm.getIndexManager().hasIndexes())
+            return "has indexes";
+        if (realm.metadata().enforceStrictLiveness())
+            return "strict liveness";
+        if (CompactionIterator.isPaxos(realm))
+            return "paxos table";
+        // The header of what is written is made of the headers of the sources, which can be all of the originals
+        // (see the writers that MajorLeveledCompactionWriter makes).
+        String reason = CompactionTrie.reasonNotApplicable(transaction.originals(), realm.metadata());
+        return reason != null ? reason : CompactionTrie.reasonNotApplicable(actuallyCompact, realm.metadata());
     }
 
     public static class OperationTotals
@@ -943,6 +978,102 @@ public class CompactionTask extends AbstractCompactionTask
         public long[] rowsHistogram()
         {
             return compactionCursor.mergedRowsHistogram();
+        }
+    }
+
+    /**
+     * The version for sources and results that are tries: the tries of the sources are merged and purged as a trie,
+     * of which each resulting sstable takes its part as one trie. See {@link CompactionTrie}.
+     */
+    public final class CompactionOperationTrie extends CompactionOperation
+    {
+        // resources that need closing
+        private CompactionTrie compactionTrie;
+
+        CompactionOperationTrie(CompactionController controller, Set<SSTableReader> actuallyCompact, int fullyExpiredSSTablesCount)
+        {
+            super(controller, actuallyCompact, fullyExpiredSSTablesCount);
+        }
+
+        @Override
+        TableOperation initializeSource(Range<Token> tokenRange)
+        {
+            this.compactionTrie = new CompactionTrie(compactionType, actuallyCompact, tokenRange, controller, limiter, FBUtilities.nowInSeconds(), this::partitionDone);
+            // We use `this` rather than `sharedProgress()` because the `TableOperation` tracks individual compactions.
+            return compactionTrie.createOperation(this);
+        }
+
+        /** Called in the course of the walk that {@link #execute0} starts, for each partition that it has passed. */
+        private void partitionDone(DecoratedKey key, boolean written)
+        {
+            if (written)
+                ++totalKeysWritten;
+            maybeStopOrUpdateState();
+        }
+
+        void execute0()
+        {
+            writer.append(compactionTrie.partitions());
+            compactionTrie.complete();
+        }
+
+        @Override
+        public void close(Throwable errorsSoFar)
+        {
+            super.close(Throwables.close(errorsSoFar, compactionTrie));
+        }
+
+        /**
+         * @return an estimate of the number of bytes of the sources that the walk of their tries has passed, see
+         *         {@link CompactionTrie#bytesRead}. The data files of tries are not compressed.
+         */
+        @Override
+        public long completed()
+        {
+            return compactionTrie.bytesRead();
+        }
+
+        @Override
+        public long adjustedInputDiskSize()
+        {
+            return inputDiskSize();
+        }
+
+        @Override
+        public long uncompressedBytesRead()
+        {
+            return compactionTrie.bytesRead();
+        }
+
+        @Override
+        public long uncompressedBytesRead(int level)
+        {
+            // No per-level progress tracking, as with cursors.
+            return 0L;
+        }
+
+        @Override
+        public long partitionsRead()
+        {
+            return compactionTrie.totalSourcePartitions();
+        }
+
+        @Override
+        public long rowsRead()
+        {
+            return compactionTrie.totalSourceRows();
+        }
+
+        @Override
+        public long[] partitionsHistogram()
+        {
+            return compactionTrie.mergedPartitionsHistogram();
+        }
+
+        @Override
+        public long[] rowsHistogram()
+        {
+            return compactionTrie.mergedRowsHistogram();
         }
     }
 

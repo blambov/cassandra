@@ -814,7 +814,7 @@ public class CompactionIterator implements UnfilteredPartitionIterator
         }
     }
 
-    private static boolean isPaxos(CompactionRealm realm)
+    static boolean isPaxos(CompactionRealm realm)
     {
         return realm.getTableName().equals(SystemKeyspace.PAXOS) && realm.getKeyspaceName().equals(SchemaConstants.SYSTEM_KEYSPACE_NAME);
     }

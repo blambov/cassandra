@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
@@ -44,6 +45,7 @@ import org.apache.cassandra.db.compaction.writers.SSTableDataSink;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.memtable.Flushing;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.PartitionTrieSections;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
@@ -213,6 +215,23 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
     public void append(Memtable.FlushablePartitionSet<?> flushSet, BooleanSupplier stop)
     {
         Flushing.appendPartitions(flushSet, this::append, stop);
+    }
+
+    /**
+     * Appends the next section of the given partitions, which are given as tries: the partitions from the next one
+     * (see {@link PartitionTrieSections#nextKey}) up to the first whose key {@code endsBefore} accepts, or all that
+     * remain. The predicate is asked when the walk of the section, which this call does, gets to the key; while it
+     * is asked, {@link #getFilePointer} is not 0 if any of the preceding partitions of the section has data.
+     * <p>
+     * Only the partitions that have data are written (see {@link PartitionTrieSections.Marker#hasData}).
+     * <p>
+     * This is for the writers of the formats that say they can be written by a trie compaction
+     * ({@link SSTableFormat#supportsTrieCompaction}); the others cannot take partitions in this form.
+     */
+    public void append(PartitionTrieSections partitions, Predicate<DecoratedKey> endsBefore)
+    {
+        throw new UnsupportedOperationException("Partitions cannot be given as tries to the writers of the " +
+                                                descriptor.getFormat().name() + " sstable format");
     }
 
     /**

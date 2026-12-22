@@ -65,6 +65,8 @@ public enum CassandraRelevantProperties
 
     /** If we should allow having both new (post CASSANDRA-15234) and old config keys for the same config item in the yaml */
     ALLOW_NEW_OLD_CONFIG_KEYS("cassandra.allow_new_old_config_keys"),
+    /** Whether the compactions whose sources and results are trie sstables can be done with tries. */
+    ALLOW_TRIE_COMPACTION("cassandra.allow_trie_compaction", "true"),
     ALLOW_UNLIMITED_CONCURRENT_VALIDATIONS("cassandra.allow_unlimited_concurrent_validations"),
     ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION("cassandra.allow_unsafe_aggressive_sstable_expiration"),
     ALLOW_UNSAFE_JOIN("cassandra.allow_unsafe_join"),

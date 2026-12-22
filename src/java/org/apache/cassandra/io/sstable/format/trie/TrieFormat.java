@@ -67,10 +67,13 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 ///
 /// This is the minimal version of the format: it has what it takes to be written and read through the interfaces
 /// that the row formats are written and read through, and nothing that those do not need.
-/// - It is written by an ordinary [SSTableWriter], from the rows that flushes, compactions and all other writers of
-///   sstables append: they are converted to the form of a trie on the fly
-///   ([org.apache.cassandra.db.partitions.PartitionUpdateTrieView]) and walked into the data file
-///   (see [TrieTableWriter]).
+/// - It is written by an ordinary [SSTableWriter], from the rows that the writers of sstables append: they are
+///   converted to the form of a trie on the fly ([org.apache.cassandra.db.partitions.PartitionUpdateTrieView]) and
+///   walked into the data file (see [TrieTableWriter]).
+/// - Where the data is a trie already, it is written as one: a flush gives the writer the trie of the memtable, and
+///   a compaction whose sources are sstables of this format that number their columns the same way merges their
+///   tries and gives the writers the result ([org.apache.cassandra.db.compaction.CompactionTrie]). Other compactions
+///   read and write rows.
 /// - It is read through the row interfaces of [SSTableReader], with partitions presented by
 ///   [org.apache.cassandra.db.partitions.TrieBackedPartition] over tails of the trie, which copies each row out of
 ///   the trie as the row is returned (see [TrieTableReader]).
@@ -218,6 +221,13 @@ public class TrieFormat extends AbstractSSTableFormat<TrieTableReader, TrieTable
     {
         // The cursors read a data file that is made of rows.
         return false;
+    }
+
+    @Override
+    public boolean supportsTrieCompaction()
+    {
+        // See TrieTableReader#partitionTrie and TrieTableWriter#append(PartitionTrieSections, Predicate).
+        return true;
     }
 
     @Override

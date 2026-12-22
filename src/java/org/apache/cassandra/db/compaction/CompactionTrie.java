@@ -1,0 +1,430 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.db.compaction;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Iterator;
+import java.util.List;
+import java.util.function.Function;
+import java.util.function.LongPredicate;
+
+import com.google.common.util.concurrent.RateLimiter;
+
+import org.apache.cassandra.db.AbstractCompactionController;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionPurger;
+import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.partitions.PartitionTrieSections;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.TrieBackedRow;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
+import org.apache.cassandra.db.tries.DeletionAwareTrie;
+import org.apache.cassandra.db.tries.Trie;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.format.PartitionTrieSource;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.Clock;
+
+/// The content of the sources of a compaction that give it as tries ([PartitionTrieSource]), merged and purged: what
+/// a compaction that is done with tries writes. It is the counterpart of [CompactionIterator] and
+/// [CompactionCursor], and produces the same partitions as they do from the same sources.
+///
+/// The tries of the sources are merged into one view ([DeletionAwareTrie#merge]), in which the versions of a row are
+/// reconciled as they are in a trie memtable, and the deletions of each source are applied to the data of the others.
+/// The view is walked once, forward. What is no longer needed is purged on the way, by the rules that the other
+/// kinds of compaction apply ([org.apache.cassandra.db.partitions.PurgeFunction],
+/// [org.apache.cassandra.db.rows.Row#purge]): tombstones and expired data that are older than `gc_grace_seconds` and
+/// that no sstable outside the compaction could have older data for, with expired cells that have to stay turned
+/// into tombstones. The result is given as [PartitionTrieSections], of which each output sstable takes the run of
+/// partitions that it is to hold as one trie (see [org.apache.cassandra.db.compaction.writers.CompactionAwareWriter#append(PartitionTrieSections)]).
+///
+/// Nothing is made of the partitions, rows or cells on the way other than what the merge and the purge have to
+/// change: the content objects go from the readers of the sources to the writer as they are.
+///
+/// ### What it requires
+///
+/// See [#reasonNotApplicable]. All sources must number their columns the same way, which the result then does too,
+/// and must have no data of columns that the table no longer has, or has changed: such data is left out by the
+/// conversion to rows, which this does not do. The other kinds of compaction take care of such sstables.
+///
+/// The features that a compaction with cursors does not have are not here either: tombstone sources (garbage
+/// collection), indexes that are told of what a compaction removes, and strict liveness. The purging of the
+/// Paxos table is not implemented.
+public class CompactionTrie implements AutoCloseable
+{
+    private static final long NANOS_TO_UPDATE_PROGRESS = 100_000_000L;
+
+    /// Told of the partitions as the walk leaves them.
+    public interface PartitionListener
+    {
+        /// @param written whether anything is left of the partition, i.e. whether it is written
+        void partitionDone(DecoratedKey key, boolean written);
+    }
+
+    private final OperationType type;
+    private final AbstractCompactionController controller;
+    private final RateLimiter limiter;
+    private final long nowInSec;
+    private final PartitionListener listener;
+
+    private final List<PartitionTrieSource> sources;
+    /// For each source, the estimate of the data that precedes what is compacted of it.
+    private final long[] dataBeforeStart;
+    private final long totalBytes;
+    private final Sections sections;
+
+    /// The number of partitions and rows of the result that were merged from as many sources as the index plus one.
+    /// What is counted as merged at index 0 is completed when the histograms are asked for.
+    private final long[] mergedPartitionsHistogram;
+    private final long[] mergedRowsHistogram;
+    private long partitions;
+    private long rows;
+
+    private volatile long bytesRead;
+    private long bytesReadWhenLimited;
+    private long lastProgressUpdateNanos;
+
+    /// @param sstables the sources, which must all be [PartitionTrieSource]s that this is applicable to
+    ///                 (see [#reasonNotApplicable])
+    /// @param tokenRange the range of tokens to compact, null for all
+    public CompactionTrie(OperationType type,
+                          Collection<SSTableReader> sstables,
+                          Range<Token> tokenRange,
+                          AbstractCompactionController controller,
+                          RateLimiter limiter,
+                          long nowInSec,
+                          PartitionListener listener)
+    {
+        this.type = type;
+        this.controller = controller;
+        this.limiter = limiter;
+        this.nowInSec = nowInSec;
+        this.listener = listener;
+        this.mergedPartitionsHistogram = new long[Math.max(sstables.size(), 1)];
+        this.mergedRowsHistogram = new long[Math.max(sstables.size(), 1)];
+
+        this.sources = new ArrayList<>(sstables.size());
+        this.dataBeforeStart = new long[sstables.size()];
+        List<DeletionAwareTrie<Object, TrieTombstoneMarker>> tries = new ArrayList<>(sstables.size());
+        RegularAndStaticColumns columns = null;
+        long total = 0;
+        for (SSTableReader sstable : sstables)
+        {
+            PartitionTrieSource source = (PartitionTrieSource) sstable;
+            columns = sstable.header.columns();
+
+            long start = tokenRange != null ? source.estimatedDataBefore(tokenRange.left.maxKeyBound()) : 0;
+            long end = tokenRange != null && !tokenRange.right.isMinimum() ? source.estimatedDataBefore(tokenRange.right.maxKeyBound())
+                                                                          : sstable.uncompressedLength();
+            dataBeforeStart[sources.size()] = start;
+            total += Math.max(end - start, 0);
+            sources.add(source);
+
+            DeletionAwareTrie<Object, TrieTombstoneMarker> trie = source.partitionTrie(tokenRange);
+            if (trie != null)
+                tries.add(trie);
+        }
+        this.totalBytes = total;
+
+        TableMetadata metadata = controller.realm.metadata();
+        if (columns == null)
+            columns = metadata.regularAndStaticColumns();
+
+        DeletionAwareTrie<Object, TrieTombstoneMarker> merged;
+        if (tries.isEmpty())
+            merged = DeletionAwareTrie.empty(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+        else
+            // The deletion branches of all sources are at the roots of the partitions.
+            merged = DeletionAwareTrie.merge(tries, new LiveResolver(), DELETION_RESOLVER, CompactionTrie::applyDeletion, true);
+
+        this.sections = new Sections(merged, metadata, columns);
+    }
+
+    /// Why a compaction of the given sstables of the given table cannot be done with tries, null if it can. This is
+    /// about the sstables only; what else can be in the way is for the caller to check.
+    public static String reasonNotApplicable(Collection<SSTableReader> sstables, TableMetadata metadata)
+    {
+        RegularAndStaticColumns columns = null;
+        for (SSTableReader sstable : sstables)
+        {
+            if (!(sstable instanceof PartitionTrieSource))
+                return "sstables that are not tries";
+            if (sstable.header == null)
+                return "sstables without header";
+
+            if (columns == null)
+                columns = sstable.header.columns();
+            else if (!columns.equals(sstable.header.columns()))
+                return "sstables with different columns";
+        }
+
+        if (columns != null)
+            for (ColumnMetadata column : columns)
+                if (!column.equals(metadata.getColumn(column.name)))
+                    return "sstables with dropped or changed columns";
+        return null;
+    }
+
+    /// The partitions of the result, to be given to the writer of the compaction. Closed together with this object.
+    public PartitionTrieSections partitions()
+    {
+        return sections;
+    }
+
+    @Override
+    public void close()
+    {
+        sections.close();
+    }
+
+    /// See [CompactionCursor#createOperation].
+    public TableOperation createOperation(TableOperation.Progress progress)
+    {
+        return new AbstractTableOperation()
+        {
+            @Override
+            public Progress getProgress()
+            {
+                return progress;
+            }
+
+            @Override
+            public boolean isGlobal()
+            {
+                return false;
+            }
+        };
+    }
+
+    public TableMetadata metadata()
+    {
+        return controller.realm.metadata();
+    }
+
+    /// An estimate of how much of the data of the sources precedes the partition that the walk is in. This can be
+    /// called from other threads.
+    long bytesRead()
+    {
+        return bytesRead;
+    }
+
+    long totalBytes()
+    {
+        return totalBytes;
+    }
+
+    long totalSourcePartitions()
+    {
+        return Arrays.stream(mergedPartitionsHistogram()).reduce(0L, Long::sum);
+    }
+
+    long totalSourceRows()
+    {
+        return Arrays.stream(mergedRowsHistogram()).reduce(0L, Long::sum);
+    }
+
+    long[] mergedPartitionsHistogram()
+    {
+        return completed(mergedPartitionsHistogram, partitions);
+    }
+
+    long[] mergedRowsHistogram()
+    {
+        return completed(mergedRowsHistogram, rows);
+    }
+
+    /// The resolvers are only asked about what more than one source has; the rest is what came from one.
+    private static long[] completed(long[] histogram, long total)
+    {
+        long[] completed = histogram.clone();
+        long merged = 0;
+        for (int i = 1; i < completed.length; ++i)
+            merged += completed[i];
+        completed[0] = Math.max(total - merged, 0);
+        return completed;
+    }
+
+    private void updateProgress(PartitionPosition position)
+    {
+        long read = 0;
+        for (int i = 0; i < dataBeforeStart.length; ++i)
+            read += Math.max(sources.get(i).estimatedDataBefore(position) - dataBeforeStart[i], 0);
+        read = Math.min(read, totalBytes);
+        bytesRead = read;
+
+        // The data files of tries are not compressed.
+        if (CompactionManager.instance.compactionRateLimiterAcquire(limiter, read, bytesReadWhenLimited, 1.0))
+            bytesReadWhenLimited = read;
+    }
+
+    /// Merges what the sources have at the same place in a partition.
+    private final class LiveResolver implements Trie.CollectionMergeResolver<Object>
+    {
+        @Override
+        public Object resolve(Object c1, Object c2)
+        {
+            if (count(c1, 2))
+                return TrieBackedPartition.PARTITION_MARKER;
+            return TrieBackedRow.mergeData(c1, c2);
+        }
+
+        @Override
+        public Object resolve(Collection<Object> contents)
+        {
+            Iterator<Object> it = contents.iterator();
+            Object merged = it.next();
+            if (count(merged, contents.size()))
+                return TrieBackedPartition.PARTITION_MARKER;
+            while (it.hasNext())
+                merged = TrieBackedRow.mergeData(merged, it.next());
+            return merged;
+        }
+
+        /// Returns true if the content is the marker of a partition, which is all there is to merging it.
+        private boolean count(Object content, int versions)
+        {
+            if (content instanceof TrieBackedPartition.PartitionMarker)
+            {
+                ++mergedPartitionsHistogram[versions - 1];
+                return true;
+            }
+            // The liveness of a row is what marks it.
+            if (content instanceof LivenessInfo)
+                ++mergedRowsHistogram[versions - 1];
+            return false;
+        }
+    }
+
+    private static final Trie.CollectionMergeResolver<TrieTombstoneMarker> DELETION_RESOLVER = new Trie.CollectionMergeResolver<>()
+    {
+        @Override
+        public TrieTombstoneMarker resolve(TrieTombstoneMarker c1, TrieTombstoneMarker c2)
+        {
+            return c1.mergeWith(c2);
+        }
+
+        @Override
+        public TrieTombstoneMarker resolve(Collection<TrieTombstoneMarker> contents)
+        {
+            return TrieTombstoneMarker.merge(contents);
+        }
+    };
+
+    /// Applies a deletion of one source to what another has.
+    private static Object applyDeletion(TrieTombstoneMarker deletion, Object content)
+    {
+        // The deletion of a partition is at its root, where the marker of the partition is.
+        if (content instanceof TrieBackedPartition.PartitionMarker)
+            return content;
+        return TrieBackedRow.deleteData(deletion, content);
+    }
+
+    /// The walk of the merged trie, which purges what it passes.
+    private final class Sections extends PartitionTrieSections
+    {
+        private final long gcBefore = controller.gcBefore;
+        private final boolean onlyPurgeRepairedTombstones = controller.realm.onlyPurgeRepairedTombstones();
+        private final long oldestUnrepairedTombstone = controller.compactingRepaired() ? Long.MAX_VALUE : Integer.MIN_VALUE;
+
+        private DecoratedKey currentKey;
+        private boolean ignoreGcGraceSeconds;
+        /// Tells whether data with a given timestamp can be purged from the current partition, i.e. whether no sstable
+        /// outside the compaction can have older data of the partition. Looked up when first needed.
+        private LongPredicate purgeEvaluator;
+
+        private final DeletionPurger purger = (timestamp, localDeletionTime) ->
+                                              !(onlyPurgeRepairedTombstones && localDeletionTime >= oldestUnrepairedTombstone)
+                                              && (localDeletionTime < gcBefore || ignoreGcGraceSeconds)
+                                              && purgeEvaluator().test(timestamp);
+        private final Function<DeletionTime, DeletionTime> deletionPurger = deletion -> purger.shouldPurge(deletion) ? null : deletion;
+
+        Sections(DeletionAwareTrie<Object, TrieTombstoneMarker> merged, TableMetadata metadata, RegularAndStaticColumns columns)
+        {
+            super(merged, metadata.partitioner, columns, TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+        }
+
+        private LongPredicate purgeEvaluator()
+        {
+            if (purgeEvaluator == null)
+                purgeEvaluator = controller.getPurgeEvaluator(currentKey);
+            return purgeEvaluator;
+        }
+
+        @Override
+        protected void partitionStarted(DecoratedKey key)
+        {
+            ++partitions;
+            currentKey = key;
+            purgeEvaluator = null;
+            ignoreGcGraceSeconds = controller.realm.shouldIgnoreGcGraceForKey(key);
+
+            long now = Clock.Global.nanoTime();
+            if (now - lastProgressUpdateNanos > NANOS_TO_UPDATE_PROGRESS)
+            {
+                lastProgressUpdateNanos = now;
+                updateProgress(key);
+            }
+        }
+
+        @Override
+        protected void partitionEnded(DecoratedKey key, boolean hasData)
+        {
+            // As for the partitions that the other kinds of compaction find empty after the purge.
+            if (!hasData && type == OperationType.COMPACTION)
+                controller.realm.invalidateCachedPartition(key);
+            listener.partitionDone(key, hasData);
+        }
+
+        @Override
+        protected Object mapLive(Object content)
+        {
+            if (content instanceof CellData)
+                return ((CellData<?, ?>) content).purge(purger, nowInSec);
+
+            if (content instanceof LivenessInfo)
+            {
+                ++rows;
+                LivenessInfo liveness = (LivenessInfo) content;
+                return purger.shouldPurge(liveness, nowInSec) ? LivenessInfo.EMPTY : liveness;
+            }
+
+            // the marker of a complex column
+            return content;
+        }
+
+        @Override
+        protected TrieTombstoneMarker mapMarker(TrieTombstoneMarker marker)
+        {
+            return marker.map(deletionPurger);
+        }
+    }
+
+    /// Called when the walk is complete.
+    void complete()
+    {
+        bytesRead = totalBytes;
+    }
+}
