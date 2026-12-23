@@ -42,6 +42,9 @@ class OnDiskRangeTailCursor<S extends RangeState<S>> extends OnDiskBaseRangeCurs
     /// When `precedingStateKnown` is set, `precedingState` is the range state active before the root in `direction`,
     /// as the cursor the tail is taken from has already worked it out; it applies only if the root has no content of
     /// its own to present first.
+    ///
+    /// `context` has, from `contextOffset`, the context that the content of the trie is read with (see
+    /// [DataDeserializer#contextSize]), and is null if there is none.
     OnDiskRangeTailCursor(DataDeserializer<S> deserializer,
                           RebuffererFactory rebuffererFactory,
                           ByteComparable.Version byteComparableVersion,
@@ -50,13 +53,16 @@ class OnDiskRangeTailCursor<S extends RangeState<S>> extends OnDiskBaseRangeCurs
                           long rootPostCodePos,
                           int rootNodeCode,
                           boolean precedingStateKnown,
-                          S precedingState)
+                          S precedingState,
+                          long[] context,
+                          int contextOffset)
     {
         // The superclass leaves the descent to us, so that getContentAtPos below is never called from inside its
         // constructor, and only answers for ROOT_ASCENT_CONTENT_POS once rootAscentContent has been set.
         super(deserializer, rebuffererFactory, byteComparableVersion, direction, childOrder);
         try
         {
+            setBaseContext(context, contextOffset);
             descendInto(Cursor.rootPosition(direction), rootPostCodePos, rootNodeCode);
             S rootDescentContent = getTailRootContent(direction, content, precedingStateKnown, precedingState);
             rootAscentContent = getTailRootContent(direction.opposite(), rootReturnPathContent(), false, null);

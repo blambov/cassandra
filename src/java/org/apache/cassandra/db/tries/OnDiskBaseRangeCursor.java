@@ -37,6 +37,13 @@ abstract class OnDiskBaseRangeCursor<S extends RangeState<S>> extends OnDiskCurs
         super(deserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.RANGE, childOrder, root);
     }
 
+    /// A cursor positioned at `root`, the root of a range trie whose content is read with the context at
+    /// `contextOffset` of `context` (see [DataDeserializer#contextSize]).
+    OnDiskBaseRangeCursor(DataDeserializer<S> deserializer, RebuffererFactory rebuffererFactory, ByteComparable.Version byteComparableVersion, Direction direction, ChildOrder childOrder, long root, long[] context, int contextOffset)
+    {
+        super(deserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.RANGE, childOrder, root, context, contextOffset);
+    }
+
     /// A cursor that is not yet positioned; the subclass descends into its root itself.
     OnDiskBaseRangeCursor(DataDeserializer<S> deserializer, RebuffererFactory rebuffererFactory, ByteComparable.Version byteComparableVersion, Direction direction, ChildOrder childOrder)
     {
@@ -150,6 +157,7 @@ abstract class OnDiskBaseRangeCursor<S extends RangeState<S>> extends OnDiskCurs
         try (OnDiskCursor<S> reader = new OnDiskCursor<>(rdr.deserializer, rebuffererFactory, byteComparableVersion,
                                                          direction, contentStyle, childOrder))
         {
+            reader.setBaseContext(contexts, contextOffset(0));
             return readNearestContent(reader, direction);
         }
     }
@@ -185,8 +193,10 @@ abstract class OnDiskBaseRangeCursor<S extends RangeState<S>> extends OnDiskCurs
     public RangeCursor<S> tailCursor(Direction direction)
     {
         boolean precedingStateKnown = direction == direction() && activeIsSet && content == null;
+        // All content of a range trie is read with the same context.
         return new OnDiskRangeTailCursor<>(rdr.deserializer, rebuffererFactory, byteComparableVersion, direction, childOrder,
                                            currentFullNodePostCodePos, currentFullNodeCode,
-                                           precedingStateKnown, precedingStateKnown ? activeRange : null);
+                                           precedingStateKnown, precedingStateKnown ? activeRange : null,
+                                           contexts, contextOffset(0));
     }
 }

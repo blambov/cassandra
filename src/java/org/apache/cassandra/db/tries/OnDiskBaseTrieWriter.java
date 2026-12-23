@@ -93,6 +93,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
                                     && (contentStyle == OnDiskCursor.ContentStyle.ORDERED
                                         || contentStyle == OnDiskCursor.ContentStyle.RANGE);
         nodeWriter.reset(walkDirection);
+        nodeWriter.serializer.started();
     }
 
     /// The order in which the nodes of the trie being written, or last written, list their children. The readers of
@@ -106,6 +107,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     /// descent-side content slot, unless this writer swaps the sides.
     void descentContent(T content)
     {
+        nodeWriter.serializer.reached(content);
         OnDiskNodeWriter.Node<T> node = nodeAtCurrentPosition();
         if (swapAscentAndDescentSides)
         {
@@ -123,6 +125,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     /// ascent-side content slot, unless this writer swaps the sides.
     void ascentContent(T content)
     {
+        nodeWriter.serializer.reached(content);
         OnDiskNodeWriter.Node<T> node = nodeAtCurrentPosition();
         if (swapAscentAndDescentSides)
         {
@@ -284,9 +287,15 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             return false;
 
         if (node.descentContent != null && !shouldPreserveWithoutChildren.test(node.descentContent))
+        {
+            nodeWriter.serializer.dropped(node.descentContent);
             node.descentContent = null;
+        }
         if (node.ascentContent != null && !shouldPreserveWithoutChildren.test(node.ascentContent))
+        {
+            nodeWriter.serializer.dropped(node.ascentContent);
             node.ascentContent = null;
+        }
         return node.descentContent == null && node.ascentContent == null && !nodeWriter.hasBranch(node);
     }
 

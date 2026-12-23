@@ -56,6 +56,12 @@ implements DeletionAwareTrie<T, D>
                             long root)
     {
         super(rebuffererFactory, contentDeserializer, byteComparableVersion, childOrder, root);
+        // The deletions are read with the context that the live content gives them, if both have one.
+        int deletionContextSize = deletionDeserializer.contextSize();
+        int liveContextSize = contentDeserializer.contextSize();
+        if (deletionContextSize != 0 && liveContextSize != 0 && deletionContextSize != liveContextSize)
+            throw new IllegalArgumentException("The deletions are read with a context of " + deletionContextSize +
+                                               " values, and the live content gives one of " + liveContextSize);
         this.deletionDeserializer = deletionDeserializer;
     }
 

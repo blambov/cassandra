@@ -52,6 +52,45 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
         /// Note: Implementations cannot assume that `out` is the file the trie is written to. In particular, its
         /// position will likely be different from the position where the content ends up in the file.
         void serialize(DataOutputPlus out, T value) throws IOException;
+
+        /// Tells the serializer that the walk of the trie that is being written has reached the given content.
+        ///
+        /// This is for serializers that write content in a form that depends on the content above it in the trie,
+        /// e.g. as the difference from it, or on the content below it. Such a serializer has state, serves one
+        /// writer, and can rely on the following:
+        /// - This is called for all content, in the order of the walk, as the walk reaches it.
+        /// - When the walk has left the node of the content, the content is given to [#serialize], or to
+        ///   [#dropped] if the writer leaves it out. The nodes that the walk leaves at one time are dealt with
+        ///   deepest first, so that this happens to all the content below a node before the node's own.
+        ///
+        /// Of the content that has been reached, what is neither serialized nor dropped yet is thus the content on
+        /// the path to the position of the walk, and the latest of it is the closest. (In a range trie a node can
+        /// have content on both sides of its branch; the two are serialized in no particular order.)
+        ///
+        /// The readers of what such a serializer writes are given what they need by the cursors, see
+        /// [OnDiskCursor.DataDeserializer#contextSize].
+        default void reached(T value)
+        {
+        }
+
+        /// Tells the serializer that content given to [#reached] is not written, in place of serializing it. Such
+        /// content is thus not above anything for the readers, and nothing that is written can depend on it. This
+        /// includes the content of the alternate branch of its node, which a node can have without having children.
+        default void dropped(T value)
+        {
+        }
+
+        /// Tells the serializer that the walk of a trie whose content it will be given is starting. A serializer
+        /// can serve several tries, one after the other, e.g. the deletion branches of a deletion-aware trie.
+        ///
+        /// For an alternate branch this is called when the walk of the trie that the branch is in is at the node
+        /// that the branch belongs to, after the content of that node, if it has any, was given to the serializer
+        /// of that trie with [#reached], and before any content below the node is. This is the point where the
+        /// readers of the branch take the context for its content (see [OnDiskCursor.DataDeserializer#contextSize]),
+        /// and what a serializer of the branch that shares state with the serializer of the other trie must go by.
+        default void started()
+        {
+        }
     }
 
     /// Create a writer of tries of the given content style that writes each node as soon as it is complete.

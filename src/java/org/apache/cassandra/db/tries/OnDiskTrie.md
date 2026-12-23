@@ -27,6 +27,7 @@ It implements the full trie/cursor functionality and relies on several features 
 - A choice of layouts: nodes can be written as soon as they are complete, which is the fastest way to serialize a 
   trie, or be packed into the pages of the file, which minimizes the number of pages that reading a path through the 
   trie has to touch.
+- Content that can be encoded against the content above it in the trie.
 <!-- to add metadata storage -->
 
 The sections below will describe an on-disk trie's layout in detail, discuss the rationale behind the features above,
@@ -569,6 +570,44 @@ node pointing to it, so that every walk moves towards the start of the data and 
 is guaranteed, not work proportional to the size of the data: two pointers may legally point at the same earlier node,
 so crafted input can make a walk take a number of steps exponential in its size. Once a cursor has thrown, the only
 call still allowed on it is `close`.
+
+## Content that depends on the content above it
+
+The content of a node is normally serialized on its own, and can be read wherever a reader happens to start. Some
+content is much smaller when it is written as the difference from the content above it on its path, e.g. the timestamp
+of a cell as the difference from the one of its row (see `PartitionTriePayloads`). The serializers and the cursors
+support this as follows, without it making any difference to the nodes or to their layout.
+
+A serializer of such content has state and serves one writer. The trie writer tells it of all content as the walk 
+reaches it (`DataSerializer.reached`), which is before the content is serialized: that happens when the walk has left 
+the node, i.e. after everything below it. In between, the serializer has seen all the content that is below the node, 
+and it has the content above it as the content that it was told of and has not yet been given to serialize. It can 
+thus also put into a node what it only knows from what is below it, e.g. a base for the values there. A serializer is 
+also told when a trie starts (`started`), which for a deletion branch is when the walk of the live trie is at the node 
+that the branch belongs to and has given that node's content, and when content is left out by the writer (`dropped`).
+
+A deserializer of such content declares the size of a _context_, a few `long` values that stand for what the content
+above gives to the content below it (`DataDeserializer.contextSize`), and has no state of its own. Every time a
+cursor reads the content of a node on its way down, it gives the deserializer the context of the closest content
+above the node, and keeps what the deserializer leaves in its place as the context for the content below that node.
+The cursor holds these contexts for the nodes with content that it is at or below, in a stack by depth, and drops the
+ones of the nodes that it has left when it backtracks. Since a cursor only gets to a node through all the nodes above
+it, also when it skips, it has read the content of all of them. This is why the scheme needs nothing in the file.
+
+The places where reading does not start at the root are given the context that applies there:
+- A tail cursor takes the context above its root from the cursor that it is made from, and reads the content at its
+  root again. A cursor that has been closed can still be the source of tails, so nothing is modified to do this.
+- A deletion branch is read with the context that the node it belongs to gives to what is below it, i.e. with the
+  one that the node's live content leaves, or else the one that the node was reached with.
+- All content of a range trie is read with the context that applies at the trie's root, whatever its place in the
+  trie. A range cursor can thus read content away from its walk, as it does to find the range that applies at a
+  position without content, and give that context to its tails.
+
+An ordered plain trie presents the content of a node after the node's branch when it is walked in reverse, which is
+too late for the content of the branch; cursors over such tries reject deserializers with a context.
+
+A writer can leave out content that has nothing below it in its trie. A node can still have a deletion branch then,
+which must therefore not be written against the content that is left out.
 
 ## Range and deletion-aware tries
 

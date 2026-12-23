@@ -372,10 +372,12 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
                 start(Cursor.direction(position));
                 do
                 {
+                    // The live content of the root of a deletion branch comes first: the serializer of the branch
+                    // is told that the branch starts when the one of the live trie has been given it.
+                    liveContent(c, position);
                     if (branchDepth < 0 && BasicDeletionAwareCursor.isDeletionBranchRoot(position))
                         enterBranch(position);
 
-                    liveContent(c, position);
                     D deletion = BasicDeletionAwareCursor.deletion(c, position);
                     if (deletion != null)
                     {

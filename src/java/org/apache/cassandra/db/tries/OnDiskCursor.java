@@ -94,9 +94,26 @@ public class OnDiskCursor<T> implements Cursor<T>
                         ChildOrder childOrder,
                         long root)
     {
+        this(deserializer, rebuffererFactory, byteComparableVersion, direction, contentStyle, childOrder, root, null, 0);
+    }
+
+    /// A cursor positioned at `root`, which is not the root of everything that its content depends on: `context`
+    /// holds, from `contextOffset`, the context that applies to the content at the root (see
+    /// [DataDeserializer#contextSize]). A null `context` stands for the root context of the deserializer.
+    OnDiskCursor(DataDeserializer<T> deserializer,
+                 RebuffererFactory rebuffererFactory,
+                 ByteComparable.Version byteComparableVersion,
+                 Direction direction,
+                 ContentStyle contentStyle,
+                 ChildOrder childOrder,
+                 long root,
+                 long[] context,
+                 int contextOffset)
+    {
         this(deserializer, rebuffererFactory, byteComparableVersion, direction, contentStyle, childOrder);
         try
         {
+            setBaseContext(context, contextOffset);
             descendInto(Cursor.rootPosition(direction), root);
         }
         catch (Throwable t)
@@ -120,6 +137,9 @@ public class OnDiskCursor<T> implements Cursor<T>
         // TODO: Think about passing buffers between source and tail.
         try
         {
+            // The content at the root of the tail is read again, with the context that the source read it with.
+            if (contexts != null)
+                setBaseContext(source.contexts, source.contextOffset(source.contextAbovePosition()));
             descendInto(Cursor.rootPosition(direction), source.currentFullNodePostCodePos, source.currentFullNodeCode);
         }
         catch (Throwable t)
@@ -151,6 +171,18 @@ public class OnDiskCursor<T> implements Cursor<T>
         this.swapContentSides = (contentStyle == ContentStyle.ORDERED || contentStyle == ContentStyle.RANGE) && !direction.isForward();
         this.childOrder = childOrder;
         this.childIndexDirection = childOrder.indexDirection(direction);
+        this.contextSize = deserializer.contextSize();
+        this.flatContext = contentStyle == ContentStyle.RANGE;
+        if (contextSize > 0)
+        {
+            // An ordered trie presents the content of a node after its branch when it is walked in reverse, which
+            // is too late for the content of the branch.
+            if (contentStyle == ContentStyle.ORDERED)
+                throw new IllegalArgumentException("Content that depends on the content above it is not supported in ordered tries");
+            contexts = new long[(contextSize + 1) * INITIAL_CONTEXT_CAPACITY];
+            contexts[0] = -1;
+            deserializer.rootContext(contexts, contextOffset(0));
+        }
     }
 
     class SharedStream extends RebufferingInputStream
@@ -189,10 +221,17 @@ public class OnDiskCursor<T> implements Cursor<T>
 
         public T deserialize(long startPos, int len)
         {
+            return deserialize(startPos, len, null, 0);
+        }
+
+        /// As above, giving the deserializer the context at `contextOffset` of `context`, unless that is null.
+        T deserialize(long startPos, int len, long[] context, int contextOffset)
+        {
             seekTo(startPos);
             try
             {
-                return deserializer.deserialize(this, len);
+                return context == null ? deserializer.deserialize(this, len)
+                                       : deserializer.deserialize(this, len, context, contextOffset);
             }
             catch (IOException e)
             {
@@ -208,6 +247,38 @@ public class OnDiskCursor<T> implements Cursor<T>
     public interface DataDeserializer<T>
     {
         T deserialize(DataInputPlus rdr, int length) throws IOException;
+
+        /// The size of the context that the content of a trie is read with, in `long`s, if its serialized form
+        /// depends on the content above it in the trie, e.g. because values are written as differences from the
+        /// ones above. 0, the default, says that it does not, and the methods below are then not used.
+        ///
+        /// The context is what the closest content above gives to the content below it, and the meaning of its
+        /// values is the deserializer's. The cursors keep it for the path that they are on, so that a deserializer
+        /// has no state, and pass it on to the cursors of tails. All content of a range trie, a deletion branch
+        /// included, is read with the context of the trie's root, which for a deletion branch is the context that
+        /// the node it belongs to gives to what is below it; the context of a deserializer of deletions must thus
+        /// be of the same size as the one of the live content it is used with, if both have one. (If only the
+        /// deletions do, every branch is read with their root context.) Ordered plain tries cannot have such
+        /// content. See "Content that depends on the content above it" in [OnDiskTrie.md](./OnDiskTrie.md).
+        default int contextSize()
+        {
+            return 0;
+        }
+
+        /// Sets the context for content that has no other content above it: the [#contextSize] values of `context`
+        /// from `offset`.
+        default void rootContext(long[] context, int offset)
+        {
+        }
+
+        /// Reads content whose form depends on the content above it. On entry, the [#contextSize] values of `context`
+        /// from `offset` are the context that the closest content above gives; on return they must be the context
+        /// that this content gives to the content below it, i.e. they are left as they are if it changes nothing.
+        /// What is left there is not used when the content is one of a range trie.
+        default T deserialize(DataInputPlus rdr, int length, long[] context, int offset) throws IOException
+        {
+            return deserialize(rdr, length);
+        }
     }
 
     /// The position in the trie of the next byte the reader handed to a [DataDeserializer] reads, for a deserializer
@@ -253,6 +324,27 @@ public class OnDiskCursor<T> implements Cursor<T>
 
     long[] stack = new long[3 * 16];
     int stackLength;
+
+    /// Room for the context at the root, for the one of a node with content below it, and for the scratch entry,
+    /// which is all that a cursor over a row takes.
+    private static final int INITIAL_CONTEXT_CAPACITY = 3;
+
+    /// The size of the context that content is read with, 0 if it does not depend on the content above it, see
+    /// [DataDeserializer#contextSize].
+    final int contextSize;
+    /// Whether all content is read with the context of the cursor's root, which is the case in range tries.
+    final boolean flatContext;
+    /// The contexts given by the content on the path to the current position, null if there is no context. Each
+    /// entry is the depth of the node that gave the context followed by its [#contextSize] values (see
+    /// [#contextOffset]). The first one is the context that applies at the root of the cursor, with the depth -1,
+    /// and the others are the ones of the nodes with content that the cursor is at or below, in the order of their
+    /// depths. One further entry is used as scratch space.
+    ///
+    /// A cursor that has been closed can still be asked for tails, possibly by several threads, so nothing is
+    /// modified to give a tail its context.
+    long[] contexts;
+    /// The index of the last context.
+    int contextTop;
 
     T content = null;
     OnDiskReadNodeType currentImpl;
@@ -457,18 +549,102 @@ public class OnDiskCursor<T> implements Cursor<T>
         int vintlen = readVIntLength(currentPos);
         int len = readContentLength(currentPos, vintlen);
         currentPos -= vintlen + len;
-        content = rdr.deserialize(currentPos, len);
+        content = contexts == null ? rdr.deserialize(currentPos, len) : deserializeWithContext(currentPos, len);
         if (content != null)
             currentEncodedPosition |= MAY_HAVE_CONTENT_BIT;
         return currentPos;
     }
 
+    /// Reads content away from the walk, e.g. the nearest content below the current position of a range cursor: the
+    /// content is read with the context that applies to the current node, and does not change it.
     final T readContentAtPos(long currentPos)
     {
         int vintlen = readVIntLength(currentPos);
         int len = readContentLength(currentPos, vintlen);
         currentPos -= vintlen + len;
-        return rdr.deserialize(currentPos, len);
+        if (contexts == null)
+            return rdr.deserialize(currentPos, len);
+        // The scratch entry is made first: making it can replace the array.
+        int offset = scratchContext(contextAbovePosition());
+        return rdr.deserialize(currentPos, len, contexts, offset);
+    }
+
+    /// Reads the content that the walk has reached, with the context that the content above it gives, and keeps the
+    /// context that it gives in turn for what the walk finds below it.
+    private T deserializeWithContext(long pos, int len)
+    {
+        if (flatContext)
+        {
+            int offset = scratchContext(0);
+            return rdr.deserialize(pos, len, contexts, offset);
+        }
+
+        int depth = Cursor.depth(currentEncodedPosition);
+        int above = contextTop;
+        while (above > 0 && contextDepth(above) >= depth)
+            --above;
+        contextTop = above;
+        // The scratch entry becomes the context of this node.
+        int offset = scratchContext(above);
+        T read = rdr.deserialize(pos, len, contexts, offset);
+        contexts[offset - 1] = depth;
+        contextTop = above + 1;
+        return read;
+    }
+
+    /// Where the values of the context with the given index start in [#contexts].
+    final int contextOffset(int index)
+    {
+        return index * (contextSize + 1) + 1;
+    }
+
+    private long contextDepth(int index)
+    {
+        return contexts[index * (contextSize + 1)];
+    }
+
+    /// Makes the entry after the last context a copy of the one with the given index, and returns the offset of
+    /// its values. This can replace [#contexts] with a longer array.
+    private int scratchContext(int index)
+    {
+        int offset = contextOffset(contextTop + 1);
+        if (offset + contextSize > contexts.length)
+            contexts = Arrays.copyOf(contexts, contexts.length * 2);
+        System.arraycopy(contexts, contextOffset(index), contexts, offset, contextSize);
+        return offset;
+    }
+
+    /// The index of the context that applies to the content of the node that the cursor is positioned on, i.e. the
+    /// one given by the closest content above the node. Must only be called if there are contexts.
+    final int contextAbovePosition()
+    {
+        if (flatContext)
+            return 0;
+        int depth = Cursor.depth(currentEncodedPosition);
+        int index = contextTop;
+        while (index > 0 && contextDepth(index) >= depth)
+            --index;
+        return index;
+    }
+
+    /// The index of the context that applies below the node that the cursor is positioned on, i.e. the one given by
+    /// the node's content, if it has any, or else by the closest content above it. Must only be called if there are
+    /// contexts.
+    final int contextBelowPosition()
+    {
+        int depth = Cursor.depth(currentEncodedPosition);
+        int index = contextTop;
+        while (index > 0 && contextDepth(index) > depth)
+            --index;
+        return index;
+    }
+
+    /// Sets the context that applies at the root of this cursor, which must not have moved yet, to the values at
+    /// `offset` of `context`. Nothing is done if this cursor's content has no context, or `context` is null.
+    final void setBaseContext(long[] context, int offset)
+    {
+        if (contexts != null && context != null)
+            System.arraycopy(context, offset, contexts, contextOffset(0), contextSize);
     }
 
     int getStackDepth(int stackIndex)
@@ -512,7 +688,11 @@ public class OnDiskCursor<T> implements Cursor<T>
         nodeCode = getStackNodeCode(stackIndex);
         nodeImplData = getStackNodeImplData(stackIndex);
         postCodePos = getStackPostCodePos(stackIndex);
-        currentEncodedPosition = Cursor.encode(getStackDepth(stackIndex), 0, Cursor.direction(currentEncodedPosition));
+        int depth = getStackDepth(stackIndex);
+        currentEncodedPosition = Cursor.encode(depth, 0, Cursor.direction(currentEncodedPosition));
+        // The walk continues with another child of the node at this depth, and has left everything deeper.
+        while (contextTop > 0 && contextDepth(contextTop) > depth)
+            --contextTop;
         return OnDiskReadNodeType.selectNodeImpl(nodeCode);
     }
 
