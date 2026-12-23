@@ -54,7 +54,7 @@ import static org.junit.Assert.assertTrue;
  */
 @RunWith(BMUnitRunner.class)
 @BMRule(name = "Count the payloads a trie partition update lays out to keep",
-        targetClass = "org.apache.cassandra.db.partitions.TriePartitionUpdateSerializer$ContentSerDe",
+        targetClass = "org.apache.cassandra.db.partitions.PartitionTriePayloads$Serializers$Live",
         targetMethod = "serialize(org.apache.cassandra.io.util.DataOutputPlus, java.lang.Object)",
         action = "org.apache.cassandra.db.MutationSerializationTest.layingOut($1)")
 public class MutationSerializationTest extends CQLTester

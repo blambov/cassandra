@@ -78,9 +78,11 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 ///   [org.apache.cassandra.db.partitions.TrieBackedPartition] over tails of the trie, which copies each row out of
 ///   the trie as the row is returned (see [TrieTableReader]).
 /// - The data file is the on-disk trie as it stands, with the payloads that the serialized form of a partition update
-///   has ([org.apache.cassandra.db.partitions.TriePartitionUpdateSerializer]), numbering the columns by their
-///   position among the columns of the sstable's serialization header. It has no metadata of its own, not even
-///   per partition, and is neither compressed nor encrypted.
+///   has ([org.apache.cassandra.db.partitions.PartitionTriePayloads]), numbering the columns by their position
+///   among the columns of the sstable's serialization header. The times of a payload are encoded against the
+///   payloads above it and not against the statistics of the sstable, so the branch of a partition does not depend
+///   on the sstable that it is in. The file has no metadata of its own, not even per partition, and is neither
+///   compressed nor encrypted.
 /// - It has no positions in the sense the row formats have. Whatever needs them for more than an estimate, or reads
 ///   the data file directly, is not supported: streaming an sstable of this format out, storage-attached and SASI
 ///   indexes, scrub and verify, compaction by sstable cursors (which falls back to iterators when one of its sources

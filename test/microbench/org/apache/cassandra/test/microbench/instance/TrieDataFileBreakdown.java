@@ -24,19 +24,20 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Locale;
 
+import org.apache.cassandra.db.partitions.PartitionTriePayloads;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 
 /// Says what the bytes of the data files of trie sstables are used for.
 ///
 /// A data file is one on-disk trie whose root is at the end of the file. [#add] visits every node of it from the
-/// root, reading the nodes as `OnDiskTrie.md` describes them and their payloads as `TriePartitionUpdateSerializer`
-/// writes them, and adds each byte to one of the categories that [#report] lists:
+/// root, reading the nodes as `OnDiskTrie.md` describes them and their payloads as [PartitionTriePayloads] describes
+/// them, and adds each byte to one of the categories that [#report] lists:
 /// - the bytes of the nodes that make up the paths (transition bytes, node codes, pointers to children, the bitmaps
 ///   of bitmap nodes, relays), by the part of the key that the path stands for: token and partition key, clustering,
 ///   column, cell path;
 /// - the bytes of the nodes that hold content (node code, the length of the content, the pointer to a deletion
-///   branch) and of the content itself (tag and flags, timestamp, local deletion time and TTL, value), by what the
+///   branch) and of the content itself (flags, timestamp, TTL and local deletion time, value), by what the
 ///   content is: partition marker, row marker, complex column marker, cell;
 /// - the paths and the markers of the deletion branches, which are not taken apart further;
 /// - padding, which is what no node covers: the page-aware writer leaves it where nothing fits the rest of a page.
@@ -78,20 +79,13 @@ public class TrieDataFileBreakdown
     private static final int CODE = 0;
     private static final int LENGTH = 1;
     private static final int BRANCH_POINTER = 2;
-    private static final int TAG = 3;
+    private static final int FLAGS = 3;
     private static final int TIMESTAMP = 4;
     private static final int EXPIRATION = 5;
     private static final int VALUE = 6;
-    private static final String[] CONTENT_PARTS = { "node code", "content length", "deletion branch pointer", "tag and flags", "timestamp", "local deletion time and ttl", "value" };
+    private static final String[] CONTENT_PARTS = { "node code", "content length", "deletion branch pointer", "flags", "timestamp", "ttl and local deletion time", "value" };
 
-    // The tags and cell flags of TriePartitionUpdateSerializer, which keeps them to itself.
-    private static final int TAG_LIVENESS = 4;
-    private static final int TAG_COMPLEX_MARKER = 5;
-    private static final int TAG_PARTITION_MARKER = 6;
-    private static final int TAG_EMPTY_LIVENESS = 8;
-    private static final int TAG_CELL = 9;
-    private static final int CELL_IS_DELETED = 1;
-    private static final int CELL_IS_EXPIRING = 2;
+    private static final int[] EXPIRATION_FLAGS = { PartitionTriePayloads.HAS_TTL, PartitionTriePayloads.HAS_LOCAL_TIME };
 
     private final long[][] paths = new long[LEVELS.length][PATH_PARTS.length];
     private final long[][] contents = new long[KINDS.length][CONTENT_PARTS.length];
@@ -216,68 +210,47 @@ public class TrieDataFileBreakdown
         }
 
         int position = start + 1;
-        int tag = buffer.get(start);
-        switch (tag)
+        int flags = buffer.get(start);
+        switch (flags & PartitionTriePayloads.KIND_MASK)
         {
-            case TAG_PARTITION_MARKER:
+            case PartitionTriePayloads.KIND_PARTITION:
                 kind = PARTITION;
                 levelBelow = CLUSTERING;
-                contents[kind][TAG] += 1;
                 break;
-            case TAG_COMPLEX_MARKER:
+            case PartitionTriePayloads.KIND_COMPLEX_COLUMN:
                 kind = COMPLEX_COLUMN;
                 levelBelow = CELL_PATH;
-                contents[kind][TAG] += 1;
                 break;
-            case TAG_EMPTY_LIVENESS:
+            case PartitionTriePayloads.KIND_ROW:
                 kind = ROW;
                 levelBelow = COLUMN;
-                contents[kind][TAG] += 1;
                 break;
-            case TAG_LIVENESS:
-            {
-                kind = ROW;
-                levelBelow = COLUMN;
-                boolean isExpiring = buffer.get(position++) != 0;
-                contents[kind][TAG] += 2;
-                int size = vintSize(position);
-                contents[kind][TIMESTAMP] += size;
-                position += size;
-                if (isExpiring)
-                {
-                    for (int i = 0; i < 2; ++i)
-                    {
-                        size = vintSize(position);
-                        contents[kind][EXPIRATION] += size;
-                        position += size;
-                    }
-                }
-                break;
-            }
-            case TAG_CELL:
-            {
+            default:
                 kind = CELL;
                 levelBelow = level;
-                int flags = buffer.get(position++);
-                contents[kind][TAG] += 2;
-                int size = vintSize(position);
-                contents[kind][TIMESTAMP] += size;
-                position += size;
-                int expirationFields = (flags & CELL_IS_EXPIRING) != 0 ? 2 : (flags & CELL_IS_DELETED) != 0 ? 1 : 0;
-                for (int i = 0; i < expirationFields; ++i)
-                {
-                    size = vintSize(position);
-                    contents[kind][EXPIRATION] += size;
-                    position += size;
-                }
-                if (position > start + length)
-                    break;  // reported below
-                contents[kind][VALUE] += start + length - position;
-                position = start + length;
                 break;
+        }
+        contents[kind][FLAGS] += 1;
+        if ((flags & PartitionTriePayloads.HAS_TIMESTAMP) != 0)
+        {
+            int size = vintSize(position);
+            contents[kind][TIMESTAMP] += size;
+            position += size;
+        }
+        for (int flag : EXPIRATION_FLAGS)
+        {
+            if ((flags & flag) != 0)
+            {
+                int size = vintSize(position);
+                contents[kind][EXPIRATION] += size;
+                position += size;
             }
-            default:
-                throw new IllegalStateException("Unknown content tag " + tag + " at " + start);
+        }
+        // The value of a cell is the rest of its payload.
+        if (kind == CELL && position <= start + length)
+        {
+            contents[kind][VALUE] += start + length - position;
+            position = start + length;
         }
         if (position != start + length)
             throw new IllegalStateException("The payload at " + start + " (" + KINDS[kind] + ") has " + length +

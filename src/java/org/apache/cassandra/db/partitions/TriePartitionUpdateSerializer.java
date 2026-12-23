@@ -21,21 +21,14 @@ package org.apache.cassandra.db.partitions;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
-import java.util.Objects;
 
 import org.agrona.collections.Object2IntHashMap;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.DeletionTime;
-import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.TypeSizes;
-import org.apache.cassandra.db.marshal.ByteBufferAccessor;
-import org.apache.cassandra.db.rows.BufferCellData;
-import org.apache.cassandra.db.rows.Cell;
-import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
@@ -46,7 +39,6 @@ import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskNodeWriter;
-import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.io.util.CountingDataOutputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -62,8 +54,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
  * Encodes partition key, whether the update is empty, row and tombstone counts, data size footprint,
  * {@link SerializationHeader}, the index the trie keys each of the header's columns by, and writes the update's
  * deletion-aware trie in the on-disk trie format
- * with {@link OnDiskDeletionAwareTrieWriter}, node payloads being encoded by {@link ContentSerDe} in the live branch
- * and by {@link MarkerSerDe} in the deletion branches.
+ * with {@link OnDiskDeletionAwareTrieWriter}, node payloads being encoded as {@link PartitionTriePayloads} describes.
  * <p>
  * Clusterings and cell paths are written only as the trie's keys, and are read back from them through byte-comparable
  * decoding, which gives a value equal to the one written under its type's comparison but not always the same bytes:
@@ -72,27 +63,6 @@ import org.apache.cassandra.utils.ByteBufferUtil;
  */
 public class TriePartitionUpdateSerializer
 {
-    // Tags 0 to 3 are unused, and 3 is reserved: do not reuse it.
-    private static final int TYPE_LIVENESS = 4;
-    private static final int TYPE_COMPLEX_MARKER = 5;
-    private static final int TYPE_PARTITION_MARKER = 6;
-    private static final int TYPE_TRIE_TOMBSTONE_MARKER = 7;
-    /// [LivenessInfo#EMPTY], which marks a row written without primary key liveness (an UPDATE rather than an
-    /// INSERT). Readers compare against it by identity, so it must come back as that instance, and it carries
-    /// nothing worth encoding.
-    private static final int TYPE_EMPTY_LIVENESS = 8;
-    private static final int TYPE_CELL = 9;
-
-    /// The flags a cell's payload starts with after its tag. Its timestamp follows, then its local deletion time if it
-    /// is deleted or expiring and its TTL if it is expiring, and its value takes the rest of the payload, whose length
-    /// the trie records. Its column and cell path are not written: the cell's key in the trie gives them. Nor is whether
-    /// it is a counter: a cell is one if it is not deleted and its table is a counter table, all of whose columns
-    /// outside the primary key hold counters. The writer never sets both flags. The other bits are not used, and
-    /// readers ignore them, so they are free for future flags that add no field: the reader takes the rest of the
-    /// payload as the value, so a flag that adds or moves a field needs a new messaging version.
-    private static final int CELL_IS_DELETED = 0x01;
-    private static final int CELL_IS_EXPIRING = 0x02;
-
     /// Flag of the update (in the byte that also has `IS_EMPTY`) set when the nodes of the trie list their children
     /// with the last one closest to the node rather than the first, see [OnDiskCursor.ChildOrder]. Which of the two
     /// applies follows from the direction that the trie is walked in to write it. Unlike the unused flags, this one
@@ -153,7 +123,7 @@ public class TriePartitionUpdateSerializer
         SerializationHeader.serializer.serializeForMessaging(header, null, out, true);
         serializeColumnIndexes(trieUpdate.metadata(), header.columns(), out);
 
-        writeTrie(trieUpdate, header, out, trieWalkDirection);
+        writeTrie(trieUpdate, out, trieWalkDirection);
     }
 
     /// Writes the index the update's trie keys each of the header's columns by, static ones first: the column's position
@@ -230,14 +200,12 @@ public class TriePartitionUpdateSerializer
     /// under the room the output has, less the one byte its length takes at the least, so that the layout stops as
     /// soon as the trie cannot fit, and the output decides on one that can.
     private static void writeTrie(TriePartitionUpdate trieUpdate,
-                                  SerializationHeader header,
                                   DataOutputPlus out,
                                   Direction walkDirection) throws IOException
     {
         try (DataOutputBuffer trieBytes = new DataOutputBuffer())
         {
             layOut(trieUpdate,
-                   header,
                    out instanceof LimitedDataOutputPlus
                    ? new LimitedDataOutputPlus(trieBytes, ((LimitedDataOutputPlus) out).remaining() - 1)
                    : trieBytes,
@@ -249,9 +217,10 @@ public class TriePartitionUpdateSerializer
     }
 
     /// Lays the update's trie out in the on-disk trie format, from a walk in the given direction.
-    private static void layOut(TriePartitionUpdate trieUpdate, SerializationHeader header, DataOutputPlus out, Direction walkDirection) throws IOException
+    private static void layOut(TriePartitionUpdate trieUpdate, DataOutputPlus out, Direction walkDirection) throws IOException
     {
-        OnDiskDeletionAwareTrieWriter.write(trieUpdate.trie(), new ContentSerDe(header), new MarkerSerDe(header), out, TRIE_NODE_WRITER, walkDirection);
+        PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers();
+        OnDiskDeletionAwareTrieWriter.write(trieUpdate.trie(), serializers.live(), serializers.deletions(), out, TRIE_NODE_WRITER, walkDirection);
     }
 
     /**
@@ -296,8 +265,8 @@ public class TriePartitionUpdateSerializer
         ByteBuffer trieBytes = ByteBufferUtil.readWithVIntLength(in);
         DeletionAwareTrie<Object, TrieTombstoneMarker> trie =
             OnDiskDeletionAwareTrie.open(trieBytes,
-                                         new ContentSerDe(header, desHelper, metadata.isCounter()),
-                                         new MarkerSerDe(header),
+                                         PartitionTriePayloads.liveDeserializer(desHelper, metadata.isCounter()),
+                                         PartitionTriePayloads.deletionDeserializer(),
                                          TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                          (flags & LAST_CHILD_CLOSEST) != 0 ? OnDiskCursor.ChildOrder.LAST_CLOSEST
                                                                            : OnDiskCursor.ChildOrder.FIRST_CLOSEST,
@@ -363,18 +332,18 @@ public class TriePartitionUpdateSerializer
                + TypeSizes.sizeofUnsignedVInt(trieUpdate.dataSize())
                + SerializationHeader.serializer.serializedSizeForMessaging(header, null, true)
                + columnIndexesSerializedSize(trieUpdate.metadata(), header.columns())
-               + serializedTrieSize(trieUpdate, header);
+               + serializedTrieSize(trieUpdate);
     }
 
-    /// Sizing the trie means writing it: [OnDiskTrieWriter] emits nodes as the walk ascends and the
+    /// Sizing the trie means writing it: [OnDiskDeletionAwareTrieWriter] emits nodes as the walk ascends and the
     /// total is only known at the end, so unlike the previous format there is no cheap size to read
     /// off the structure. It is written to an output that only counts the bytes.
-    private static long serializedTrieSize(TriePartitionUpdate trieUpdate, SerializationHeader header)
+    private static long serializedTrieSize(TriePartitionUpdate trieUpdate)
     {
         try
         {
             CountingDataOutputPlus trieBytes = new CountingDataOutputPlus();
-            layOut(trieUpdate, header, trieBytes, TRIE_WALK_DIRECTION);
+            layOut(trieUpdate, trieBytes, TRIE_WALK_DIRECTION);
             long trieLength = trieBytes.position();
             return TypeSizes.sizeofUnsignedVInt(trieLength) + trieLength;
         }
@@ -384,311 +353,6 @@ public class TriePartitionUpdateSerializer
             // that cannot report one. The destination only counts bytes, so the only way here
             // is a failure to encode a payload, which the write path reports as IOException.
             throw new UncheckedIOException(e);
-        }
-    }
-
-    // The payloads of the trie of a partition update are also the payloads of other tries with the same content, e.g.
-    // the trie of an sstable, which the following give access to. The header gives the base of the timestamps, deletion
-    // times and TTLs, and the form of deletion times.
-
-    /// The serializer of the payloads of the live branch of a trie of partitions: [CellData], [LivenessInfo], and the
-    /// complex column and partition markers.
-    public static OnDiskTrieWriter.DataSerializer<Object> contentSerializer(SerializationHeader header)
-    {
-        return new ContentSerDe(header);
-    }
-
-    /// The deserializer of what [#contentSerializer] writes with the same header. Cells are read as [CellData], which
-    /// do not hold a column: the cell's key in the trie gives it.
-    ///
-    /// @param isCounterTable whether the trie is of a counter table, all of whose cells that are not deleted are counters
-    public static OnDiskCursor.DataDeserializer<Object> contentDeserializer(SerializationHeader header, DeserializationHelper helper, boolean isCounterTable)
-    {
-        return new ContentSerDe(header, helper, isCounterTable);
-    }
-
-    /// The serializer of the deletion markers of the deletion branches of a trie of partitions.
-    public static OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> markerSerializer(SerializationHeader header)
-    {
-        return new MarkerSerDe(header);
-    }
-
-    /// The deserializer of what [#markerSerializer] writes with the same header.
-    public static OnDiskCursor.DataDeserializer<TrieTombstoneMarker> markerDeserializer(SerializationHeader header)
-    {
-        return new MarkerSerDe(header);
-    }
-
-    /// A payload is read to the end of its slot and no further, so a read that stops anywhere else has been given bytes
-    /// the writer did not write.
-    private static void checkReadToEnd(DataInputPlus in, long start, int length) throws IOException
-    {
-        long read = OnDiskCursor.position(in) - start;
-        if (read != length)
-            throw new IOException("Read " + read + " bytes of a payload of " + length);
-    }
-
-    /**
-     * Encodes and decodes the payloads of the trie's live branch, each behind a tag: {@link CellData},
-     * {@link LivenessInfo}, and the row and partition markers.
-     */
-    private static final class ContentSerDe implements OnDiskTrieWriter.DataSerializer<Object>, OnDiskCursor.DataDeserializer<Object>
-    {
-        private final SerializationHeader header;
-        /// Only set for reading.
-        private final DeserializationHelper desHelper;
-        /// Only set for reading.
-        private final boolean isCounterTable;
-
-        /// For writing.
-        ContentSerDe(SerializationHeader header)
-        {
-            this.header = header;
-            this.desHelper = null;
-            this.isCounterTable = false;
-        }
-
-        /// For reading.
-        ContentSerDe(SerializationHeader header, DeserializationHelper desHelper, boolean isCounterTable)
-        {
-            this.header = header;
-            this.desHelper = desHelper;
-            this.isCounterTable = isCounterTable;
-        }
-
-        @Override
-        public void serialize(DataOutputPlus out, Object content) throws IOException
-        {
-            if (content instanceof CellData)                     { out.writeByte(TYPE_CELL); serializeCell((CellData<?, ?>) content, out); return; }
-            if (content instanceof LivenessInfo)                 { serializeLiveness((LivenessInfo) content, out); return; }
-            if (content == TrieBackedRow.COMPLEX_COLUMN_MARKER)  { out.writeByte(TYPE_COMPLEX_MARKER); return; }
-            if (content == TrieBackedPartition.PARTITION_MARKER) { out.writeByte(TYPE_PARTITION_MARKER); return; }
-
-            throw new IllegalArgumentException("Unknown content type in trie: " + content.getClass().getName());
-        }
-
-        @Override
-        public Object deserialize(DataInputPlus in, int length) throws IOException
-        {
-            long start = OnDiskCursor.position(in);
-            Object content = deserializeContent(in, start + length);
-            checkReadToEnd(in, start, length);
-            return content;
-        }
-
-        /// `end` is the position the payload ends at.
-        private Object deserializeContent(DataInputPlus in, long end) throws IOException
-        {
-            int type = in.readByte();
-            switch (type)
-            {
-                case TYPE_CELL:                  return deserializeCell(in, end);
-                case TYPE_LIVENESS:              return deserializeLiveness(in);
-                case TYPE_EMPTY_LIVENESS:        return LivenessInfo.EMPTY;
-                case TYPE_COMPLEX_MARKER:        return TrieBackedRow.COMPLEX_COLUMN_MARKER;
-                case TYPE_PARTITION_MARKER:      return TrieBackedPartition.PARTITION_MARKER;
-                default:                         throw new IOException("Unknown content type tag: " + type);
-            }
-        }
-
-        private <V> void serializeCell(CellData<V, ?> cell, DataOutputPlus out) throws IOException
-        {
-            boolean isDeleted = cell.isTombstone();
-            boolean isExpiring = cell.isExpiring();
-            int flags = 0;
-            if (isDeleted)
-                flags |= CELL_IS_DELETED;
-            else if (isExpiring)
-                flags |= CELL_IS_EXPIRING;
-            out.writeByte(flags);
-
-            header.writeTimestamp(cell.timestamp(), out);
-            if (isDeleted || isExpiring)
-                header.writeLocalDeletionTime(cell.localDeletionTime(), out);
-            if (isExpiring)
-                header.writeTTL(cell.ttl(), out);
-            cell.accessor().write(cell.value(), out);
-        }
-
-        /// Reads the cell's data as [Cell.Serializer#deserialize] reads a cell's, from the layout [#CELL_IS_DELETED]
-        /// describes.
-        private CellData<?, ?> deserializeCell(DataInputPlus in, long end) throws IOException
-        {
-            int flags = in.readUnsignedByte();
-            boolean isDeleted = (flags & CELL_IS_DELETED) != 0;
-            boolean isExpiring = (flags & CELL_IS_EXPIRING) != 0;
-            // Cell.Serializer asks the cell's column, which the payload does not have, but every column of a counter
-            // table outside its primary key holds counters (AbstractType#validateForColumn), and a counter cannot
-            // expire, so a cell of a counter table is a counter if it is not deleted.
-            boolean isCounter = isCounterTable && !isDeleted;
-
-            long timestamp = header.readTimestamp(in);
-            long localDeletionTime = isDeleted || isExpiring ? header.readLocalDeletionTime(in) : CellData.NO_DELETION_TIME;
-            int ttl = isExpiring ? header.readTTL(in) : CellData.NO_TTL;
-            if (ttl < 0)
-                throw new IOException("Invalid TTL: " + ttl);
-
-            long valueLength = end - OnDiskCursor.position(in);
-            if (valueLength < 0)
-                throw new IOException("Cell read " + -valueLength + " bytes past the end of its payload");
-            ByteBuffer value = ByteBufferUtil.read(in, (int) valueLength);
-            // An empty value has no shards to clear, and Cell.Serializer does not clear one either.
-            if (isCounter && valueLength > 0)
-                value = desHelper.maybeClearCounterValue(value, ByteBufferAccessor.instance);
-
-            localDeletionTime = Cell.decodeLocalDeletionTime(localDeletionTime, ttl, desHelper);
-            return new BufferCellData(value, timestamp, localDeletionTime, ttl, isCounter);
-        }
-
-        /// Writes the tag as well, as there is one for [LivenessInfo#EMPTY] and one for any other liveness. Any empty
-        /// liveness is written as [LivenessInfo#EMPTY], so that only that instance can come back.
-        private void serializeLiveness(LivenessInfo info, DataOutputPlus out) throws IOException
-        {
-            if (info.isEmpty())
-            {
-                out.writeByte(TYPE_EMPTY_LIVENESS);
-                return;
-            }
-
-            out.writeByte(TYPE_LIVENESS);
-            boolean isExpiring = info.isExpiring();
-            out.writeBoolean(isExpiring);
-            header.writeTimestamp(info.timestamp(), out);
-            if (isExpiring)
-            {
-                header.writeTTL(info.ttl(), out);
-                header.writeLocalDeletionTime(info.localExpirationTime(), out);
-            }
-        }
-
-        private LivenessInfo deserializeLiveness(DataInputPlus in) throws IOException
-        {
-            boolean isExpiring = in.readBoolean();
-            long ts = header.readTimestamp(in);
-            if (ts == LivenessInfo.NO_TIMESTAMP)
-                throw new IOException("Empty liveness under the tag of a non-empty one");
-            if (isExpiring)
-            {
-                int ttl = header.readTTL(in);
-                long localExp = header.readLocalDeletionTime(in);
-                return LivenessInfo.withExpirationTime(ts, ttl, localExp);
-            }
-            return LivenessInfo.create(ts, 0);
-        }
-    }
-
-    /**
-     * Encodes and decodes the deletion markers of the trie's deletion branches, each behind
-     * {@link #TYPE_TRIE_TOMBSTONE_MARKER}, the only tag a deletion branch can hold.
-     */
-    private static final class MarkerSerDe implements OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker>, OnDiskCursor.DataDeserializer<TrieTombstoneMarker>
-    {
-        static
-        {
-            // MarkerSerDe records the level marker as one boolean, so it can only encode ROW. A second constant needs a format change.
-            assert TrieTombstoneMarker.LevelMarker.values().length == 1 : "MarkerSerDe encodes only the ROW level marker";
-        }
-
-        private final SerializationHeader header;
-
-        MarkerSerDe(SerializationHeader header)
-        {
-            this.header = header;
-        }
-
-        @Override
-        public void serialize(DataOutputPlus out, TrieTombstoneMarker marker) throws IOException
-        {
-            out.writeByte(TYPE_TRIE_TOMBSTONE_MARKER);
-            serializeTrieTombstoneMarker(marker, out);
-        }
-
-        @Override
-        public TrieTombstoneMarker deserialize(DataInputPlus in, int length) throws IOException
-        {
-            long start = OnDiskCursor.position(in);
-            int type = in.readByte();
-            if (type != TYPE_TRIE_TOMBSTONE_MARKER)
-                throw new IOException("Unexpected content type tag " + type + " in a deletion branch");
-            TrieTombstoneMarker marker = deserializeTrieTombstoneMarker(in);
-            checkReadToEnd(in, start, length);
-            return marker;
-        }
-
-        /**
-         * Serializes a {@link TrieTombstoneMarker.Covering} instance (boolean presence tag, {@link DeletionTime}, and {@link TrieTombstoneMarker.Kind} ordinal).
-         */
-        private void serializeCovering(TrieTombstoneMarker.Covering covering, DataOutputPlus out) throws IOException
-        {
-            if (covering == null)
-            {
-                out.writeBoolean(false);
-            }
-            else
-            {
-                out.writeBoolean(true);
-                header.writeDeletionTime(covering, out);
-                out.writeByte(covering.deletionKind().ordinal());
-            }
-        }
-
-        private static final TrieTombstoneMarker.Kind[] KINDS = TrieTombstoneMarker.Kind.values();
-
-        /**
-         * Deserializes a {@link TrieTombstoneMarker.Covering} instance from stream.
-         */
-        private TrieTombstoneMarker.Covering deserializeCovering(DataInputPlus in) throws IOException
-        {
-            if (!in.readBoolean())
-                return null;
-            DeletionTime dt = header.readDeletionTime(in);
-            if (dt.isLive())
-                throw new IOException("Live deletion time in a deletion marker");
-            int ordinal = in.readByte() & 0xFF;
-            if (ordinal >= KINDS.length)
-                throw new IOException("Invalid TrieTombstoneMarker.Kind ordinal: " + ordinal);
-            return TrieTombstoneMarker.covering(dt, KINDS[ordinal]);
-        }
-
-        /**
-         * Serializes a {@link TrieTombstoneMarker} across left, right, and point deletion bounds.
-         */
-        private void serializeTrieTombstoneMarker(TrieTombstoneMarker marker, DataOutputPlus out) throws IOException
-        {
-            serializeCovering(marker.leftDeletion(), out);
-            serializeCovering(marker.rightDeletion(), out);
-            serializeCovering(marker.pointDeletion(), out);
-            boolean hasRowLevelMarker = marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW);
-            // A point deletion is read back without a level marker; one that had it would lose it unnoticed.
-            assert marker.pointDeletion() == null || !hasRowLevelMarker : "Point deletion with a row level marker: " + marker;
-            out.writeBoolean(hasRowLevelMarker);
-        }
-
-        /**
-         * Deserializes a {@link TrieTombstoneMarker} from stream.
-         */
-        private TrieTombstoneMarker deserializeTrieTombstoneMarker(DataInputPlus in) throws IOException
-        {
-            TrieTombstoneMarker.Covering left = deserializeCovering(in);
-            TrieTombstoneMarker.Covering right = deserializeCovering(in);
-            TrieTombstoneMarker.Covering point = deserializeCovering(in);
-            boolean hasRowLevelMarker = in.readBoolean();
-            TrieTombstoneMarker.LevelMarker levelMarker = hasRowLevelMarker ? TrieTombstoneMarker.LevelMarker.ROW : null;
-
-            if (point != null)
-            {
-                // A point deletion with the same deletion on both sides is built with one instance for both.
-                if (left != null && left.equals(right))
-                    return new TrieTombstoneMarker.Point(point, left);
-                return new TrieTombstoneMarker.Point(point, left, right);
-            }
-
-            // Every marker the writer writes changes something; make would return a bare covering deletion, or nothing,
-            // for one that does not.
-            if (levelMarker == null && Objects.equals(left, right))
-                throw new IOException("Deletion marker with the same deletion on both sides and nothing else: " + left);
-
-            return TrieTombstoneMarker.make(left, right, levelMarker);
         }
     }
 }

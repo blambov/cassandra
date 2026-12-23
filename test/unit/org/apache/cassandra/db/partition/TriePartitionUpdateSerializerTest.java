@@ -61,6 +61,7 @@ import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.BTreePartitionData;
 import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
+import org.apache.cassandra.db.partitions.PartitionTriePayloads;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.TriePartitionUpdate;
@@ -99,6 +100,15 @@ import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.btree.BTree;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.DELETION_HAS_LOCAL_TIME;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.DELETION_KIND_MASK;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.HAS_LOCAL_TIME;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.HAS_TIMESTAMP;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.KIND_CELL;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.MARKER_HAS_LEFT;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.MARKER_ROW_LEVEL;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.STATE_DELETED;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.STATE_EXPIRING;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -261,35 +271,33 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         createRichTable();
 
         assertWireBytes("rich update", viaBTree(richUpdate()),
-                        "046b65793000030380fdfffffadfb5522583e8ffffffffffa9ff6bdc00020173027373020176016d00010001814f070183"
-                        + "e800010100000000000c604007010000000183e8000100000c6040070183e800010100000000000c2040070100000001"
-                        + "83e8000100000c2040070183e700030100000000000c07010000000183e7000300000cf6014007010000000100000000"
-                        + "010b07010000000100000000010bf73840655647381e140905018c00008042070183e700030100000000000c07010000"
-                        + "000183e7000300000cf6014007010000000100000000010b07010000000100000000010bf73640188007010000000000"
-                        + "0008070001000000000008f7090083e800000021080040040083e804f53840090083e83205380041090083e831053800"
-                        + "410962618040400501f5090083e80000000b0809010080040083e804f538403003018000008042090083e80438004109"
-                        + "0083e8043800410879788040400501f5090083e8000000070809010080040083e804f52c4018807b010601f7");
+                        "046b65793000030380fdfffffadfb5522583e8ffffffffffa9ff6bdc00020173027373020176016d00010001810303108b"
+                        + "b81987d08bb8096040031987d08bb8108bb809604003108bb81987d08bb8092040031987d08bb8108bb809204003108bb8"
+                        + "1b87ce8bb809031b87ce8bb8108bb809f6014019108bb80419108bb804f73840483c30241e140905018c0000804203108b"
+                        + "b81b87ce8bb809031b87ce8bb8108bb809f6014019108bb80419108bb804f72240188002108bb80401108bb804f7040000"
+                        + "00210500401587d003f538400432023800410431023800410662618040400201f5040000000b05060100801587d003f538"
+                        + "402603018000008042040138004104013800410579788040400201f5040000000705060100801587d003f5224018806301"
+                        + "13fe0c8e908c40782f09f7");
         assertWireBytes("row deletion only", viaBTree(build(builder -> builder.timestamp(1999).nowInSec(1500).row(1).delete())),
-                        "046b65793000000119fffffadfb5522587cfffffffffffa9ff6bdc0000001e070100000200000108070001000002000108"
-                        + "f638010000804045000601f6");
+                        "046b65793000000119fffffadfb5522587cfffffffffffa9ff6bdc0000001e12128bb80411128bb804f638010000804045"
+                        + "0013fe0c8e908c40706109f6");
         assertWireBytes("expiring row", viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).ttl(60).row(1).add("v", 11))),
-                        "046b6579300001003dfffffadfb5522587d0ffffffffffa9ff6c183c00010176001e09020000000000000b090040040100"
-                        + "000005f538010000804440400601f5");
+                        "046b6579300001003dfffffadfb5522587d0ffffffffffa9ff6c183c000101760023488bb80000000b070040498bb803f5"
+                        + "380100008044404033fe0c8e908c40705f3c0af5");
         assertWireBytes("row without primary key liveness",
                         viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).noPrimaryKeyLivenessInfo().add("v", 11))),
-                        "046b65793000010031fffffadfb5522587d000000001017600180900000000000b0700400801f538010000804440400601"
-                        + "f5");
+                        "046b65793000010031fffffadfb5522587d0000000010176001e040000000b0500400101f5380100008044404013fe0c8e"
+                        + "908c40705f09f5");
         assertWireBytes("deletions only", viaBTree(build(builder -> {
                             builder.timestamp(1000).nowInSec(1500).delete();
                             builder.timestamp(2000).nowInSec(1500);
                             builder.addRangeTombstone().start(5).end(9).inclStart().exclEnd();
                         })),
-                        "046b65793000000200fffffadfb5522583e8ffffffffffa9ff6bdc0000003f070183e800010100000000000c2040070100"
-                        + "00000183e8000100000c20400f090580000080424040070100000000000008070001000000000008f7000601f6");
+                        "046b65793000000200fffffadfb5522583e8ffffffffffa9ff6bdc0000003903108bb81987d08bb8092040031987d08bb8"
+                        + "108bb80920400c09058000008042404002108bb80401108bb804f70013fe0c8e908c40782f09f6");
         assertWireBytes("point deletion inside a range tombstone", pointDeletionInsideRange(),
-                        "046b65793000000100fffffadfb5522587cfffffffffffa9ff6bdc00020173027373020176016d00010001360701000001"
-                        + "00000008604007010000010100000101010002000e384007000100000100000820401c0b090605840000804043000601"
-                        + "f6");
+                        "046b65793000000100fffffadfb5522587cfffffffffffa9ff6bdc00020173027373020176016d000100013002118bb804"
+                        + "60400d118bb81a028bb808384001118bb804204012070906058400008040430013fe0c8e908c40706109f6");
         // The trie keys a column by its index among the table's columns, which the indexes after the header record for
         // the columns it lists, and not by its index among those: 1 and not 0 here, for the static column and the
         // regular one alike. A cell does not name its column.
@@ -299,17 +307,16 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
                             builder.row().add("ss", ImmutableSet.of("x"));
                             builder.row(1).add("m", ImmutableMap.of("a", "1"));
                         })),
-                        "046b65793000020071fffffadfb5522587cfffffffffffa9ff6bdc000102737301016d0101808607010000030000000807"
-                        + "0001000003000008f60140070000000105070000000105f7380100008044070100000300000008070001000003000008"
-                        + "f60140070000000105070000000105f72240188009000131043800614240400501f5014004000103f538010000804409"
-                        + "0001033800784240400501f5014004000103f51440188033010601f7");
+                        "046b65793000020071fffffadfb5522587cfffffffffffa9ff6bdc000102737301016d01016802138bb80401138bb804f6"
+                        + "014010011001f738010000804402138bb80401138bb804f6014010011001f7124018800431023800614240400201f50140"
+                        + "150202f538010000804404013800784240400201f50140150202f5114018802d0113fe0c8e908c40706109f7");
         assertWireBytes("cell tombstone", viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).delete("v"))),
-                        "046b6579300001002dfffffadfb5522587d0ffffffffffa9ff6bdc000001017600170901000004004004000003f5380100"
-                        + "00804440400601f5");
+                        "046b6579300001002dfffffadfb5522587d0ffffffffffa9ff6bdc0000010176001c4c8bb80300400501f5380100008044"
+                        + "404013fe0c8e908c40705f09f5");
         assertWireBytes("map element deletion",
                         viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).appendAll("m", Collections.singletonMap("a", null)))),
-                        "046b6579300001003afffffadfb5522587d0ffffffffffa9ff6bdc000001016d012009010000043800614240400501f501"
-                        + "4004000003f538010000804440400601f5");
+                        "046b6579300001003afffffadfb5522587d0ffffffffffa9ff6bdc000001016d01254c8bb8033800614240400201f50140"
+                        + "0501f5380100008044404013fe0c8e908c40705f09f5");
 
         // An update that counts no row and no tombstone is flagged empty if it is (01 after the key), and not if it
         // holds the deletion of a collection, which neither count includes as the trie update builder counts (00).
@@ -318,11 +325,11 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         assertWireBytes("empty update",
                         TriePartitionUpdate.asTrieUpdate(PartitionUpdate.emptyUpdate(currentTableMetadata(),
                                                                                      currentTableMetadata().partitioner.decorateKey(ByteBufferUtil.bytes("key0")))),
-                        "046b65793001000000ff7ffadfb552257fff00000000020601");
+                        "046b65793001000000ff7ffadfb552257fff00000000020301");
         assertWireBytes("collection deletion only, built",
                         viaTrieBuilder(BTreePartitionUpdate.asBTreeUpdate(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).noPrimaryKeyLivenessInfo().delete("m")))),
-                        "046b65793000000000fffffadfb5522587d0ffffffffffa9ff6bdc000001016d012d0701000003000000080700010000"
-                        + "03000008f60140070000000105070000000105f738010000804045000601f6");
+                        "046b65793000000000fffffadfb5522587d0ffffffffffa9ff6bdc000001016d012502138bb80401138bb804f601401001"
+                        + "1001f7380100008040450013fe0c8e908c40705f09f6");
 
         // Through the entry point the mutation path uses: the table id, then the format byte of the trie encoding.
         TriePartitionUpdate update = richUpdate();
@@ -343,8 +350,8 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         createTable("CREATE TABLE %s (k text, c int, cnt counter, PRIMARY KEY(k, c))");
         assertWireBytes("counter update",
                         viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).add("cnt", CounterContext.instance().createUpdate(5L)))),
-                        "046b65793000010051fffffadfb5522587d00000000103636e74003a090000000100000000000000000000c00000000000"
-                        + "00000000000000000001000000000000000527004004000003f538010000804440400601f5");
+                        "046b65793000010051fffffadfb5522587d00000000103636e74003e04000100000000000000000000c000000000000000"
+                        + "000000000000000100000000000000052500400501f5380100008044404013fe0c8e908c40705f09f5");
     }
 
     /**
@@ -723,7 +730,7 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         assertSame(LivenessInfo.EMPTY, read.withUpdatedTimestamps(3000).rowIterator().next().primaryKeyLivenessInfo());
         assertEquals(withoutLiveness, read);
 
-        assertTrue(serialize(withoutLiveness).length < serialize(withLiveness).length);
+        assertTrue(serialize(withoutLiveness).length <= serialize(withLiveness).length);
     }
 
     /**
@@ -1459,117 +1466,9 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
     }
 
     /**
-     * A deletion branch holds deletion markers only, so a payload in one that is tagged as live content is corrupt. It
-     * must be rejected the way the reader rejects other corrupt bytes, rather than be read as live content.
-     */
-    @Test
-    public void testLiveContentTagInDeletionBranchIsRejected() throws Throwable
-    {
-        createRichTable();
-        TriePartitionUpdate update = viaBTree(build(builder -> builder.timestamp(1999).nowInSec(1500).row(1).delete()));
-        byte[] bytes = serialize(update);
-
-        // The trie is written last. The writer emits a deletion branch before the node that holds it, so this one
-        // starts with the tag of the row deletion's first marker.
-        int trieStart = trieStart(bytes);
-        assertEquals(7, bytes[trieStart]);
-
-        for (int tag : new int[]{ 4, 5, 6, 8, 9 })
-        {
-            bytes[trieStart] = (byte) tag;
-            try
-            {
-                walk(deserialize(bytes));
-                fail("Tag " + tag + " in a deletion branch was accepted");
-            }
-            catch (UncheckedIOException e)
-            {
-                assertTrue(e.getMessage(), e.getMessage().contains("in a deletion branch"));
-            }
-        }
-    }
-
-    /**
-     * A deletion marker never holds a live deletion, which is what a deletion time whose timestamp is
-     * {@link Long#MIN_VALUE} reads back as.
-     */
-    @Test
-    public void testLiveDeletionTimeInMarkerIsRejected() throws Throwable
-    {
-        createRichTable();
-        // Timestamps are written as deltas from the update's smallest one, which is the deletion's own here.
-        TriePartitionUpdate update = viaBTree(build(builder -> builder.timestamp(Long.MAX_VALUE).nowInSec(1500).row(1).delete()));
-        assertEquals(Long.MAX_VALUE, update.stats().minTimestamp);
-        byte[] bytes = serialize(update);
-
-        // The first marker: its tag, the presence of its left side, and the delta of that side's timestamp. Raising
-        // the delta by one wraps the timestamp round to Long.MIN_VALUE.
-        int marker = trieStart(bytes);
-        assertArrayEquals(new byte[]{ 7, 1, 0 }, Arrays.copyOfRange(bytes, marker, marker + 3));
-        bytes[marker + 2] = 1;
-
-        assertCorruptionRejected(bytes, "Live deletion time");
-    }
-
-    /**
-     * A deletion marker with the same deletion on both sides and neither a point deletion nor a level marker changes
-     * nothing, and the writer never writes one.
-     */
-    @Test
-    public void testMarkerChangingNothingIsRejected() throws Throwable
-    {
-        createRichTable();
-        byte[] bytes = serialize(pointDeletionInsideRange());
-
-        // The row deletion's marker: the range's deletion on its left and right, the row's as its point deletion, and
-        // no level marker. Dropping the point deletion leaves the bytes of its deletion time unread.
-        byte[] pointMarker = { 7, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 2, 0 };
-        int marker = Bytes.indexOf(bytes, pointMarker);
-        assertTrue(marker > 0);
-        bytes[marker + 9] = 0;
-        bytes[marker + 10] = 0;
-
-        assertCorruptionRejected(bytes, "nothing else");
-    }
-
-    /**
-     * The live branch holds live content only, so a payload in it that is tagged as a deletion marker is corrupt.
-     */
-    @Test
-    public void testMarkerTagInDataBranchIsRejected() throws Throwable
-    {
-        createRichTable();
-        TriePartitionUpdate update = viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).add("v", 11)));
-        byte[] bytes = serialize(update);
-
-        // The update has no deletion branch, so the trie starts with the tag of its first live payload, a cell.
-        int payload = trieStart(bytes);
-        assertEquals(9, bytes[payload]);
-        bytes[payload] = 7;
-
-        assertCorruptionRejected(bytes, "Unknown content type tag: 7");
-    }
-
-    /**
-     * A cell used to be written under tag 3 with its column's index and its cell path, before the cell's key in the
-     * trie was left to give them, and its bytes read as a cell of the current layout are wrong without being invalid.
-     * These are the bytes that layout wrote for the expiring row of {@link #testWireBytesArePinned}. Its cell, 03 00 02
-     * 00 00 00 00 00 00 0b, is the tag, the column's index, then the flags, the deltas of the timestamp, local deletion
-     * time and TTL, and the value; read as the current layout, it is a cell that is not expiring, with a timestamp delta
-     * of 2 and a seven-byte value. Tag 3 is no longer used, so that they are rejected.
-     */
-    @Test
-    public void testCellOfEarlierLayoutIsRejected() throws Throwable
-    {
-        createRichTable();
-        byte[] bytes = Hex.hexToBytes("046b6579300001003dfffffadfb5522587d0ffffffffffa9ff6c183c00010176001f0300020000000000000b0a00400401"
-                                      + "00000005f538010000804440400601f5");
-
-        assertCorruptionRejected(bytes, "Unknown content type tag: 3");
-    }
-
-    /**
-     * A cell whose fields reach past the end of its payload, and so leave no value, is corrupt.
+     * A cell whose fields reach past the end of its payload, and so leave no value, is corrupt. (What makes a single
+     * payload invalid is tested with the payloads, in {@code PartitionTriePayloadsTest}; the tests here are of invalid
+     * payloads in the bytes of an update, whose rejection must reach the callers of the serializer.)
      */
     @Test
     public void testCellFieldsPastPayloadEndAreRejected() throws Throwable
@@ -1578,11 +1477,14 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         TriePartitionUpdate update = viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).delete("v")));
         byte[] bytes = serialize(update);
 
-        // The cell tombstone: its tag, its flags, and the deltas of its timestamp and local deletion time. Flagged as
-        // expiring instead, it has a TTL read from the byte after its payload.
+        // The update has no deletion branch, so the trie starts with its first live payload, the cell tombstone: its
+        // flags and its local deletion time as the difference from the second of its timestamp, which it has from
+        // the row. Flagged as having a timestamp of its own, it has its local deletion time read from the byte after
+        // its payload.
         int payload = trieStart(bytes);
-        assertArrayEquals(new byte[]{ 9, 1, 0, 0 }, Arrays.copyOfRange(bytes, payload, payload + 4));
-        bytes[payload + 1] = 2;
+        assertArrayEquals(new byte[]{ KIND_CELL | STATE_DELETED | HAS_LOCAL_TIME, (byte) 0x8b, (byte) 0xb8, 3 },
+                          Arrays.copyOfRange(bytes, payload, payload + 4));
+        bytes[payload] |= HAS_TIMESTAMP;
 
         assertCorruptionRejected(bytes, "Cell read 1 bytes past the end of its payload");
     }
@@ -1621,42 +1523,67 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
     public void testPayloadNotReadToItsEndIsRejected() throws Throwable
     {
         createRichTable();
-        TriePartitionUpdate update = viaBTree(build(builder -> builder.timestamp(1999).nowInSec(1500).row(1).delete()));
-        byte[] bytes = serialize(update);
+        byte[] bytes = serialize(rowDeletion());
+        int marker = rowDeletionMarker(bytes);
+        // Without the flag for it, the deletion is not read.
+        bytes[marker] = MARKER_ROW_LEVEL;
 
-        // The row deletion's first marker: present on its left with a deletion time and kind, absent on its right,
-        // no point deletion, and a row level marker. Marking the left side absent has the rest of it read as the right
-        // side, the point deletion and the level marker, three bytes short of its end.
-        int marker = trieStart(bytes);
-        assertArrayEquals(new byte[]{ 7, 1, 0, 0, 2, 0, 0, 1 }, Arrays.copyOfRange(bytes, marker, marker + 8));
-        bytes[marker + 1] = 0;
+        assertCorruptionRejected(bytes, "Read 1 bytes of a payload of 4");
+    }
 
-        assertCorruptionRejected(bytes, "Read 5 bytes of a payload of 8");
+    private TriePartitionUpdate rowDeletion()
+    {
+        return viaBTree(build(builder -> builder.timestamp(1999).nowInSec(1500).row(1).delete()));
     }
 
     /**
-     * Any empty liveness is written as {@link LivenessInfo#EMPTY}, under a tag of its own, and reads back as that
-     * instance, which the trie row and partition code recognise by identity. One under the tag of a non-empty
-     * liveness is corrupt, and would read back as another instance.
+     * Where the first marker in the bytes of {@link #rowDeletion} is, which is where the trie starts: the writer emits
+     * a deletion branch before the node that holds it, and walks in reverse. The marker is thus the one that ends the
+     * deletion at the root of the row: its flags, and the deletion on its left, which has the timestamp of the
+     * partition and its local deletion time as the difference from the second of that.
+     */
+    private int rowDeletionMarker(byte[] bytes) throws IOException
+    {
+        int marker = trieStart(bytes);
+        assertArrayEquals(new byte[]{ MARKER_HAS_LEFT | MARKER_ROW_LEVEL,
+                                      (byte) (TrieTombstoneMarker.Kind.ROW.ordinal() | DELETION_HAS_LOCAL_TIME), (byte) 0x8b, (byte) 0xb8, 4 },
+                          Arrays.copyOfRange(bytes, marker, marker + 5));
+        return marker;
+    }
+
+    /**
+     * Any empty liveness is written as one, without a state, and reads back as {@link LivenessInfo#EMPTY}, which the
+     * trie row and partition code recognise by identity. A liveness that has a state and the timestamp of an empty
+     * one is corrupt, and would read back as another instance.
      */
     @Test
-    public void testEmptyLivenessUnderLivenessTagIsRejected() throws Throwable
+    public void testLivenessWithoutTimestampIsRejected() throws Throwable
     {
         createRichTable();
-        // Timestamps are written as deltas from the update's smallest one, which is the row's own here.
         TriePartitionUpdate update = viaBTree(build(builder -> builder.timestamp(Long.MAX_VALUE).nowInSec(1500).row(1).add("v", 11)));
-        assertEquals(Long.MAX_VALUE, update.stats().minTimestamp);
         byte[] bytes = serialize(update);
 
-        // The row's liveness: its tag, not expiring, and the delta of its timestamp. Raising the delta by one wraps
-        // the timestamp round to Long.MIN_VALUE, which is LivenessInfo.NO_TIMESTAMP.
-        byte[] liveness = { 4, 0, 0 };
-        int payload = Bytes.indexOf(Arrays.copyOfRange(bytes, trieStart(bytes), bytes.length), liveness) + trieStart(bytes);
-        assertTrue(payload >= trieStart(bytes));
-        assertEquals(-1, Bytes.indexOf(Arrays.copyOfRange(bytes, payload + 1, bytes.length), liveness));
-        bytes[payload + 2] = 1;
+        // The row has the timestamp that the marker of the partition carries, as the difference from the epoch of the
+        // payloads. One more wraps it round to Long.MIN_VALUE, which is LivenessInfo.NO_TIMESTAMP.
+        byte[] timestamp = vint(Long.MAX_VALUE - PartitionTriePayloads.TIMESTAMP_EPOCH);
+        byte[] noTimestamp = vint(LivenessInfo.NO_TIMESTAMP - PartitionTriePayloads.TIMESTAMP_EPOCH);
+        assertEquals(timestamp.length, noTimestamp.length);
+        int trie = trieStart(bytes);
+        int position = Bytes.indexOf(Arrays.copyOfRange(bytes, trie, bytes.length), timestamp) + trie;
+        assertTrue(position >= trie);
+        assertEquals(-1, Bytes.indexOf(Arrays.copyOfRange(bytes, position + 1, bytes.length), timestamp));
+        System.arraycopy(noTimestamp, 0, bytes, position, noTimestamp.length);
 
-        assertCorruptionRejected(bytes, "Empty liveness under the tag of a non-empty one");
+        assertCorruptionRejected(bytes, "Liveness without a timestamp");
+    }
+
+    private static byte[] vint(long value) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeVInt(value);
+            return out.toByteArray();
+        }
     }
 
     /**
@@ -1684,7 +1611,7 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
     }
 
     /**
-     * As {@link Cell.Serializer} and the BTree encoding do, the reader ignores the bits of a cell's flags and of an
+     * As {@link Cell.Serializer} and the BTree encoding do, the reader ignores the bits of a payload's flags and of an
      * update's flags that it does not know, so that a flag that adds no field can be added without a new messaging
      * version.
      */
@@ -1695,16 +1622,16 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         TriePartitionUpdate update = viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).ttl(60).row(1).add("v", 11)));
         byte[] bytes = serialize(update);
 
-        // The update has no deletion branch, so the trie starts with its first live payload, the cell: its tag, its
-        // flags, the deltas of its timestamp, local deletion time and TTL from the update's smallest ones, and its value.
+        // The update has no deletion branch, so the trie starts with its first live payload, the cell: its flags,
+        // its local expiration time as the difference from the second of its timestamp plus its TTL, both of which it
+        // has from the row, and its value.
         int payload = trieStart(bytes);
-        assertArrayEquals(new byte[]{ 9, 2, 0, 0, 0, 0, 0, 0, 11 }, Arrays.copyOfRange(bytes, payload, payload + 9));
-        for (int flag = 0x04; flag <= 0x80; flag <<= 1)
-        {
-            byte[] withFlag = bytes.clone();
-            withFlag[payload + 1] |= (byte) flag;
-            assertEquals(update, deserialize(withFlag));
-        }
+        assertArrayEquals(new byte[]{ KIND_CELL | STATE_EXPIRING | HAS_LOCAL_TIME, (byte) 0x8b, (byte) 0xb8, 0, 0, 0, 11, 7 },
+                          Arrays.copyOfRange(bytes, payload, payload + 8));
+        // The one bit of the flags that is not used.
+        byte[] withFlag = bytes.clone();
+        withFlag[payload] |= (byte) 0x80;
+        assertEquals(update, deserialize(withFlag));
 
         TriePartitionUpdate empty = TriePartitionUpdate.asTrieUpdate(PartitionUpdate.emptyUpdate(currentTableMetadata(), update.partitionKey()));
         // 0x80 is not one of them: it gives the order of the children in the trie's nodes.
@@ -1738,15 +1665,11 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
     public void testInvalidDeletionKindIsRejected() throws Throwable
     {
         createRichTable();
-        TriePartitionUpdate update = viaBTree(build(builder -> builder.timestamp(1999).nowInSec(1500).row(1).delete()));
-        byte[] bytes = serialize(update);
+        byte[] bytes = serialize(rowDeletion());
+        int deletion = rowDeletionMarker(bytes) + 1;
+        bytes[deletion] = (byte) (bytes[deletion] & ~DELETION_KIND_MASK | TrieTombstoneMarker.Kind.values().length);
 
-        // The row deletion's first marker, as in testPayloadNotReadToItsEndIsRejected: its left side's kind is ROW.
-        int marker = trieStart(bytes);
-        assertArrayEquals(new byte[]{ 7, 1, 0, 0, 2, 0, 0, 1 }, Arrays.copyOfRange(bytes, marker, marker + 8));
-        bytes[marker + 4] = (byte) TrieTombstoneMarker.Kind.values().length;
-
-        assertCorruptionRejected(bytes, "Invalid TrieTombstoneMarker.Kind ordinal");
+        assertCorruptionRejected(bytes, "Invalid kind of deletion");
     }
 
     /** Where the trie starts in the bytes written for an update, the trie being written last. */

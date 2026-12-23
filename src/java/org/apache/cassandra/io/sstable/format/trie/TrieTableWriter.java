@@ -42,10 +42,10 @@ import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.Partition;
+import org.apache.cassandra.db.partitions.PartitionTriePayloads;
 import org.apache.cassandra.db.partitions.PartitionTrieSections;
 import org.apache.cassandra.db.partitions.PartitionUpdateTrieView;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
-import org.apache.cassandra.db.partitions.TriePartitionUpdateSerializer;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
@@ -145,7 +145,9 @@ import static com.google.common.base.Preconditions.checkState;
 /// ### What is written
 ///
 /// The trie numbers the columns by their position among the columns of the serialization header of the sstable, and
-/// has the payloads of a serialized partition update ([TriePartitionUpdateSerializer]), encoded with the same header.
+/// has the payloads that the trie of a serialized partition update has ([PartitionTriePayloads]). These are encoded
+/// against the payloads above them in the trie, and not against the statistics of the header, so that the branch of
+/// a partition is the same bytes in every sstable.
 /// Nothing follows it in the data file, so its root is at the end of the file. The data file is not compressed,
 /// whatever the parameters of the table are, and has the checksums of an uncompressed data file of the other formats.
 ///
@@ -488,9 +490,10 @@ public class TrieTableWriter extends SSTableWriter
 
         try
         {
+            PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers();
             OnDiskDeletionAwareTrieWriter.write(flushSet.trie(),
-                                                new ContentCollector(stop),
-                                                new DeletionCollector(),
+                                                new ContentCollector(serializers.live(), stop),
+                                                new DeletionCollector(serializers.deletions()),
                                                 dataWriter,
                                                 OnDiskNodeWriter.Type.PAGE_AWARE);
         }
@@ -515,9 +518,10 @@ public class TrieTableWriter extends SSTableWriter
         FlushedPartitions partitions = new FlushedPartitions(flushSet, stop);
         // The view has markers for rows and complex columns that may turn out to have nothing below them, which are
         // left out as they are from the trie of a memtable. It closes the partitions when its cursor is closed.
+        PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers();
         OnDiskDeletionAwareTrieWriter.write(PartitionUpdateTrieView.of(partitions, header.columns()),
-                                            TriePartitionUpdateSerializer.contentSerializer(header),
-                                            TriePartitionUpdateSerializer.markerSerializer(header),
+                                            serializers.live(),
+                                            serializers.deletions(),
                                             dataWriter,
                                             OnDiskNodeWriter.Type.PAGE_AWARE,
                                             TrieBackedRow::shouldPreserveContentWithoutChildren);
@@ -667,7 +671,7 @@ public class TrieTableWriter extends SSTableWriter
     /// compaction ([PartitionTrieSections.Marker]) give the keys, which are collected from them.
     private final class ContentCollector implements OnDiskTrieWriter.DataSerializer<Object>
     {
-        private final OnDiskTrieWriter.DataSerializer<Object> serializer = TriePartitionUpdateSerializer.contentSerializer(header);
+        private final OnDiskTrieWriter.DataSerializer<Object> serializer;
         private final boolean isCounterTable = metadata().isCounter();
         private final BooleanSupplier stop;
         /// The size of the data of the partition that is being written, which stands for the size of the partition.
@@ -675,9 +679,30 @@ public class TrieTableWriter extends SSTableWriter
         /// The cells of the row that is being written. A complex column counts as many columns as it has cells.
         private int cellsInRow;
 
-        ContentCollector(BooleanSupplier stop)
+        ContentCollector(OnDiskTrieWriter.DataSerializer<Object> serializer, BooleanSupplier stop)
         {
+            this.serializer = serializer;
             this.stop = stop;
+        }
+
+        // The serializer follows the walk of the trie, and must be told all that this is.
+
+        @Override
+        public void started()
+        {
+            serializer.started();
+        }
+
+        @Override
+        public void reached(Object content)
+        {
+            serializer.reached(content);
+        }
+
+        @Override
+        public void dropped(Object content)
+        {
+            serializer.dropped(content);
         }
 
         @Override
@@ -743,7 +768,30 @@ public class TrieTableWriter extends SSTableWriter
     /// where it starts and where it ends, as a range tombstone is in a partition given as rows.
     private final class DeletionCollector implements OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker>
     {
-        private final OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> serializer = TriePartitionUpdateSerializer.markerSerializer(header);
+        private final OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> serializer;
+
+        DeletionCollector(OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> serializer)
+        {
+            this.serializer = serializer;
+        }
+
+        @Override
+        public void started()
+        {
+            serializer.started();
+        }
+
+        @Override
+        public void reached(TrieTombstoneMarker marker)
+        {
+            serializer.reached(marker);
+        }
+
+        @Override
+        public void dropped(TrieTombstoneMarker marker)
+        {
+            serializer.dropped(marker);
+        }
 
         @Override
         public void serialize(DataOutputPlus out, TrieTombstoneMarker marker) throws IOException
@@ -791,9 +839,10 @@ public class TrieTableWriter extends SSTableWriter
         sectionsBeingWritten = partitions;
         try
         {
+            PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers();
             OnDiskDeletionAwareTrieWriter.write(partitions.nextSection(endsBefore),
-                                                new ContentCollector(() -> false),
-                                                new DeletionCollector(),
+                                                new ContentCollector(serializers.live(), () -> false),
+                                                new DeletionCollector(serializers.deletions()),
                                                 dataWriter,
                                                 OnDiskNodeWriter.Type.PAGE_AWARE,
                                                 PartitionTrieSections::shouldPreserveLiveWithoutChildren,
@@ -979,9 +1028,10 @@ public class TrieTableWriter extends SSTableWriter
             {
                 // The view has markers for rows and complex columns that may turn out to have nothing below them,
                 // which are left out as they are from the trie of a memtable.
+                PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers();
                 OnDiskDeletionAwareTrieWriter.write(PartitionUpdateTrieView.of(pipe, header.columns()),
-                                                    TriePartitionUpdateSerializer.contentSerializer(header),
-                                                    TriePartitionUpdateSerializer.markerSerializer(header),
+                                                    serializers.live(),
+                                                    serializers.deletions(),
                                                     dataWriter,
                                                     OnDiskNodeWriter.Type.PAGE_AWARE,
                                                     TrieBackedRow::shouldPreserveContentWithoutChildren);

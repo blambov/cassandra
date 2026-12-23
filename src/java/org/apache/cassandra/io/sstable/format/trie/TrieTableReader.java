@@ -37,8 +37,8 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.partitions.PartitionTriePayloads;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
-import org.apache.cassandra.db.partitions.TriePartitionUpdateSerializer;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.Row;
@@ -129,8 +129,8 @@ public class TrieTableReader extends SSTableReaderWithFilter implements Partitio
             // The trie is all of the data file, so its root, which is written last, is where the file ends. The writer
             // walks its source forward.
             this.trie = OnDiskDeletionAwareTrie.open(source,
-                                                     TriePartitionUpdateSerializer.contentDeserializer(header, helper, metadata().isCounter()),
-                                                     TriePartitionUpdateSerializer.markerDeserializer(header),
+                                                     PartitionTriePayloads.liveDeserializer(helper, metadata().isCounter()),
+                                                     PartitionTriePayloads.deletionDeserializer(),
                                                      BYTE_COMPARABLE_VERSION,
                                                      OnDiskNodeWriter.Type.PAGE_AWARE.childOrder(Direction.FORWARD),
                                                      dfile.dataLength());
