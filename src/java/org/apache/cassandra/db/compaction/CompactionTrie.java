@@ -27,12 +27,14 @@ import java.util.function.LongPredicate;
 import com.google.common.util.concurrent.RateLimiter;
 
 import org.apache.cassandra.db.AbstractCompactionController;
+import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionPurger;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.partitions.PartitionTrieSections;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
@@ -40,6 +42,7 @@ import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.BasicDeletionAwareTrie;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
+import org.apache.cassandra.db.tries.TransitionMap;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
@@ -66,11 +69,18 @@ import org.apache.cassandra.utils.Clock;
 /// Nothing is made of the partitions, rows or cells on the way other than what the merge and the purge have to
 /// change: the content objects go from the readers of the sources to the writer as they are.
 ///
+/// ### Columns
+///
+/// A trie sstable keys the columns of its rows by their indexes among the columns of its header, and the result does
+/// so by the header that the writers of a compaction make for it ([SerializationHeader#make]), which lists the
+/// columns of all sources. A source that lists fewer columns is presented with its indexes replaced by the ones of the
+/// result as it is walked ([TrieBackedPartition#withRemappedColumnIndexes]); no row is rebuilt for this.
+///
 /// ### What it requires
 ///
-/// See [#reasonNotApplicable]. All sources must number their columns the same way, which the result then does too,
-/// and must have no data of columns that the table no longer has, or has changed: such data is left out by the
-/// conversion to rows, which this does not do. The other kinds of compaction take care of such sstables.
+/// See [#reasonNotApplicable]. The sources must have no data of columns that the table no longer has, or has changed:
+/// such data is left out by the conversion to rows, which this does not do. The other kinds of compaction take care
+/// of such sstables.
 ///
 /// The features that a compaction with cursors does not have are not here either: tombstone sources (garbage
 /// collection), indexes that are told of what a compaction removes, and strict liveness. The purging of the
@@ -128,15 +138,16 @@ public class CompactionTrie implements AutoCloseable
         this.mergedPartitionsHistogram = new long[Math.max(sstables.size(), 1)];
         this.mergedRowsHistogram = new long[Math.max(sstables.size(), 1)];
 
+        TableMetadata metadata = controller.realm.metadata();
+        RegularAndStaticColumns columns = columns(sstables, metadata);
+
         this.sources = new ArrayList<>(sstables.size());
         this.dataBeforeStart = new long[sstables.size()];
         List<BasicDeletionAwareTrie<Object, TrieTombstoneMarker>> tries = new ArrayList<>(sstables.size());
-        RegularAndStaticColumns columns = null;
         long total = 0;
         for (SSTableReader sstable : sstables)
         {
             PartitionTrieSource source = (PartitionTrieSource) sstable;
-            columns = sstable.header.columns();
 
             long start = tokenRange != null ? source.estimatedDataBefore(tokenRange.left.maxKeyBound()) : 0;
             long end = tokenRange != null && !tokenRange.right.isMinimum() ? source.estimatedDataBefore(tokenRange.right.maxKeyBound())
@@ -147,13 +158,9 @@ public class CompactionTrie implements AutoCloseable
 
             DeletionAwareTrie<Object, TrieTombstoneMarker> trie = source.partitionTrie(tokenRange);
             if (trie != null)
-                tries.add(trie);
+                tries.add(withColumnsOfResult(trie, sstable.header.columns(), columns));
         }
         this.totalBytes = total;
-
-        TableMetadata metadata = controller.realm.metadata();
-        if (columns == null)
-            columns = metadata.regularAndStaticColumns();
 
         BasicDeletionAwareTrie<Object, TrieTombstoneMarker> merged;
         if (tries.isEmpty())
@@ -164,28 +171,69 @@ public class CompactionTrie implements AutoCloseable
         this.sections = new Sections(merged, metadata, columns);
     }
 
+    /// The columns of the result of a compaction of the given sstables, by whose indexes it keys them. These are the
+    /// columns of the header that the writer of the compaction makes for the sstables it compacts.
+    public static RegularAndStaticColumns columns(Collection<SSTableReader> sstables, TableMetadata metadata)
+    {
+        return SerializationHeader.make(metadata, sstables).columns();
+    }
+
+    /// A map that leaves all transitions in place, for the rows whose columns have the indexes that the result gives
+    /// them. Unlike the ones made for a list of columns, it also applies to indexes that take more than one byte.
+    private static final TransitionMap NO_REMAPPING;
+    static
+    {
+        int[] identity = new int[0x100];
+        for (int i = 0; i < identity.length; ++i)
+            identity[i] = i;
+        NO_REMAPPING = TransitionMap.of(identity);
+    }
+
+    /// What replaces the indexes of the given columns of a source, which are all static or all regular, with the ones
+    /// that they have among the columns of the result. Null if there is no such map
+    /// (see [TrieBackedRow#columnIndexRemapping]).
+    private static TransitionMap remapping(Columns sourceColumns, Columns resultColumns)
+    {
+        if (sourceColumns.equals(resultColumns))
+            return NO_REMAPPING;
+        return TrieBackedRow.columnIndexRemapping(sourceColumns,
+                                                  TrieBackedRow.columnIdsMap(sourceColumns),
+                                                  TrieBackedRow.columnIdsMap(resultColumns));
+    }
+
+    /// The trie of a source that lists the given columns, presented with the indexes that the result gives them.
+    private static DeletionAwareTrie<Object, TrieTombstoneMarker> withColumnsOfResult(DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                                                                                      RegularAndStaticColumns sourceColumns,
+                                                                                      RegularAndStaticColumns resultColumns)
+    {
+        return TrieBackedPartition.withRemappedColumnIndexes(trie,
+                                                             remapping(sourceColumns.statics, resultColumns.statics),
+                                                             remapping(sourceColumns.regulars, resultColumns.regulars));
+    }
+
     /// Why a compaction of the given sstables of the given table cannot be done with tries, null if it can. This is
     /// about the sstables only; what else can be in the way is for the caller to check.
     public static String reasonNotApplicable(Collection<SSTableReader> sstables, TableMetadata metadata)
     {
-        RegularAndStaticColumns columns = null;
         for (SSTableReader sstable : sstables)
         {
             if (!(sstable instanceof PartitionTrieSource))
                 return "sstables that are not tries";
             if (sstable.header == null)
                 return "sstables without header";
-
-            if (columns == null)
-                columns = sstable.header.columns();
-            else if (!columns.equals(sstable.header.columns()))
-                return "sstables with different columns";
         }
 
-        if (columns != null)
-            for (ColumnMetadata column : columns)
-                if (!column.equals(metadata.getColumn(column.name)))
-                    return "sstables with dropped or changed columns";
+        RegularAndStaticColumns columns = columns(sstables, metadata);
+        for (ColumnMetadata column : columns)
+            if (!column.equals(metadata.getColumn(column.name)))
+                return "sstables with dropped or changed columns";
+
+        for (SSTableReader sstable : sstables)
+        {
+            RegularAndStaticColumns sourceColumns = sstable.header.columns();
+            if (remapping(sourceColumns.statics, columns.statics) == null || remapping(sourceColumns.regulars, columns.regulars) == null)
+                return "sstables with columns that cannot be renumbered";
+        }
         return null;
     }
 

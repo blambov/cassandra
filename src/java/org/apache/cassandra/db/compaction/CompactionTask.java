@@ -367,10 +367,14 @@ public class CompactionTask extends AbstractCompactionTask
             return "strict liveness";
         if (CompactionIterator.isPaxos(realm))
             return "paxos table";
-        // The header of what is written is made of the headers of the sources, which can be all of the originals
-        // (see the writers that MajorLeveledCompactionWriter makes).
         String reason = CompactionTrie.reasonNotApplicable(transaction.originals(), realm.metadata());
-        return reason != null ? reason : CompactionTrie.reasonNotApplicable(actuallyCompact, realm.metadata());
+        if (reason != null)
+            return reason;
+        // The header of what is written, whose columns the result is keyed by, is made of the headers of the sstables
+        // that are compacted, or of all the originals (see the writers that MajorLeveledCompactionWriter makes).
+        if (!CompactionTrie.columns(transaction.originals(), realm.metadata()).equals(CompactionTrie.columns(actuallyCompact, realm.metadata())))
+            return "expired sstables with other columns";
+        return null;
     }
 
     public static class OperationTotals

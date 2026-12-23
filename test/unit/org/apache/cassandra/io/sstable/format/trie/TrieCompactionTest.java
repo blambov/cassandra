@@ -271,6 +271,8 @@ public class TrieCompactionTest extends CQLTester
 
     private void snapshotInputs()
     {
+        // without what an earlier snapshot of the test has left
+        cfs().clearSnapshot(SNAPSHOT);
         cfs().snapshot(SNAPSHOT);
     }
 
@@ -514,8 +516,54 @@ public class TrieCompactionTest extends CQLTester
         return result;
     }
 
-    /// The sstables that do not number their columns the same way, or have data of columns that the table no longer
-    /// has, are compacted with iterators, as are the ones of other formats and what is written in other formats.
+    /// The sstables written before columns were added to a table do not list them, and key the columns that they have
+    /// by other indexes than the result of a compaction with newer sstables does. They are compacted as tries, with
+    /// the indexes replaced.
+    @Test
+    public void testSSTablesWithDifferentColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie'");
+        disableCompaction();
+        populate();
+        // New columns before, between and after the ones of each kind that the sstables have: the static s, the simple
+        // v and w, and the complex m (which follow the simple ones).
+        execute("ALTER TABLE %s ADD (a int, n text, z int, k set<int>, o list<int>, r int static, t text static)");
+        for (int pk = 0; pk < PARTITIONS; pk += 4)
+            execute("INSERT INTO %s (pk, ck, a, n, w, z, k) VALUES (?, 1, ?, ?, ?, ?, {1, 2}) USING TIMESTAMP ?", pk, pk, "n" + pk, 500 + pk, -pk, 5000L + pk);
+        execute("INSERT INTO %s (pk, r, s, t) VALUES (3, 1, 35, 't') USING TIMESTAMP 5000");
+        execute("INSERT INTO %s (pk, r, t) VALUES (5, 2, 'u') USING TIMESTAMP 5000");
+        execute("UPDATE %s USING TIMESTAMP 5100 SET m = {7: 'seven'}, k = {3}, o = [1, 2] WHERE pk = 11 AND ck = 0");
+        execute("UPDATE %s USING TIMESTAMP 5100 SET m = m + {8: 'eight'} WHERE pk = 12 AND ck = 0");
+        execute("DELETE w, n FROM %s USING TIMESTAMP 5100 WHERE pk = 13 AND ck = 2");
+        execute("DELETE FROM %s USING TIMESTAMP 5100 WHERE pk = 16 AND ck = 3");
+        execute("DELETE FROM %s USING TIMESTAMP 5100 WHERE pk = 17 AND ck >= 2");
+        execute("DELETE FROM %s USING TIMESTAMP 5100 WHERE pk = 18");
+        flush();
+        // and an sstable with yet another list of them
+        execute("ALTER TABLE %s ADD b int");
+        execute("INSERT INTO %s (pk, ck, a, b, v) VALUES (1, 1, 1, 2, 'ab') USING TIMESTAMP 6000");
+        execute("INSERT INTO %s (pk, ck, b, z) VALUES (18, 1, 3, 4) USING TIMESTAMP 6000");
+        flush();
+        assertEquals(6, liveSSTables().size());
+        String allColumns = "SELECT * FROM %s";
+        Object[][] rows = getRows(execute(allColumns));
+
+        Result result = compactBothWays(sstable -> true, true);
+        assertEquals(1, result.contents.size());
+        assertRowsEqual(rows, getRows(execute(allColumns)));
+        assertThat(result.contents.get(0)).contains("n=n12").contains("b=3").contains("t=u").contains("seven");
+
+        // the result has the columns of all its sources, and is like any other sstable for the next compaction
+        execute("INSERT INTO %s (pk, ck, b, z) VALUES (19, 1, 5, 6) USING TIMESTAMP 7000");
+        flush();
+        rows = getRows(execute(allColumns));
+        result = compactBothWays(sstable -> true, true);
+        assertEquals(1, result.contents.size());
+        assertRowsEqual(rows, getRows(execute(allColumns)));
+    }
+
+    /// The sstables that have data of columns that the table no longer has are compacted with iterators, as are the
+    /// ones of other formats and what is written in other formats.
     @Test
     public void testSSTablesThatCannotBeCompactedAsTries() throws Throwable
     {
@@ -527,16 +575,8 @@ public class TrieCompactionTest extends CQLTester
         flush();
         Object[][] rows = allRows();
 
-        // different columns
+        // a new column
         Result result = compact(true, sstable -> true, true);
-        result.assertCompactedByTries(false);
-        assertRowsEqual(rows, result.rows);
-
-        // the same columns, as the result has the ones of all its sources
-        execute("INSERT INTO %s (pk, ck, added) VALUES (1, 2, 12) USING TIMESTAMP 5000");
-        flush();
-        rows = allRows();
-        result = compact(true, sstable -> true, true);
         result.assertCompactedByTries(true);
         assertRowsEqual(rows, result.rows);
 
