@@ -38,6 +38,7 @@ import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
+import org.apache.cassandra.db.tries.BasicDeletionAwareTrie;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.dht.Range;
@@ -52,9 +53,10 @@ import org.apache.cassandra.utils.Clock;
 /// a compaction that is done with tries writes. It is the counterpart of [CompactionIterator] and
 /// [CompactionCursor], and produces the same partitions as they do from the same sources.
 ///
-/// The tries of the sources are merged into one view ([DeletionAwareTrie#merge]), in which the versions of a row are
-/// reconciled as they are in a trie memtable, and the deletions of each source are applied to the data of the others.
-/// The view is walked once, forward. What is no longer needed is purged on the way, by the rules that the other
+/// The tries of the sources are merged into one view ([BasicDeletionAwareTrie#merge]), in which the versions of a row
+/// are reconciled as they are in a trie memtable, and the deletions of each source are applied to the data of the
+/// others. The merge is one of basic cursors, i.e. it walks each source once, forward, with its deletions among its
+/// live data, and so does what consumes it. What is no longer needed is purged on the way, by the rules that the other
 /// kinds of compaction apply ([org.apache.cassandra.db.partitions.PurgeFunction],
 /// [org.apache.cassandra.db.rows.Row#purge]): tombstones and expired data that are older than `gc_grace_seconds` and
 /// that no sstable outside the compaction could have older data for, with expired cells that have to stay turned
@@ -128,7 +130,7 @@ public class CompactionTrie implements AutoCloseable
 
         this.sources = new ArrayList<>(sstables.size());
         this.dataBeforeStart = new long[sstables.size()];
-        List<DeletionAwareTrie<Object, TrieTombstoneMarker>> tries = new ArrayList<>(sstables.size());
+        List<BasicDeletionAwareTrie<Object, TrieTombstoneMarker>> tries = new ArrayList<>(sstables.size());
         RegularAndStaticColumns columns = null;
         long total = 0;
         for (SSTableReader sstable : sstables)
@@ -153,12 +155,11 @@ public class CompactionTrie implements AutoCloseable
         if (columns == null)
             columns = metadata.regularAndStaticColumns();
 
-        DeletionAwareTrie<Object, TrieTombstoneMarker> merged;
+        BasicDeletionAwareTrie<Object, TrieTombstoneMarker> merged;
         if (tries.isEmpty())
             merged = DeletionAwareTrie.empty(TrieBackedPartition.BYTE_COMPARABLE_VERSION);
         else
-            // The deletion branches of all sources are at the roots of the partitions.
-            merged = DeletionAwareTrie.merge(tries, new LiveResolver(), DELETION_RESOLVER, CompactionTrie::applyDeletion, true);
+            merged = BasicDeletionAwareTrie.merge(tries, new LiveResolver(), DELETION_RESOLVER, CompactionTrie::applyDeletion);
 
         this.sections = new Sections(merged, metadata, columns);
     }
@@ -361,7 +362,7 @@ public class CompactionTrie implements AutoCloseable
                                               && purgeEvaluator().test(timestamp);
         private final Function<DeletionTime, DeletionTime> deletionPurger = deletion -> purger.shouldPurge(deletion) ? null : deletion;
 
-        Sections(DeletionAwareTrie<Object, TrieTombstoneMarker> merged, TableMetadata metadata, RegularAndStaticColumns columns)
+        Sections(BasicDeletionAwareTrie<Object, TrieTombstoneMarker> merged, TableMetadata metadata, RegularAndStaticColumns columns)
         {
             super(merged, metadata.partitioner, columns, TrieBackedPartition.BYTE_COMPARABLE_VERSION);
         }
