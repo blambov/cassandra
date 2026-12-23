@@ -1126,6 +1126,30 @@ flag on positions inside a deletion branch.
 The basic cursor of a deletion-aware trie is, by default, made by `DeletionAwareCursor.AsBasic`, which walks each
 deletion branch of the trie's cursor together with the live branch it is attached to.
 
+### Merging basic deletion-aware tries
+
+The merge of full deletion-aware cursors has to make the combined deletion branch of its sources where they have
+one, walk it in step with the live data to apply the deletions of each source to the data of the others, and give it
+to the consumers that ask for the deletions, which then walk it again. Without predetermined deletion levels, it also
+has to walk the live branches of the other sources to find the deletion branches that they have below that point (see
+above). A consumer that walks the merge in order needs none of this, and `BasicDeletionAwareTrie.merge`
+(`BasicCollectionMergeCursor.DeletionAware`) does the merge in one walk of each source instead.
+
+As the deletions of a basic cursor come at their place among its live data, all that the merge has to keep is the
+deletion that every source has left open at the current position, i.e. the succeeding state of the last boundary that
+the source has presented. At a position where some source has a boundary, the states of all sources are combined: the
+boundary of each source that has one there, and the open deletion of the others. The result is presented as the
+merge's boundary if it is still one, which it is not when another source covers the position with something
+stronger. Live content is given to the deleter with the combination of the states that apply to its position, unless
+its own source is the only one that has anything to say there.
+
+The positions are flagged as deletion branch roots where the sources flag them, which can place a flagged position
+below another. Nothing has to be hoisted, and the sources do not need to agree on where their deletion branches are:
+the consumers of basic cursors root a branch at the highest flagged position.
+
+The sources are kept in order in the same way as by the merge of full cursors (see "Merging an arbitrary number of
+tries"), whose advancing part is `BasicCollectionMergeCursor`.
+
 # Appendices
 
 ## Return stop alternatives

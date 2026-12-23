@@ -21,6 +21,7 @@ package org.apache.cassandra.db.tries;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 
@@ -29,7 +30,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 /// A merged view of multiple trie cursors that can only be walked in order.
 ///
 /// This has the part of the collection merge that only needs to advance; [CollectionMergeCursor] adds skipping and
-/// tail cursors.
+/// tail cursors. [DeletionAware] is the merge of basic deletion-aware cursors.
 ///
 /// The merge is accomplished by walking the cursors in parallel; the merged cursor takes the position and features of
 /// the smallest and advances with it; when multiple cursors are equal, all of them are advanced. The ordered view of
@@ -435,5 +436,307 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
     static <T> boolean equalCursor(BasicCursor<T> c1, BasicCursor<T> c2)
     {
         return Cursor.compare(c1.encodedPosition(), c2.encodedPosition()) == 0;
+    }
+
+    /// Collection merge of basic deletion-aware cursors.
+    ///
+    /// The merge of full deletion-aware cursors ([CollectionMergeCursor.DeletionAware]) has to combine the deletion
+    /// branches of its sources into one that it walks in step with the live data, to apply the deletions of each
+    /// source to the data of the others, and which a consumer of the merge that wants the deletions then walks
+    /// again. Basic cursors present the deletions together with the live data, which lets this merge do all of it in
+    /// one walk of each source: it tracks the deletion of each source that covers the current position, and combines
+    /// them when it needs the deletion that applies there.
+    ///
+    /// The merged cursor has a deletion boundary where at least one of the sources has one and the combination of the
+    /// states of all sources (the boundary of a source that has one, the covering deletion of the others) is still a
+    /// boundary. Live content is given to the deleter with that combination whenever a source other than its own can
+    /// have a say in it. Deletion branch roots are marked where the sources mark them; such a position can thus be
+    /// below another, which consumers are prepared for (see [BasicDeletionAwareCursor]).
+    static class DeletionAware<T, D extends RangeState<D>>
+    extends BasicCollectionMergeCursor<T, DeletionAware.Source<T, D>>
+    implements BasicDeletionAwareCursor<T, D>
+    {
+        private static final long FLAGS = Cursor.MAY_HAVE_CONTENT_BIT | Cursor.MAY_HAVE_DELETION_BIT | Cursor.MAY_HAVE_DELETION_BRANCH_BIT;
+
+        /// A source of the merge, with what the merge tracks for it.
+        static final class Source<T, D extends RangeState<D>> implements BasicDeletionAwareCursor<T, D>
+        {
+            final BasicDeletionAwareCursor<T, D> cursor;
+            /// The position of the cursor, kept here to compare the sources without asking them.
+            long position;
+            /// The deletion of this source that applies to the positions that follow the last boundary it has
+            /// presented before the current position, i.e. to the current position if the source is not there or has
+            /// no boundary there. Null if there is none.
+            D covering;
+            /// The boundary of this source at its current position. Only meaningful if [#boundaryFetched].
+            private D boundary;
+            private boolean boundaryFetched;
+
+            Source(BasicDeletionAwareCursor<T, D> cursor)
+            {
+                this.cursor = cursor;
+                this.position = cursor.getPositionAndAssertFresh();
+            }
+
+            @Override
+            public long encodedPosition()
+            {
+                return position;
+            }
+
+            @Override
+            public T content()
+            {
+                return BasicCursor.content(cursor, position);
+            }
+
+            @Override
+            public D deletion()
+            {
+                if (!boundaryFetched)
+                {
+                    boundary = BasicDeletionAwareCursor.deletion(cursor, position);
+                    boundaryFetched = true;
+                }
+                return boundary;
+            }
+
+            @Override
+            public ByteComparable.Version byteComparableVersion()
+            {
+                return cursor.byteComparableVersion();
+            }
+
+            @Override
+            public long advance()
+            {
+                boundaryFetched = false;
+                return position = cursor.advance();
+            }
+
+            @Override
+            public long advanceMultiple(TransitionsReceiver receiver)
+            {
+                boundaryFetched = false;
+                return position = cursor.advanceMultiple(receiver);
+            }
+
+            @Override
+            public void close()
+            {
+                cursor.close();
+            }
+        }
+
+        final Trie.CollectionMergeResolver<D> deletionResolver;
+        final BiFunction<D, T, T> deleter;
+
+        /// A list used to collect the states of the sources to combine.
+        private final List<D> states;
+        /// The number of sources that have a covering deletion.
+        private int coveringCount;
+        /// The combination of the covering deletions of all sources. Only meaningful if [#mergedCoveringValid].
+        private D mergedCovering;
+        private boolean mergedCoveringValid;
+        /// The combination of the states of all sources at the current position, which is a boundary, a covering
+        /// deletion or null. Only meaningful if [#stateCollected].
+        private D state;
+        private boolean stateCollected;
+
+        // The operations on the sources, made once.
+        private final SourceOp<T, Source<T, D>> leaveBoundary = this::leaveBoundary;
+        private final SourceOp<T, Source<T, D>> collectBoundary = this::collectBoundary;
+        private final SourceOp<T, Source<T, D>> collectBoundaryOrCovering = this::collectBoundaryOrCovering;
+        private final SourceOp<T, Source<T, D>> collectCovering = this::collectCovering;
+
+        /// @param liveResolver resolver for the live content that more than one source has for a position
+        /// @param deletionResolver resolver for the deletion states of the sources that apply to a position, of
+        ///                         which at least one is a boundary unless all are covering deletions
+        /// @param deleter function that applies a deletion state to live content
+        /// @param inputs the sources of the merge, of which there must be at least two
+        /// @param extractor makes the cursor to merge from each of the inputs
+        @SuppressWarnings("unchecked")
+        <I> DeletionAware(Trie.CollectionMergeResolver<T> liveResolver,
+                          Trie.CollectionMergeResolver<D> deletionResolver,
+                          BiFunction<D, T, T> deleter,
+                          Collection<I> inputs,
+                          Function<I, BasicDeletionAwareCursor<T, D>> extractor)
+        {
+            super(liveResolver, inputs, Source[]::new, input -> new Source<>(extractor.apply(input)));
+            this.deletionResolver = deletionResolver;
+            this.deleter = deleter;
+            this.states = new ArrayList<>(inputs.size());
+        }
+
+        @Override
+        long collectFlagsMask()
+        {
+            return FLAGS;
+        }
+
+        @Override
+        public long advance()
+        {
+            leavePosition();
+            return super.advance();
+        }
+
+        @Override
+        public long advanceMultiple(TransitionsReceiver receiver)
+        {
+            leavePosition();
+            return super.advanceMultiple(receiver);
+        }
+
+        /// The boundaries at the position that the walk is leaving determine the deletions that cover what follows.
+        private void leavePosition()
+        {
+            stateCollected = false;
+            state = null;
+            if ((currentPosition & Cursor.MAY_HAVE_DELETION_BIT) != 0)
+                applyToSelectedSources(leaveBoundary);
+        }
+
+        private void leaveBoundary(Source<T, D> source)
+        {
+            D boundary = source.deletion();
+            if (boundary == null)
+                return;
+
+            D covering = boundary.succedingState(Direction.FORWARD);
+            // Compared by identity: states that are equal can still differ in something that matters to the resolver.
+            if (covering == source.covering)
+                return;
+
+            if (source.covering == null)
+                ++coveringCount;
+            else if (covering == null)
+                --coveringCount;
+            source.covering = covering;
+            mergedCoveringValid = false;
+        }
+
+        private boolean isAtCurrentPosition(Source<T, D> source)
+        {
+            return Cursor.compare(source.position, head.position) == 0;
+        }
+
+        /// Returns the combination of the states of all sources at the current position.
+        private D state()
+        {
+            if (!stateCollected)
+            {
+                state = collectState();
+                stateCollected = true;
+            }
+            return state;
+        }
+
+        private D collectState()
+        {
+            // Without a boundary, the position is in the middle of whatever covers it.
+            if ((currentPosition & Cursor.MAY_HAVE_DELETION_BIT) == 0)
+                return mergedCovering();
+
+            if (coveringCount > 0)
+                applyToAllSources(collectBoundaryOrCovering);
+            else if (branchHasMultipleSources())
+                applyToSelectedSources(collectBoundary);
+            else
+                return head.deletion();     // nothing to combine it with
+            return resolveStates();
+        }
+
+        private D mergedCovering()
+        {
+            if (coveringCount == 0)
+                return null;
+            if (!mergedCoveringValid)
+            {
+                applyToAllSources(collectCovering);
+                mergedCovering = resolveStates();
+                mergedCoveringValid = true;
+            }
+            return mergedCovering;
+        }
+
+        private void collectBoundary(Source<T, D> source)
+        {
+            D boundary = source.deletion();
+            if (boundary != null)
+                states.add(boundary);
+        }
+
+        private void collectBoundaryOrCovering(Source<T, D> source)
+        {
+            D sourceState = isAtCurrentPosition(source) ? source.deletion() : null;
+            if (sourceState == null)
+                sourceState = source.covering;
+            if (sourceState != null)
+                states.add(sourceState);
+        }
+
+        private void collectCovering(Source<T, D> source)
+        {
+            if (source.covering != null)
+                states.add(source.covering);
+        }
+
+        private D resolveStates()
+        {
+            D resolved;
+            switch (states.size())
+            {
+                case 0:
+                    resolved = null;
+                    break;
+                case 1:
+                    resolved = states.get(0);
+                    break;
+                default:
+                    resolved = deletionResolver.resolve(states);
+                    break;
+            }
+            states.clear();
+            return resolved;
+        }
+
+        @Override
+        public D deletion()
+        {
+            if ((currentPosition & Cursor.MAY_HAVE_DELETION_BIT) == 0)
+                return null;
+            D resolved = state();
+            // The boundaries of a source can be inside a range that another one deletes with something stronger.
+            return resolved != null && resolved.isBoundary() ? resolved : null;
+        }
+
+        @Override
+        public T content()
+        {
+            return (currentPosition & Cursor.MAY_HAVE_CONTENT_BIT) != 0 ? maybeCollectContent() : null;
+        }
+
+        @Override
+        T getContent(Source<T, D> item)
+        {
+            return item.content();
+        }
+
+        @Override
+        T resolveContent()
+        {
+            T content = super.resolveContent();
+            if (content == null)
+                return null;
+
+            // The deletions of a source do not apply to its own content, thus there is nothing to do for a position
+            // that only one source has unless another one covers it.
+            if (coveringCount == 0 && !branchHasMultipleSources())
+                return content;
+
+            D deletion = state();
+            return deletion != null ? deleter.apply(deletion, content) : content;
+        }
     }
 }
