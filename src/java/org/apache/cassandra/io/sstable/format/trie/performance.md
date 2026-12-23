@@ -164,6 +164,181 @@ trials, and compare entries by their ratios to `bti`, which come from the same r
 
 ## Results
 
+### 2026-12-23: payloads encoded against the payloads above them
+
+The format as of "Encode the payloads of partition tries against the payloads above them". What changed since the
+entry below is the form of the payloads of the trie (`PartitionTriePayloads`):
+
+- A payload starts with one byte of flags, which say what it is and which of its times follow. It had a tag, and a
+  cell or a row marker a byte of flags after it.
+- A timestamp is the difference from the one of the closest payload above: of a cell from its row's, of a row from
+  the one that the marker of its partition carries, which is the first that was needed below it, as the difference
+  from a fixed epoch. A timestamp that is the same as the one above is not written. Before, every timestamp was
+  written as the difference from the smallest one of the sstable. TTLs and local deletion times are left out in the
+  same way, where they are the TTL given above and the second of the timestamp plus the TTL.
+- To read this, the cursors of on-disk tries keep what the payloads on their path give to the ones below them ("Let
+  the content of on-disk tries depend on the content above it").
+
+Nothing in an sstable is encoded against the statistics of its header any more, so the bytes of a partition are the
+same in every sstable that it is written to with the same columns.
+
+Setup as in the entries below, with JMH called directly. The code before (its classes, as of "Record the compaction
+with the merge of basic cursors in performance.md", put first on the class path) and the code after were run in
+turns.
+
+#### What the bytes of the data file are used for
+
+The `Data file breakdown` of `ReadAllBench` trials (`-wi 0 -i 1`), in bytes per row, for 4,000,000 rows of one
+`bigint` column. The lines "before" are from the entry of 2026-12-22 that has the same table, whose files the code
+before still writes, to within a page.
+
+| partitions × rows | 4,000,000 × 1 | 4,000 × 1,000 | 1,000 × 4,000 | 4 × 1,000,000 |
+|---|---|---|---|---|
+| partition key path | 20.57 | 0.02 | 0.01 | 0.00 |
+| partition marker | 10.00 | 0.01 | 0.00 | 0.00 |
+| clustering path | 6.74 | 6.15 | 5.54 | 4.54 |
+| row marker | 3.00 | 6.97 | 6.97 | 6.97 |
+| column path | 2.00 | 2.00 | 2.00 | 2.00 |
+| cell | 10.00 | 10.00 | 10.00 | 10.00 |
+| all of the above | 52.31 | 25.15 | 24.52 | 23.50 |
+| all of the above, before | 55.29 | 31.14 | 30.51 | 29.50 |
+| padding | 14.81 | 0.92 | 6.75 | 8.54 |
+| padding, before | 11.89 | 1.75 | 0.76 | 2.56 |
+| total | 67.11 | 26.07 | 31.27 | 32.04 |
+| total, before | 67.18 | 32.89 | 31.27 | 32.06 |
+| data file, bytes | 268,443,398 | 104,291,809 | 125,088,919 | 128,157,969 |
+| data file, bytes, before | 268,720,901 | 131,568,387 | 125,082,147 | 128,246,983 |
+
+What changed in the lines:
+
+- Cell, 15.0 to 10.0: a node code, the flags and the 8 bytes of the value. The tag and the 4 bytes of the timestamp
+  are gone: the cell has the timestamp of its row, which the flags say by not saying otherwise. This is what a cell
+  takes in the row formats, plus the node code; the 2 bytes of its column path come on top.
+- Row marker, 8.0 to 7.0 in the partitions with many rows: a node code, the length of the content, the flags and the
+  timestamp. The timestamp still takes 4 bytes, now as the difference from the timestamp of the first row of the
+  partition that the writer got to, for rows that were written within a few seconds of it. Where a partition has one
+  row the marker has no timestamp, and takes 3.0.
+- Partition marker, 3.0 to 10.0: it carries the timestamp for its rows, in 7 bytes. A single-row partition is thus
+  3 bytes smaller in all, and a row of a wide partition 6.
+
+Only one of the four files is smaller by that much (21%); the other three are the size that they were, to within
+0.1%, with the bytes that the payloads no longer take left empty. This is the page-aware layout: a branch that fits a
+page is kept in one, so a page holds a whole number of the branches of some level of the trie, and that number is
+the same as before for these three. The 61 single-row partitions that share the first two bytes of a token take
+3.1 KiB together where they took 3.3, and get a page to themselves either way (the file has 65,538 pages for 65,536
+such groups). In the partitions of 4,000 and of 1,000,000 rows the rows hang in groups of 64 off the nodes above
+them, a group takes 1.5 KiB where it took 1.9, and a page holds two of them, not three.
+
+With four more `bigint` columns (`extraColumns=4`, 2,000,000 rows), in bytes per row:
+
+| | 2,000,000 × 1, before | 2,000,000 × 1, after | 2,000 × 1,000, before | 2,000 × 1,000, after |
+|---|---|---|---|---|
+| row marker | 7.96 | 3.00 | 7.98 | 6.95 |
+| the five cells | 74.79 | 50.00 | 74.89 | 50.00 |
+| partition marker | 3.00 | 10.00 | 0.00 | 0.01 |
+| paths | 37.89 | 37.56 | 16.12 | 16.12 |
+| all of the above | 123.64 | 100.56 | 98.99 | 73.07 |
+| padding | 14.09 | 30.88 | 28.13 | 49.95 |
+| total | 137.72 | 131.44 | 127.11 | 123.02 |
+
+In the same run the rows of the single-row partitions took 88.11 bytes in `big` and 92.42 in `bti`, and the ones of
+the wide partitions 61.45 and 61.16, data file and index together. Without the padding a row of five columns in a
+wide partition is thus at 1.19 times what it takes in `bti`, where it was at 1.62 times. The file is at 2.01 times
+(2.08 before): here the rows hang in groups of 32, a group takes 2.3 KiB where it took 3.1, and each is alone in
+its page. The padding is now 41% of this file.
+
+The same holds for what a compaction writes: its results for the trials below are 268,430,085 bytes where they were
+268,720,901 (4,000,000 single-row partitions), 104,297,219 for 131,568,387 (4,000 partitions of 1,000 rows),
+53,524,997 for 56,476,419 and 25,528,121 for 31,921,968 (the two where the sstables have the same rows). The size of
+a file now varies a little from trial to trial with the times at which the rows of a partition were written (the
+result with deletions in partitions of 1,000 rows was 100,958,979 and 100,893,443 bytes in two trials).
+
+#### Reads of the whole table, and flush
+
+`ReadAllBench`, ms per `SELECT count(*)` over 4,000,000 rows, and the seconds that the flush of the memtable took in
+the same trial. Two rounds of the code before and after in turns, with the two numbers of a cell being the two
+rounds; `bti` from one trial of the same session.
+
+| partitions × rows | before | after | after / before | bti |
+|---|---|---|---|---|
+| read, 4,000,000 × 1 | 21743 ± 2223, 20633 ± 4743 | 23730 ± 3365, 25367 ± 5830 | 1.16 | 8311 ± 3233 |
+| read, 4,000 × 1,000 | 7674 ± 824, 8326 ± 1291 | 8663 ± 1662, 8920 ± 1431 | 1.10 | 2045 ± 1705 |
+| flush, 4,000,000 × 1 | 9.97, 10.07 | 10.95, 11.68 | 1.13 | 17.09 |
+| flush, 4,000 × 1,000 | 4.14, 3.91 | 4.17, 4.63 | 1.09 | 9.76 |
+
+The reads are slower by more than the trials differ among themselves only if all of them are taken together: two
+earlier rounds, made with the first version of the change (which kept the contexts of a cursor in two arrays where
+there is now one, and measured the same in these two rounds), gave 21349 and 22395 before against 24481 and 23032
+after for the single-row partitions and 8378 and 8112 against 8962 and 9080 for the wide ones, i.e. 1.03 to 1.23 in
+eight pairs, 1.11 on average. Two more trials of the wide shape that were made to take a CPU profile gave 8306 ±
+2410 before and 8407 ± 1611 after. In the profile of the code after, the frames that are new (reading a payload
+with its context, and the copy of the context) have about 4% of the samples of the reading thread, and the creation
+of the cursors of tails, which now also take a context, has 37% of all samples where it had 32%, most of it in the
+look-up of the chunk as before. What a cursor does for every payload it reads is the one known addition, and a read
+makes four cursors for every row.
+
+The flushes of the two rounds above came out 9 to 13% slower, and the ones of the two earlier rounds less so or not
+at all (10.83 and 10.68 s before against 10.67 and 10.25 after for the single-row partitions, 4.10 and 3.87 against
+4.23 and 4.50 for the wide ones): 0.96 to 1.18 in eight pairs, 1.07 on average. A flush now tells the serializer
+of every payload as it reaches it, and serializes the times of a cell in fewer bytes.
+
+#### Compaction
+
+`MajorCompactionBench`, ms per compaction of four sstables of 1,000,000 rows each into one, two rounds as above.
+These were measured with the first version of the change; a compaction makes one cursor for each of its sources,
+so the later one makes no difference to it.
+
+| partitions × rows of the table | the four sstables have | before | after | after / before | bti, cursors |
+|---|---|---|---|---|---|
+| 4,000,000 × 1 | different rows | 12291, 12067 | 12059, 12356 | 1.00 | 7215 ± 1246 |
+| 1,000,000 × 1 | the same rows | 9217, 10452 | 9527, 9898 | 0.99 | 3074 ± 630 |
+| 4,000 × 1,000 | different rows | 6234, 6018 | 6762, 5838 | 1.03 | 3184 ± 425 |
+| 4,000 × 250 | the same rows | 4231, 6096 | 4381, 3973 | 0.81 | 1738 ± 850 |
+| 4,000,000 × 1 | different rows, and deletions of a quarter of them | 19097, 17147 | 16878, 16824 | 0.93 | 7382 ± 982 |
+| 4,000 × 1,000 | different rows, and deletions of a quarter of them | 7583, 6972 | 7927, 7168 | 1.04 | 3385 ± 1255 |
+
+No difference can be told from these: the two rounds of the same code are further apart than the code before and
+after in most lines (the 0.81 is one slow trial of the code before). Against `bti` the trie format is at 1.7 to 3.2
+times the time, as it was.
+
+#### Point reads
+
+One trial of each, ms per 1,000 reads, before and after (the first version of the change):
+
+| `ReadSmallPartitionsBench`, 4,000,000 partitions | before | after |
+|---|---|---|
+| `readFixed` | 4.8 ± 0.1 | 4.5 ± 0.1 |
+| `readRandomInside` | 4.5 ± 0.2 | 5.1 ± 0.1 |
+| `readRandomWOutside` | 4.1 ± 0.1 | 4.5 ± 0.1 |
+| `readOutside` | 2.3 ± 0.1 | 2.8 ± 0.1 |
+
+| `ReadWidePartitionsBench`, 1,000 partitions of 4,000 rows | before | after |
+|---|---|---|
+| `readFixed` | 5.0 ± 0.1 | 5.0 ± 0.1 |
+| `readRandomInside` | 4.9 ± 0.1 | 4.9 ± 0.1 |
+| `readRandomWOutside` | 4.5 ± 0.1 | 5.2 ± 0.2 |
+| `readOutside` | 3.6 ± 0.1 | 3.4 ± 0.1 |
+| `readGreaterMatch` | 4.7 ± 0.1 | 5.2 ± 0.1 |
+| `readGreater` | 5.0 ± 0.3 | 5.0 ± 0.2 |
+| `readReversedMatch` | 4.9 ± 0.1 | 5.1 ± 0.1 |
+| `readReversed` | 4.9 ± 0.1 | 5.1 ± 0.1 |
+
+The largest difference is in `readOutside` of the single-row partitions, which reads no payload at all (the key is
+not in the sstable, and the bloom filter says so), so the differences here are those between two trials.
+
+#### Observations
+
+- What is written for a row is smaller by 5 bytes for every cell and by one for the row, less 7 for every partition:
+  by 19% for a row of one column in a wide partition and by 26% for one of five columns, which is then at 1.19 times
+  the size that it has in `bti` where it was at 1.62 times.
+- The files are smaller by 21% in one of the six shapes measured and by 0 to 5% in the others, because the page-aware
+  layout gives a whole number of branches to a page and leaves the rest of it empty. The padding is now 22 to 41% of
+  five of the six files, and is the first thing to deal with for the size of the data.
+- Reading the whole table takes about 1.1 times as long as before, as far as trials that differ by as much among
+  themselves can tell, and a flush about 1.07 times. Compactions and point reads take the same time.
+- Nothing makes use yet of what the change is for: that a merge can read the times of a payload without building
+  what it stands for, and that the branch of a partition can be copied as it is.
+
 ### 2026-12-23: compaction with the merge of basic cursors
 
 The format as of "Compact sstables of other formats together with tries as tries". Nothing has changed in the files
