@@ -58,7 +58,12 @@ sstables have different rows: of single-row partitions each sstable has its own,
 the rows of every partition. With `overlap=1` every sstable has the same `count / sstables` rows, so that the
 compaction merges every row. `cursors=false` makes compaction read the sstables of `big` and `bti` through iterators
 of rows instead of through the cursors it uses for them by default. `tries=false` makes it read and write the sstables
-of the trie format as rows too, through iterators, instead of merging their tries, which it does by default. An
+of the trie format as rows too, through iterators, instead of merging their tries, which it does by default. With
+`deleted=D` every sstable but the first also deletes the share `D` of the rows of the one before it, one row at a
+time and spread evenly among them, so that the compaction has deletions to apply to the data of other sstables: of
+single-row partitions these are partitions that one sstable has a row of and the next one a deletion, and wider
+partitions get a deletion branch in every sstable but the first. `otherFormat=F` writes every second sstable in the
+format `F`, and `resultFormat=F` makes the compaction write `F`, i.e. convert what it compacts. An
 iteration is one compaction. After it the table is emptied and given the sstables it had, from
 hard links to a snapshot, so they stay in the page cache of the operating system. A trial prints the sizes of what it
 compacts and of the result.
@@ -70,10 +75,10 @@ file are used for, in bytes per row (`Data file breakdown`). `TrieDataFileBreakd
 makes this list: it visits every node of the trie in the file and counts each byte once, as part of a path, of a node
 with content, or of the content itself, and what no node covers is the padding the writer left between pages.
 
-Not measured: reads that go to the disk (the data is small enough to stay cached), compressed tables, deletions,
-reads of more than one sstable, rows with large columns, how fast rows with more than one column are read or
-compacted (only their size is recorded), and compactions that drop data, run on several threads or take more than
-four sstables.
+Not measured: reads that go to the disk (the data is small enough to stay cached), compressed tables, reads of
+deleted data or of more than one sstable, rows with large columns, how fast rows with more than one column are read
+or compacted (only their size is recorded), and compactions that purge data, run on several threads or take more
+than four sstables.
 
 ## How to run
 
@@ -121,6 +126,16 @@ ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p cou
 ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p overlap=0,1 -p sstableFormat=big,bti -p cursors=true,false -jvmArgsAppend '$TRIAL_JVM'"
 ```
 
+With deletions, and of sstables of two formats, which take about 9 and 11 minutes:
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p deleted=0.25 -p sstableFormat=trie,bti -jvmArgsAppend '$TRIAL_JVM'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p sstableFormat=trie -p otherFormat=bti -p tries=true,false -jvmArgsAppend '$TRIAL_JVM'"
+```
+
 What the options are for:
 
 - `-jvmArgsAppend` gives its options to the JVM of each trial. The `microbench` target runs with a heap of 1 GB, which
@@ -148,6 +163,90 @@ compared closer than about 20%. To see what a change does, measure the code befo
 trials, and compare entries by their ratios to `bti`, which come from the same run, rather than by their times.
 
 ## Results
+
+### 2026-12-23: compaction with the merge of basic cursors
+
+The format as of "Compact sstables of other formats together with tries as tries". Nothing has changed in the files
+or in how they are read and flushed since the entry below; what has is how a compaction merges its sources, and
+which sources it can take as tries:
+
+- The merge is one of basic cursors ("Merge basic deletion-aware tries in one walk", "Compact trie sstables with the
+  merge of basic cursors"): each source is walked once, with its deletions among its live data. Before, the deletion
+  branches that the sources have for a partition were merged into one, which was walked in step with the live data to
+  apply the deletions, and walked again to be written.
+- Trie sstables that list different columns are compacted as tries, with the indexes of the columns of the ones that
+  list fewer replaced as they are walked ("Compact trie sstables that list different columns as tries"). They were
+  compacted as rows.
+- Sstables of other formats that are compacted together with trie sstables are read as rows, and each is presented
+  as a trie to the same merge ("Compact sstables of other formats together with tries as tries"). Before, the trie
+  sstables of such a compaction were read as rows too.
+
+Setup as in the entries below, with JMH called directly. `MajorCompactionBench` has three more parameters for this:
+`deleted`, `otherFormat` and `resultFormat` (see "What is measured").
+
+#### Compaction of trie sstables, the two merges
+
+ms per compaction of four sstables of 1,000,000 rows each into one, by one thread, mean of five compactions that
+follow three for warm-up. The code before (its classes, as of "Record the flush and compaction of tries in
+performance.md", put first on the class path) and the code after were run in turns, two rounds of each, and the two
+numbers of a cell are the two rounds. In the last two lines every sstable but the first also deletes a quarter of
+the rows of the sstable before it (`deleted=0.25`), row by row, and the times of `bti` are for the same data.
+
+| partitions × rows of the table | the four sstables have | merge of full cursors | merge of basic cursors | basic / full | bti, cursors |
+|---|---|---|---|---|---|
+| 4,000,000 × 1 | different rows | 14075, 12354 | 12946, 12350 | 0.96 | |
+| 1,000,000 × 1 | the same rows | 10043, 9123 | 11809, 8810 | 1.08 | |
+| 4,000 × 1,000 | different rows | 7661, 6781 | 7304, 6147 | 0.93 | |
+| 4,000 × 250 | the same rows | 4690, 4321 | 6014, 4199 | 1.13 | |
+| 4,000,000 × 1 | different rows, and deletions of a quarter of them | 17480, 19451 | 14925, 15027 | 0.81 | 7655 ± 659 |
+| 4,000 × 1,000 | different rows, and deletions of a quarter of them | 8494, 9082 | 7815, 7988 | 0.90 | 3090 ± 300 |
+
+Without deletions the two merges cannot be told apart by these trials: the same code differs between its two rounds
+by more (up to 43%, the second round being the faster one for both) than the two differ in either round, and the
+order of the two is not the same in both rounds. This is what is to be expected, as there is no deletion branch for
+the old merge to walk twice. Where the sstables have the same rows, each source is now walked through one more
+wrapper per position, which may be what the first round shows.
+
+With deletions the basic merge is the faster one in both rounds, by 15% and 23% for the single-row partitions, of
+which the deleted ones are in two sstables each, and by 8% and 12% for the partitions of 1,000 rows, where every
+partition has a deletion branch in three of the sstables. Against `bti` the trie format is at 1.96 and 2.56 times
+the time for this data, where it was at 1.96 and 1.82 without the deletions in the entry below.
+
+The results are the same files as before: 268,720,901, 56,476,419, 131,568,387 and 31,921,968 bytes of data in the
+order of the table for the first four lines, both ways. With the deletions they are 268,733,189 and 130,355,971
+bytes both ways (one trial of the code before gave a page less for the former: the times that a trial writes are its
+own).
+
+#### Compaction of sstables of other formats into a trie sstable
+
+ms per compaction of four sstables of 1,000,000 different rows each into one trie sstable. "As tries" reads the
+`bti` sstables as rows on the compacting thread, presents each as a trie and merges the tries. "As rows" is what was
+done before: the compaction merges rows, read through cursors when all sources are `bti` and through iterators when
+one of them is a trie, and pushes them to the writer, which makes a trie of them on its own thread.
+
+| partitions × rows of the table | the four sstables are | as tries | as rows | as tries / as rows |
+|---|---|---|---|---|
+| 4,000,000 × 1 | two trie, two bti | 13112 ± 2407 | 24770 ± 1415 | 0.53 |
+| 4,000 × 1,000 | two trie, two bti | 6071 ± 1633 | 8880 ± 1723 | 0.68 |
+| 4,000,000 × 1 | bti | 11059 ± 929 | 7844 ± 1737 | 1.41 |
+| 4,000 × 1,000 | bti | 6407 ± 3422 | 3789 ± 1746 | 1.69 |
+
+The first two lines are `sstableFormat=trie otherFormat=bti tries=true,false`. The last two were measured with
+`sstableFormat=bti resultFormat=trie tries=true,false` before the compaction was made to require a trie among its
+sources to be done with tries, which they are the reason for: with nothing but `bti` to read, the cursors read it
+faster than the iterators that the view of a trie is made from, and the work is on two threads. With the code as
+it is now, `tries` makes no difference to a compaction of `bti` sstables alone. The results are the same files as the
+ones of four trie sstables.
+
+#### Observations
+
+- The merge of basic cursors takes 0.8 to 0.9 of the time of the merge it replaces when the sstables have deletions
+  for each other's data, and the same time, as far as these trials can tell, when they have none.
+- Deletions cost the trie format more than they cost `bti`: a compaction of the data with deletions takes 2.0 to 2.6
+  times as long as one of `bti`. Where the time goes in it has not been profiled.
+- A compaction of trie sstables together with sstables of another format takes 0.5 to 0.7 of the time it took.
+- The times of this entry that were measured again without a change of code (the first four lines of the first
+  table) are within the variation between trials of the ones of the entry below.
 
 ### 2026-12-22: tries written and compacted as tries
 
