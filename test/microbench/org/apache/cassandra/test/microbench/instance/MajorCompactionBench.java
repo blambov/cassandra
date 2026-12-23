@@ -18,6 +18,7 @@ package org.apache.cassandra.test.microbench.instance;
 
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -26,6 +27,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
@@ -78,6 +80,22 @@ public class MajorCompactionBench extends SimpleTableWriter
     @Param({"0"})
     double overlap = 0;
 
+    /// The share of the rows of an sstable that the next one deletes, between 0 and 1, each with a deletion of the
+    /// row. This gives the compaction deletions to apply to the data of other sstables, in every partition when they
+    /// have many rows.
+    @Param({"0"})
+    double deleted = 0;
+
+    /// The format of every second sstable that is compacted, if they are not all to be of the same format
+    /// (`sstableFormat`, which the first one has).
+    @Param({""})
+    String otherFormat = "";
+
+    /// The format of the sstable that the compaction writes, if it is to be another one than the format of the
+    /// sstables that it compacts (`sstableFormat`), i.e. if the compaction is to convert them.
+    @Param({""})
+    String resultFormat = "";
+
     /// Whether the compaction may read the sstables through cursors instead of iterators of rows, which it does by
     /// default for the formats that support it.
     @Param({"true"})
@@ -95,8 +113,8 @@ public class MajorCompactionBench extends SimpleTableWriter
     @Setup(Level.Trial)
     public void setup() throws Throwable
     {
-        if (sstables < 1 || overlap < 0 || overlap > 1)
-            throw new IllegalArgumentException("sstables " + sstables + " overlap " + overlap);
+        if (sstables < 1 || overlap < 0 || overlap > 1 || deleted < 0 || deleted > 1)
+            throw new IllegalArgumentException("sstables " + sstables + " overlap " + overlap + " deleted " + deleted);
 
         super.commonSetup();
         CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION.setBoolean(cursors);
@@ -110,12 +128,17 @@ public class MajorCompactionBench extends SimpleTableWriter
         rows = step * (sstables - 1) + rowsPerSSTable;
         System.err.format("Writing %d sstables of %d rows, %d rows in all%n", sstables, rowsPerSSTable, rows);
         long writeStart = System.currentTimeMillis();
+        SSTableFormat<?, ?> firstFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        SSTableFormat<?, ?> secondFormat = otherFormat.isEmpty() ? firstFormat : format(otherFormat);
         for (int sstable = 0; sstable < sstables; ++sstable)
         {
+            DatabaseDescriptor.setSelectedSSTableFormat(sstable % 2 == 0 ? firstFormat : secondFormat);
             long start = sstable * step;
             long end = start + rowsPerSSTable;
             for (long i = start; i < end; i += BATCH)
                 performWrite(i, (int) Math.min(BATCH, end - i));
+            if (sstable > 0)
+                deleteRows(start - step, rowsPerSSTable);
             cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.USER_FORCED);
         }
         System.err.format("... done in %.3f s.%n", (System.currentTimeMillis() - writeStart) / 1000.0);
@@ -125,20 +148,49 @@ public class MajorCompactionBench extends SimpleTableWriter
                                             ": the memtable must be large enough for " + rowsPerSSTable + " rows");
         printSSTables("Compacting");
 
+        DatabaseDescriptor.setSelectedSSTableFormat(resultFormat.isEmpty() ? firstFormat : format(resultFormat));
+
         cfs.snapshot(SNAPSHOT);
         inputFiles = cfs.getDirectories().sstableLister(Directories.OnTxnErr.IGNORE).snapshots(SNAPSHOT).listFiles();
+    }
+
+    private static SSTableFormat<?, ?> format(String name)
+    {
+        SSTableFormat<?, ?> format = DatabaseDescriptor.getSSTableFormats().get(name);
+        if (format == null)
+            throw new IllegalArgumentException("The sstable format " + name + " is not among the registered ones: " +
+                                               DatabaseDescriptor.getSSTableFormats().keySet());
+        return format;
+    }
+
+    /// Deletes the configured share of the given rows, spread evenly among them.
+    private void deleteRows(long start, int count) throws Throwable
+    {
+        long toDelete = Math.round(count * deleted);
+        if (toDelete == 0)
+            return;
+        String statement = "DELETE FROM " + table + " WHERE userid = ? AND picid = ?";
+        for (long n = 0; n < toDelete; ++n)
+        {
+            long i = start + n * count / toDelete;
+            execute(statement, i % partitions, i);
+        }
     }
 
     private void printSSTables(String what)
     {
         Set<SSTableReader> live = cfs.getLiveSSTables();
         long size = 0;
+        Set<String> formats = new TreeSet<>();
         for (SSTableReader sstable : live)
+        {
             size += sstable.onDiskLength();
+            formats.add(sstable.descriptor.getFormat().name() + ' ' + sstable.descriptor.version);
+        }
         System.err.format("%s %d sstables (%s), total %s%n",
                           what,
                           live.size(),
-                          live.iterator().next().descriptor.getFormat().name() + ' ' + live.iterator().next().descriptor.version,
+                          String.join(", ", formats),
                           FBUtilities.prettyPrintMemory(size));
         System.err.format("Components: %s%n", componentSizes());
     }
@@ -194,6 +246,10 @@ public class MajorCompactionBench extends SimpleTableWriter
     @Override
     String extraInfo()
     {
-        return String.format(" sstables %d overlap %s cursors %s", sstables, overlap, cursors);
+        return String.format(" sstables %d%s overlap %s deleted %s cursors %s tries %s%s",
+                             sstables,
+                             otherFormat.isEmpty() ? "" : ", every second one " + otherFormat,
+                             overlap, deleted, cursors, tries,
+                             resultFormat.isEmpty() ? "" : " into " + resultFormat);
     }
 }
