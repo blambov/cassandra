@@ -21,6 +21,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
@@ -70,9 +71,9 @@ import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 /// Tests of the compaction that is done with tries ([org.apache.cassandra.db.compaction.CompactionTrie]), which is
-/// what trie sstables with the same columns are compacted by: it must produce what the compaction with iterators
-/// makes of the same sstables, which the tests get by putting the same sstables back and compacting them again with
-/// tries switched off.
+/// what writes trie sstables when their sources permit it: it must produce what the compaction with iterators makes
+/// of the same sstables, which the tests get by putting the same sstables back and compacting them again with tries
+/// switched off.
 public class TrieCompactionTest extends CQLTester
 {
     private static final String SNAPSHOT = "inputs";
@@ -265,7 +266,7 @@ public class TrieCompactionTest extends CQLTester
             assertFalse(operations.isEmpty());
             for (String operation : operations)
                 if (!operation.equals("SharedCompactionProgress"))
-                    assertEquals(byTries ? "CompactionOperationTrie" : "CompactionOperationIterator", operation);
+                    assertEquals(operation, byTries, operation.equals("CompactionOperationTrie"));
         }
     }
 
@@ -562,8 +563,62 @@ public class TrieCompactionTest extends CQLTester
         assertRowsEqual(rows, getRows(execute(allColumns)));
     }
 
-    /// The sstables that have data of columns that the table no longer has are compacted with iterators, as are the
-    /// ones of other formats and what is written in other formats.
+    /// The sstables of other formats that are compacted together with tries are read as rows and presented as tries,
+    /// with the columns numbered as in the result. Without a trie among the sources, the compaction is not done with
+    /// tries.
+    @Test
+    public void testSSTablesOfOtherFormats() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie'");
+        disableCompaction();
+        DatabaseDescriptor.setSelectedSSTableFormat(BtiFormat.getInstance());
+        populate();
+        execute("ALTER TABLE %s ADD (a int, k set<int>, r int static)");
+        execute("INSERT INTO %s (pk, ck, a, w, k) VALUES (1, 1, 2, 3, {4}) USING TIMESTAMP 5000");
+        execute("INSERT INTO %s (pk, r) VALUES (3, 1) USING TIMESTAMP 5000");
+        flush();
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieFormat.getInstance());
+        assertEquals(5, liveSSTables().size());
+        assertThat(liveSSTables()).noneMatch(sstable -> sstable instanceof TrieTableReader);
+
+        // some of the sstables of the other format, which do not have the new columns: not with tries
+        // (told by their lowest timestamps, as the test loads the sstables again)
+        Set<Long> some = liveSSTables().stream()
+                                       .filter(sstable -> !sstable.header.columns().contains(getColumn("a")))
+                                       .limit(2)
+                                       .map(SSTableReader::getMinTimestamp)
+                                       .collect(Collectors.toSet());
+        assertEquals(2, some.size());
+        String allColumns = "SELECT * FROM %s";
+        Object[][] rows = getRows(execute(allColumns));
+        Result result = compact(true, sstable -> some.contains(sstable.getMinTimestamp()), false);
+        result.assertCompactedByTries(false);
+        assertEquals(1, result.contents.size());
+        assertRowsEqual(rows, getRows(execute(allColumns)));
+
+        // the trie that this gave with some of the others, which have other columns
+        long trie = liveSSTables().stream().filter(sstable -> sstable instanceof TrieTableReader).findFirst().get().getMinTimestamp();
+        long other = liveSSTables().stream().filter(sstable -> sstable.header.columns().contains(getColumn("a"))).findFirst().get().getMinTimestamp();
+        result = compactBothWays(sstable -> sstable.getMinTimestamp() == trie || sstable.getMinTimestamp() == other, false);
+        assertEquals(1, result.contents.size());
+        assertRowsEqual(rows, getRows(execute(allColumns)));
+
+        // tries that are not like each other, and what is left of the other format
+        execute("INSERT INTO %s (pk, ck, v, a) VALUES (1, 4, 'trie', 5) USING TIMESTAMP 6000");
+        execute("DELETE FROM %s USING TIMESTAMP 6000 WHERE pk = 2 AND ck > 3");
+        execute("DELETE FROM %s USING TIMESTAMP 6000 WHERE pk = 5");
+        flush();
+        assertEquals(2, liveSSTables().stream().filter(sstable -> sstable instanceof TrieTableReader).count());
+        assertEquals(2, liveSSTables().stream().filter(sstable -> !(sstable instanceof TrieTableReader)).count());
+        rows = getRows(execute(allColumns));
+        result = compactBothWays(sstable -> true, true);
+        assertEquals(1, result.contents.size());
+        assertRowsEqual(rows, getRows(execute(allColumns)));
+        assertThat(result.contents.get(0)).contains("a=5").contains("k=");
+    }
+
+    /// The tries that have data of columns that the table no longer has are compacted with iterators, as is
+    /// everything that is written in other formats.
     @Test
     public void testSSTablesThatCannotBeCompactedAsTries() throws Throwable
     {
@@ -590,7 +645,7 @@ public class TrieCompactionTest extends CQLTester
         result.assertCompactedByTries(false);
         assertRowsEqual(rows, result.rows);
 
-        // an sstable of another format
+        // nor with an sstable of another format: the result of the last compaction still lists the column
         DatabaseDescriptor.setSelectedSSTableFormat(BtiFormat.getInstance());
         execute("INSERT INTO %s (pk, ck, v) VALUES (1, 4, 'bti') USING TIMESTAMP 5000");
         flush();

@@ -71,9 +71,9 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 ///   converted to the form of a trie on the fly ([org.apache.cassandra.db.partitions.PartitionUpdateTrieView]) and
 ///   walked into the data file (see [TrieTableWriter]).
 /// - Where the data is a trie already, it is written as one: a flush gives the writer the trie of the memtable, and
-///   a compaction whose sources are sstables of this format that number their columns the same way merges their
-///   tries and gives the writers the result ([org.apache.cassandra.db.compaction.CompactionTrie]). Other compactions
-///   read and write rows.
+///   a compaction that has sstables of this format among its sources merges the tries of its sources and gives the
+///   writers the result ([org.apache.cassandra.db.compaction.CompactionTrie], which also says what can be in the
+///   way of that). Other compactions read and write rows.
 /// - It is read through the row interfaces of [SSTableReader], with partitions presented by
 ///   [org.apache.cassandra.db.partitions.TrieBackedPartition] over tails of the trie, which copies each row out of
 ///   the trie as the row is returned (see [TrieTableReader]).

@@ -36,25 +36,37 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.partitions.PartitionTrieSections;
+import org.apache.cassandra.db.partitions.PartitionUpdateTrieView;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.tries.BasicDeletionAwareTrie;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.TransitionMap;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.PartitionTrieSource;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.utils.Throwables;
 
-/// The content of the sources of a compaction that give it as tries ([PartitionTrieSource]), merged and purged: what
-/// a compaction that is done with tries writes. It is the counterpart of [CompactionIterator] and
-/// [CompactionCursor], and produces the same partitions as they do from the same sources.
+/// The content of the sources of a compaction as tries, merged and purged: what a compaction that is done with tries
+/// writes. It is the counterpart of [CompactionIterator] and [CompactionCursor], and produces the same partitions as
+/// they do from the same sources.
+///
+/// The sstables that hold their content as a trie give it as one ([PartitionTrieSource]). The ones of the other
+/// formats are read as rows, which are presented in the form of a trie as they are read ([PartitionUpdateTrieView]).
+/// This is for the compactions that have sources of both kinds, where it saves making rows of the tries; when no
+/// source is a trie, the other kinds of compaction read the sources faster, and [CompactionTask] does not use this.
 ///
 /// The tries of the sources are merged into one view ([BasicDeletionAwareTrie#merge]), in which the versions of a row
 /// are reconciled as they are in a trie memtable, and the deletions of each source are applied to the data of the
@@ -74,13 +86,14 @@ import org.apache.cassandra.utils.Clock;
 /// A trie sstable keys the columns of its rows by their indexes among the columns of its header, and the result does
 /// so by the header that the writers of a compaction make for it ([SerializationHeader#make]), which lists the
 /// columns of all sources. A source that lists fewer columns is presented with its indexes replaced by the ones of the
-/// result as it is walked ([TrieBackedPartition#withRemappedColumnIndexes]); no row is rebuilt for this.
+/// result as it is walked ([TrieBackedPartition#withRemappedColumnIndexes]); no row is rebuilt for this. The rows of
+/// the sources that are not tries are given the indexes of the result when they are presented as a trie.
 ///
 /// ### What it requires
 ///
-/// See [#reasonNotApplicable]. The sources must have no data of columns that the table no longer has, or has changed:
-/// such data is left out by the conversion to rows, which this does not do. The other kinds of compaction take care
-/// of such sstables.
+/// See [#reasonNotApplicable]. The sources that are tries must have no data of columns that the table no longer has,
+/// or has changed: such data is left out by the conversion to rows, which this does not do for them. The other kinds
+/// of compaction take care of such sstables.
 ///
 /// The features that a compaction with cursors does not have are not here either: tombstone sources (garbage
 /// collection), indexes that are told of what a compaction removes, and strict liveness. The purging of the
@@ -102,10 +115,17 @@ public class CompactionTrie implements AutoCloseable
     private final long nowInSec;
     private final PartitionListener listener;
 
+    /// The sources that are tries.
     private final List<PartitionTrieSource> sources;
-    /// For each source, the estimate of the data that precedes what is compacted of it.
+    /// For each of them, the estimate of the data that precedes what is compacted of it.
     private final long[] dataBeforeStart;
+    /// The total of what is compacted of them.
+    private final long totalBytesOfTries;
+    /// The scanners of the sources that are not tries.
+    private final List<ISSTableScanner> scanners;
     private final long totalBytes;
+    /// The size of what is compacted on disk, where the sources that are not tries can be compressed.
+    private final long totalBytesOnDisk;
     private final Sections sections;
 
     /// The number of partitions and rows of the result that were merged from as many sources as the index plus one.
@@ -119,8 +139,7 @@ public class CompactionTrie implements AutoCloseable
     private long bytesReadWhenLimited;
     private long lastProgressUpdateNanos;
 
-    /// @param sstables the sources, which must all be [PartitionTrieSource]s that this is applicable to
-    ///                 (see [#reasonNotApplicable])
+    /// @param sstables the sources, which this must be applicable to (see [#reasonNotApplicable])
     /// @param tokenRange the range of tokens to compact, null for all
     public CompactionTrie(OperationType type,
                           Collection<SSTableReader> sstables,
@@ -143,24 +162,47 @@ public class CompactionTrie implements AutoCloseable
 
         this.sources = new ArrayList<>(sstables.size());
         this.dataBeforeStart = new long[sstables.size()];
+        this.scanners = new ArrayList<>();
         List<BasicDeletionAwareTrie<Object, TrieTombstoneMarker>> tries = new ArrayList<>(sstables.size());
-        long total = 0;
-        for (SSTableReader sstable : sstables)
+        long totalOfTries = 0;
+        long totalScanned = 0;
+        long totalScannedOnDisk = 0;
+        try
         {
-            PartitionTrieSource source = (PartitionTrieSource) sstable;
+            for (SSTableReader sstable : sstables)
+            {
+                if (sstable instanceof PartitionTrieSource)
+                {
+                    PartitionTrieSource source = (PartitionTrieSource) sstable;
 
-            long start = tokenRange != null ? source.estimatedDataBefore(tokenRange.left.maxKeyBound()) : 0;
-            long end = tokenRange != null && !tokenRange.right.isMinimum() ? source.estimatedDataBefore(tokenRange.right.maxKeyBound())
-                                                                          : sstable.uncompressedLength();
-            dataBeforeStart[sources.size()] = start;
-            total += Math.max(end - start, 0);
-            sources.add(source);
+                    long start = tokenRange != null ? source.estimatedDataBefore(tokenRange.left.maxKeyBound()) : 0;
+                    long end = tokenRange != null && !tokenRange.right.isMinimum() ? source.estimatedDataBefore(tokenRange.right.maxKeyBound())
+                                                                                  : sstable.uncompressedLength();
+                    dataBeforeStart[sources.size()] = start;
+                    totalOfTries += Math.max(end - start, 0);
+                    sources.add(source);
 
-            DeletionAwareTrie<Object, TrieTombstoneMarker> trie = source.partitionTrie(tokenRange);
-            if (trie != null)
-                tries.add(withColumnsOfResult(trie, sstable.header.columns(), columns));
+                    DeletionAwareTrie<Object, TrieTombstoneMarker> trie = source.partitionTrie(tokenRange);
+                    if (trie != null)
+                        tries.add(withColumnsOfResult(trie, sstable.header.columns(), columns));
+                }
+                else
+                {
+                    ISSTableScanner scanner = sstable.getScanner(tokenRange);
+                    scanners.add(scanner);
+                    totalScanned += scanner.getLengthInBytes();
+                    totalScannedOnDisk += scanner.getCompressedLengthInBytes();
+                    tries.add(PartitionUpdateTrieView.of(new ScannedPartitions(scanner), columns));
+                }
+            }
         }
-        this.totalBytes = total;
+        catch (Throwable t)
+        {
+            throw Throwables.throwAsUncheckedException(closeScanners(t));
+        }
+        this.totalBytesOfTries = totalOfTries;
+        this.totalBytes = totalOfTries + totalScanned;
+        this.totalBytesOnDisk = totalOfTries + totalScannedOnDisk;
 
         BasicDeletionAwareTrie<Object, TrieTombstoneMarker> merged;
         if (tries.isEmpty())
@@ -169,6 +211,85 @@ public class CompactionTrie implements AutoCloseable
             merged = BasicDeletionAwareTrie.merge(tries, new LiveResolver(), DELETION_RESOLVER, CompactionTrie::applyDeletion);
 
         this.sections = new Sections(merged, metadata, columns);
+    }
+
+    /// The partitions of a source that is not a trie, for the view that presents them as one
+    /// ([PartitionUpdateTrieView]), which reads each to its end before it asks for the next.
+    private static final class ScannedPartitions implements UnfilteredPartitionIterator
+    {
+        private final ISSTableScanner scanner;
+        /// The partition that was returned last, until the next one is asked for.
+        private UnfilteredRowIterator current;
+
+        ScannedPartitions(ISSTableScanner scanner)
+        {
+            this.scanner = scanner;
+        }
+
+        @Override
+        public TableMetadata metadata()
+        {
+            return scanner.metadata();
+        }
+
+        private void closeCurrent()
+        {
+            if (current == null)
+                return;
+            current.close();
+            current = null;
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            closeCurrent();
+            return scanner.hasNext();
+        }
+
+        @Override
+        public UnfilteredRowIterator next()
+        {
+            closeCurrent();
+            current = scanner.next();
+            return new WithoutStatistics(current);
+        }
+
+        @Override
+        public void close()
+        {
+            closeCurrent();
+            scanner.close();
+        }
+    }
+
+    /// A partition whose statistics are given as not collected: the view decides by them whether a partition can have
+    /// deletions, and the ones of an sstable are only as good as what was recorded when it was written.
+    private static final class WithoutStatistics implements WrappingUnfilteredRowIterator
+    {
+        private final UnfilteredRowIterator partition;
+
+        WithoutStatistics(UnfilteredRowIterator partition)
+        {
+            this.partition = partition;
+        }
+
+        @Override
+        public UnfilteredRowIterator wrapped()
+        {
+            return partition;
+        }
+
+        @Override
+        public EncodingStats stats()
+        {
+            return EncodingStats.NOT_COLLECTED;
+        }
+    }
+
+    private Throwable closeScanners(Throwable accumulate)
+    {
+        return Throwables.close(accumulate, scanners);
     }
 
     /// The columns of the result of a compaction of the given sstables, by whose indexes it keys them. These are the
@@ -216,23 +337,23 @@ public class CompactionTrie implements AutoCloseable
     public static String reasonNotApplicable(Collection<SSTableReader> sstables, TableMetadata metadata)
     {
         for (SSTableReader sstable : sstables)
-        {
-            if (!(sstable instanceof PartitionTrieSource))
-                return "sstables that are not tries";
             if (sstable.header == null)
                 return "sstables without header";
-        }
 
         RegularAndStaticColumns columns = columns(sstables, metadata);
-        for (ColumnMetadata column : columns)
-            if (!column.equals(metadata.getColumn(column.name)))
-                return "sstables with dropped or changed columns";
-
         for (SSTableReader sstable : sstables)
         {
+            // What is read as rows has the columns that the table has for them, and is given the indexes of the result.
+            if (!(sstable instanceof PartitionTrieSource))
+                continue;
+
             RegularAndStaticColumns sourceColumns = sstable.header.columns();
+            for (ColumnMetadata column : sourceColumns)
+                if (!column.equals(metadata.getColumn(column.name)))
+                    return "tries with dropped or changed columns";
+
             if (remapping(sourceColumns.statics, columns.statics) == null || remapping(sourceColumns.regulars, columns.regulars) == null)
-                return "sstables with columns that cannot be renumbered";
+                return "tries with columns that cannot be renumbered";
         }
         return null;
     }
@@ -246,7 +367,17 @@ public class CompactionTrie implements AutoCloseable
     @Override
     public void close()
     {
-        sections.close();
+        Throwable failure = null;
+        try
+        {
+            sections.close();
+        }
+        catch (Throwable t)
+        {
+            failure = t;
+        }
+        // The walk closes the scanners that it has started with; one that was not started has them still open.
+        Throwables.maybeFail(closeScanners(failure));
     }
 
     /// See [CompactionCursor#createOperation].
@@ -319,13 +450,16 @@ public class CompactionTrie implements AutoCloseable
     private void updateProgress(PartitionPosition position)
     {
         long read = 0;
-        for (int i = 0; i < dataBeforeStart.length; ++i)
+        for (int i = 0; i < sources.size(); ++i)
             read += Math.max(sources.get(i).estimatedDataBefore(position) - dataBeforeStart[i], 0);
-        read = Math.min(read, totalBytes);
+        read = Math.min(read, totalBytesOfTries);
+        for (ISSTableScanner scanner : scanners)
+            read += scanner.getBytesScanned();
         bytesRead = read;
 
-        // The data files of tries are not compressed.
-        if (CompactionManager.instance.compactionRateLimiterAcquire(limiter, read, bytesReadWhenLimited, 1.0))
+        // The data files of tries are not compressed; the ones of the other sources can be.
+        double compressionRatio = totalBytes > 0 ? (double) totalBytesOnDisk / totalBytes : 1.0;
+        if (CompactionManager.instance.compactionRateLimiterAcquire(limiter, read, bytesReadWhenLimited, compressionRatio))
             bytesReadWhenLimited = read;
     }
 

@@ -115,7 +115,8 @@ public interface SSTableFormat<R extends SSTableReader, W extends SSTableWriter>
      * Whether the sstables of this format can be the sources and the results of a compaction that is done with
      * tries: its readers give the content of an sstable as a trie ({@link PartitionTrieSource}), and its writers take
      * partitions as tries ({@link SSTableWriter#append(org.apache.cassandra.db.partitions.PartitionTrieSections, java.util.function.Predicate)}).
-     * A compaction is done this way only if this is so for the format of all of its sources and of what it writes.
+     * A compaction is done this way only if this is so for the format of what it writes and of some of its sources;
+     * the sources of other formats are then read as rows and presented as tries.
      */
     boolean supportsTrieCompaction();
 

@@ -65,6 +65,7 @@ import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.ScannerList;
+import org.apache.cassandra.io.sstable.format.PartitionTrieSource;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
@@ -350,8 +351,9 @@ public class CompactionTask extends AbstractCompactionTask
 
     /**
      * Why this compaction of the given sstables cannot be done with tries (see {@link CompactionTrie}), null if it
-     * can: the sources must be compatible tries, what is written must be of a format that can take them, and the
-     * compaction must not need what a compaction with tries does not do.
+     * can: some of the sources must be tries, and all of the ones that are must be compatible with what is written,
+     * which must be of a format that can take tries, and the compaction must not need what a compaction with tries
+     * does not do.
      */
     private String reasonNotToCompactByTries(CompactionController controller, Set<SSTableReader> actuallyCompact)
     {
@@ -367,6 +369,10 @@ public class CompactionTask extends AbstractCompactionTask
             return "strict liveness";
         if (CompactionIterator.isPaxos(realm))
             return "paxos table";
+        // Sstables of other formats can be read as tries too, but if none of the sources is a trie, it is faster to
+        // read them through cursors or iterators and let the writer make the trie on its own thread.
+        if (!Iterables.any(actuallyCompact, sstable -> sstable instanceof PartitionTrieSource))
+            return "no tries among the sstables";
         String reason = CompactionTrie.reasonNotApplicable(transaction.originals(), realm.metadata());
         if (reason != null)
             return reason;
