@@ -119,6 +119,33 @@ interface BasicCursor<T> extends Closeable
         throw new UnsupportedOperationException();
     }
 
+    /// If everything below the current position is what stored tries have there, each presented as it is, and
+    /// combined by nothing more than taking the union of their paths, gives the cursors of these tries that have
+    /// something below the position: they are placed in `sources` from `offset`, each positioned on the root of
+    /// its branch, and their number is returned, which can be 0. Returns -1, the default, if this is not the case,
+    /// or if the array has no room for them. Where [#storedBranch] gives a cursor, this gives that one.
+    ///
+    /// Like [#storedBranch], this is for consumers that write the trie in the form that it is stored in: where
+    /// several sources of a merge have a position, they can make the node of that position from the nodes of the
+    /// sources, take the children that only one of them has as they are stored, and walk only the rest, which they
+    /// say with [#storedChildrenTaken]. The content of a child that only one source has is that source's, as it is.
+    /// The cursors are only to be used to read what is below their positions, and must not be moved.
+    default int storedSources(OnDiskCursor<?>[] sources, int offset)
+    {
+        return -1;
+    }
+
+    /// Tells the cursor that the consumer has taken children of the current position in the form that they are
+    /// stored in, each with everything below it: all of them but the ones whose transitions are in the given set,
+    /// which is four words with a bit for each transition, the lowest first. The walk then does not present what
+    /// was taken: it goes on with the first child that is in the set, and from the end of each of these to the
+    /// next, as if the position had no other children. Only to be called for a position at which
+    /// [#storedSources] has just given the consumer the cursors that it took the children from, in a forward walk.
+    default void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+    {
+        throw new UnsupportedOperationException();
+    }
+
     /// Advance all the way to the next node with non-null content.
     ///
     /// It is an error to call this after the trie has already been exhausted (i.e. when `depth() == -1`);

@@ -562,6 +562,20 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
                 throw new UnsupportedOperationException();
             return inC1Only(c1.skipBranch());
         }
+
+        @Override
+        public int storedSources(OnDiskCursor<?>[] sources, int offset)
+        {
+            return state == State.C1_ONLY ? c1.storedSources(sources, offset) : -1;
+        }
+
+        @Override
+        public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+        {
+            if (state != State.C1_ONLY)
+                throw new UnsupportedOperationException();
+            c1.storedChildrenTaken(kept0, kept1, kept2, kept3);
+        }
     }
 
     class Empty<T, D extends RangeState<D>>

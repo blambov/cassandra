@@ -692,20 +692,53 @@ is offered if it can:
   placed where the output is, and some of what is in them then crosses pages. A span that has an alternate branch
   in it is not taken.
 
-Everything else is walked: the nodes above the ones with spans, the nodes without a recorded span, and the positions
-at which the source is not the only one to have something. After a branch is taken the walk continues with
-`BasicCursor.skipBranch`.
+After a branch is taken the walk continues with `BasicCursor.skipBranch`.
+
+A position that several sources of a merge have is not a branch of any of them, but what is below it is the union of
+what they have there. A merge of stored tries says so by giving the cursors of all of them
+(`BasicCursor.storedSources`), and the writer then makes the node of the position from the nodes that they have for
+it:
+
+- It lists the children of each source's node (`OnDiskCursor.storedChildren`). A child that only one of them has is
+  taken as a _unit_: the piece of that source's file that has the node of the child, with its content, and everything
+  below it. The children of a node that is itself the end of one piece are next to each other, each beginning where
+  the one listed after it ends; the unit of any other child is found like the piece below a position.
+- A child that several sources have is walked, with one exception: if each of them has it as a chain and no two of
+  these chains begin with the same transition, it is a node that has nothing but what follows these transitions,
+  which are units too, each being what its source has stored without the first transition of the chain.
+- The writer tells the cursor which children it has left to the walk (`BasicCursor.storedChildrenTaken`). The
+  cursors of the sources leave out the others by themselves, so that neither the merge nor anything above it is
+  shown what was taken.
+
+Where the units of a node take more than half a page together, they are written to the output at once, in the order
+that their source has them in, and the node lists its children where they are. The ones that are next to each other
+in the source go in one write, and none is made to cross a page: the output is padded when the next one does not
+fit what is left of a page, which is why only units of up to an eighth of a page are written this way. The larger
+ones, and the units of nodes that have less to take, are kept as bytes and placed by the layout like any other branch
+that has been completed, so that a small node stays in one piece with its children. A node that has children
+written at once is itself written as soon as it is completed, directly after the rest of its children: with a span
+node, by which the result can be taken in turn, unless it turns out to be the end of one piece. A node that is made
+of chains which part is written with them, as one piece, where it fits a page.
+
+Everything else is walked: the nodes above these, the children that several sources have and that do not part at
+once, and what is not stored as one piece or one span.
 
 What is copied was written by the serializer of another trie. The two must write the same bytes for the same content,
 which they tell by `storedFormat`: the writer takes branches only from cursors whose deserializer gives an object that
 is equal to the one of its serializer. If the content depends on the content above it, a copied branch was written
 against the context that its source had at that point. The serializer is asked whether the trie that is being
 written gives the same one there (`hasContext`), and can provide content that makes it so (`contextContent`), which
-the writer places at the root of what it copies if the position has no content; otherwise the branch is walked.
+the writer places at the root of what it copies if the position has no content; otherwise the branch is walked. A
+unit has the node of its child, so the content is written directly after it, as the content of that child, which is
+only possible if the child has none of its own; one that has is walked. Of the sources of a node, the one with the
+most to take is asked first: where the content above has yet to settle what it gives, the first one asked decides.
 
-A consumer that needs the beginnings of the keys of a branch that it takes, e.g. to give them to a filter, gets them
-from the cursor that has the branch (`OnDiskCursor.forEachPathBelow`), which walks its paths to a given depth and
-nothing below them.
+The serializer is told of everything that is taken (`storedTaken`), with its path and the cursor that has it. The
+children of a position are told when the walk reaches the position, before any of its other children is walked,
+whichever of them come first in the trie. A consumer that needs the beginnings of the keys in what was taken, e.g.
+to give them to a filter, gets them from that cursor: where the rest of a key is one chain it is read as it is
+(`OnDiskCursor.storedPathBelow`), and otherwise the paths are read from the nodes down to a given depth, and nothing
+below them (`OnDiskCursor.forEachPathBelow`).
 
 ## Range and deletion-aware tries
 

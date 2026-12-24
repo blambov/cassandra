@@ -190,6 +190,53 @@ public abstract class OnDiskNodeWriter<T>
         throw new UnsupportedOperationException();
     }
 
+    /// Whether this writer takes stored units (see [#attachStoredUnits]) of tries whose nodes list their children
+    /// in the given order.
+    boolean takesStoredUnits(OnDiskCursor.ChildOrder childOrder)
+    {
+        return false;
+    }
+
+    /// Whether stored units whose stored forms have the given number of bytes in all, which are to become children
+    /// of one node, are to be copied to the output at once (see [#attachStoredUnits]).
+    boolean storedUnitsGoInPlace(long bytes)
+    {
+        return false;
+    }
+
+    /// The serialized form of the given content, which the serializer has been told of
+    /// ([OnDiskTrieWriter.DataSerializer#reached]) and is given for this in place of having it as the content of
+    /// a node.
+    byte[] serialized(T content) throws IOException
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    /// Make `count` children of the position of the given cursor of a stored trie children of `node`, a node on
+    /// the trie writer's path, by copying their stored forms. Each of them is given by its transition and by where
+    /// its stored form begins and ends (see [OnDiskCursor#storedUnitStart]), which is one piece that has the node
+    /// of the child, with its content, and everything below it. The node can have other children: ones that were
+    /// attached before, in any order, and ones that are attached later, like any other.
+    ///
+    /// @param inPlace whether the copies are to be written to the output at once, with the children listed where
+    ///                they are, in place of being held and placed like the nodes that are completed
+    /// @param content if not null, the serialized form of content that each of the children is to be given, which
+    ///                is written directly after its stored form: that must then not begin with content
+    void attachStoredUnits(Node<T> node, OnDiskCursor<?> source, byte[] transitions, long[] starts, long[] ends, int count, boolean inPlace, byte[] content) throws IOException
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    /// Make a child of `node`, a node on the trie writer's path, with the given transition, of children that
+    /// `count` stored tries have for that transition: each of them is one whose stored form, given as for
+    /// [#attachStoredUnits], begins with a chain node (see [OnDiskCursor#storedChainHead], whose result for it is
+    /// in `heads`), and the first transitions of these chains are all different. The child is a node that has
+    /// nothing but one child for each of them, with what is left of the stored form below it.
+    void attachStoredChains(Node<T> node, int transition, OnDiskCursor<?>[] sources, long[] starts, long[] ends, int[] heads, int count, boolean inPlace) throws IOException
+    {
+        throw new UnsupportedOperationException();
+    }
+
     /// The walk has left `node`, which thus has all the content, children and alternate branch it is going to have;
     /// at least one of the three is present. The node is reached from its parent by the transition that
     /// [#attachCompleted] gives, followed by the single-child transitions `path[chainStart, chainEnd)`; for the root,
@@ -201,7 +248,7 @@ public abstract class OnDiskNodeWriter<T>
 
     /// Make the node last given to [#complete] a child of `parent`, reached by the given transition. Children are
     /// attached to a node in the order of the walk, i.e. in descending order of their transitions when it is in
-    /// reverse.
+    /// reverse; the ones attached as stored units ([#attachStoredUnits]) can be anywhere among them.
     abstract void attachCompleted(Node<T> parent, int transition);
 
     /// The node last given to [#complete] is the root of the trie.

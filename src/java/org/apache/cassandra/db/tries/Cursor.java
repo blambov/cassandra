@@ -330,6 +330,14 @@ interface Cursor<T> extends BasicCursor<T>
         return (encodedBranchPosition & ~(FLAGS_MASK | ON_RETURN_PATH_BIT)) + (1L << TRANSITION_SHIFT);
     }
 
+    /// Returns the position of the sibling of the given position of a forward walk that has the given transition,
+    /// which can be 256 for a position after all siblings, to be given to [#skipTo].
+    static long positionForSibling(long encodedPosition, int transition)
+    {
+        assert direction(encodedPosition).isForward() && transition >= 0 && transition <= 0x100;
+        return (encodedPosition & 0xFFFFFFFF00000000L) | ((long) transition << TRANSITION_SHIFT);
+    }
+
     /// Returns true if the given `currPosition` as returned by `advance`, `advanceMultiple` or `skipTo` is the result
     /// of ascending in the trie structure (i.e. if its depth is the same or smaller).
     static boolean ascended(long currPosition, long prevPosition)
@@ -374,6 +382,7 @@ interface Cursor<T> extends BasicCursor<T>
     {
         return skipTo(positionForSkippingBranch(encodedPosition()));
     }
+
 
     /// A version of [#skipTo] which checks if the requested position is ahead of the cursor's current position and only
     /// advances if it is. This can only be used if the [#skipTo] instruction is issued from a position that is behind

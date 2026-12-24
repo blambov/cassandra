@@ -77,6 +77,9 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
     private D deletion;
     /// The depth of the root of the branch that the source is in, -1 if it is not in one.
     private int branchDepth = -1;
+    /// The depth of the position above the branches of which the consumer has last taken children as they are
+    /// stored, while the source is below it; -1 otherwise. No section can end there, see [Section#storedSources].
+    private int takenAboveBranchesDepth = -1;
     /// Whether the source is at the root of a branch that no section has presented yet.
     private boolean atNextBoundary;
     /// The section that was taken last.
@@ -143,11 +146,11 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
         return false;
     }
 
-    /// Called when the consumer has taken what is below the current position of the walk in the form that it is
-    /// stored in, in place of walking it. The path of the position is the first `length` bytes of `path`, which
-    /// must not be changed or kept, and `stored` is the cursor that has what was taken below its position, which
-    /// must not be moved.
-    protected void onStoredTaken(boolean insideBranch, byte[] path, int length, OnDiskCursor<?> stored)
+    /// Called when the consumer has taken something in the form that it is stored in, in place of walking it:
+    /// everything below the current position of the walk, or some of the children of that position, each with
+    /// everything below it (see [BasicCursor#storedChildrenTaken]). The path of the position is the first
+    /// `length` bytes of `path`, which must not be changed or kept.
+    protected void onStoredTaken(boolean insideBranch, byte[] path, int length)
     {
     }
 
@@ -266,6 +269,7 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
             content = null;
             deletion = null;
             branchDepth = -1;
+            takenAboveBranchesDepth = -1;
             onExhausted();
             return next;
         }
@@ -273,6 +277,8 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
         int depth = Cursor.depth(next);
         if (depth <= branchDepth)
             branchDepth = -1;
+        if (depth <= takenAboveBranchesDepth)
+            takenAboveBranchesDepth = -1;
         if (depth > 0)
             setPathByte(depth - 1, Cursor.incomingTransition(next));
 
@@ -283,6 +289,7 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
             atBoundary(sourceContent, sourceDeletion);
             if (end.endsBefore(content))
             {
+                assert takenAboveBranchesDepth < 0 : "A section ends among the children of a position of which some were taken as they are stored";
                 atNextBoundary = true;
                 return Cursor.exhaustedPosition(next);
             }
@@ -396,11 +403,37 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
         {
             // The consumer skips what it was given by storedBranch at this position.
             assert followingSource() && !done && offeredStored != null;
-            onStoredTaken(branchDepth >= 0, path, Cursor.depth(position), offeredStored);
+            onStoredTaken(branchDepth >= 0, path, Cursor.depth(position));
             offeredStored = null;
             sectionPosition = movedInSection(source.skipBranch(), end);
             done = Cursor.isExhausted(sectionPosition);
             return sectionPosition;
+        }
+
+        @Override
+        public int storedSources(OnDiskCursor<?>[] sources, int offset)
+        {
+            if (!followingSource() || done)
+                return -1;
+            boolean insideBranch = branchDepth >= 0;
+            if (!canPresentStored(insideBranch))
+                return -1;
+            // What is not inside a branch has the roots of branches, which the section may have to end before.
+            if (!insideBranch && end.canEndUnder(path, Cursor.depth(position)))
+                return -1;
+            return source.storedSources(sources, offset);
+        }
+
+        @Override
+        public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+        {
+            // What the consumer has taken was offered to it by storedSources at this position, and is not shown to
+            // this cursor either: the source leaves it out.
+            assert followingSource() && !done;
+            if (branchDepth < 0 && takenAboveBranchesDepth < 0)
+                takenAboveBranchesDepth = Cursor.depth(position);
+            onStoredTaken(branchDepth >= 0, path, Cursor.depth(position));
+            source.storedChildrenTaken(kept0, kept1, kept2, kept3);
         }
 
         @Override

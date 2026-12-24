@@ -1343,14 +1343,11 @@ enum OnDiskReadNodeType
             {
                 // bitmap
                 int bytes = (nodeCode & 0b111) + 1;
+                // The bits of the transitions, the ones of the lowest transitions last.
                 count = 0;
-                for (int i = 0; i < 32; ++i)
-                {
-                    int bits = state.readByteBefore(postCodePos - i);
-                    for (int bit = 0; bit < 8; ++bit)
-                        if ((bits & (1 << bit)) != 0)
-                            transitions[count++] = (byte) (i * 8 + bit);
-                }
+                for (int word = 0; word < 4; ++word)
+                    for (long bits = Long.reverseBytes(state.readSizedInt(postCodePos - 8L * word, 8)); bits != 0; bits &= bits - 1)
+                        transitions[count++] = (byte) (word * 64 + Long.numberOfTrailingZeros(bits));
                 if (count == 0)
                     return -1;
                 if (state.childOrder != OnDiskCursor.ChildOrder.FIRST_CLOSEST)
@@ -1401,6 +1398,32 @@ enum OnDiskReadNodeType
         int closestCode = state.readByteBefore(base);
         positions[0] = selectNodeImpl(closestCode) == RELAY ? relayTarget(state, base - 1, closestCode) : base;
         return count;
+    }
+
+    /// The position where the bytes of the node described by `nodeCode` and `postCodePos` begin, for a node that
+    /// [#listChildren] lists the children of other than a dense one: this is where its closest child, or a relay to
+    /// it, ends.
+    static long listStart(int nodeCode, long postCodePos, OnDiskCursor<?> state)
+    {
+        switch (nodeCode >> 3)
+        {
+            case 8:
+                return postCodePos - 1;
+            case 28:
+            {
+                int bytes = (nodeCode & 0b111) + 1;
+                int count = 0;
+                for (int word = 0; word < 4; ++word)
+                    count += Long.bitCount(state.readSizedInt(postCodePos - 8L * word, 8));
+                return postCodePos - 32 - (long) (count - 1) * bytes;
+            }
+            default:
+            {
+                int count = ((nodeCode >> 2) & 0b11111) + 2;
+                int bytes = (nodeCode & 0b11) + 1;
+                return postCodePos - count - (long) (count - 1) * bytes;
+            }
+        }
     }
 
     private static void reverse(byte[] bytes, int count)

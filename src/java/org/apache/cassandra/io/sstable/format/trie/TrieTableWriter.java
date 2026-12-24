@@ -214,6 +214,9 @@ public class TrieTableWriter extends SSTableWriter
     /// is read from the data file ([#readUnknownKeys]).
     private boolean firstKeyUnknown;
     private boolean lastKeyUnknown;
+    /// Whether partitions were taken in that form as children of a node before its other children were walked: a
+    /// partition whose key is collected after that can precede them, so the last key remains unknown.
+    private boolean lastKeyBehindTaken;
 
     public TrieTableWriter(Builder builder, LifecycleNewTracker lifecycleNewTracker, SSTable.Owner owner)
     {
@@ -779,7 +782,7 @@ public class TrieTableWriter extends SSTableWriter
         }
 
         @Override
-        public void storedBranchTaken(long length)
+        public void storedTaken(OnDiskCursor<?> source, long node, byte[] path, int pathLength, long length)
         {
             if (partitionsReached > 0)
             {
@@ -790,12 +793,19 @@ public class TrieTableWriter extends SSTableWriter
             else
             {
                 storedPartitionsSize += length;
-                // Whole partitions, whose keys are not seen.
+                // Whole partitions, whose keys are not seen. A filter of tokens is given theirs from the paths of
+                // what is taken.
                 if (first == null)
                     firstKeyUnknown = true;
                 lastKeyUnknown = true;
+                // A branch is taken where the walk is. The children of a node are taken when the walk reaches the
+                // node, ahead of the partitions that it finds below the node's other children.
+                if (node >= 0)
+                    lastKeyBehindTaken = true;
+                if (filterWriter.tokens != null)
+                    addTokensOfStored(source, node, path, pathLength);
             }
-            serializer.storedBranchTaken(length);
+            serializer.storedTaken(source, node, path, pathLength, length);
         }
 
         @Override
@@ -852,7 +862,8 @@ public class TrieTableWriter extends SSTableWriter
             if (first == null && !firstKeyUnknown)
                 first = key;
             last = key;
-            lastKeyUnknown = false;
+            if (!lastKeyBehindTaken)
+                lastKeyUnknown = false;
             lastWrittenKey = key;
             ++partitionsAppended;
             return key.getKey().remaining();
@@ -958,34 +969,10 @@ public class TrieTableWriter extends SSTableWriter
         double cellsPerByte = storedSourcesSize > 0 ? (double) storedSourcesCells / storedSourcesSize : 0;
 
         // A filter of keys is made of the keys of all partitions, which the ones that are taken whole do not give.
-        // One of tokens is given theirs from the paths of what is taken.
-        PartitionTrieSections.SectionEnd sectionEnd;
-        if (filterWriter.bf == FilterFactory.AlwaysPresent)
-            sectionEnd = end;
-        else if (filterWriter.tokens == null)
-            sectionEnd = end::endsBefore;
-        else
-            sectionEnd = new PartitionTrieSections.SectionEnd()
-            {
-                @Override
-                public boolean endsBefore(DecoratedKey key)
-                {
-                    return end.endsBefore(key);
-                }
-
-                @Override
-                public boolean needsPartitionsUnder(byte[] keyPrefix, int length)
-                {
-                    return end.needsPartitionsUnder(keyPrefix, length);
-                }
-
-                @Override
-                public void partitionsTaken(byte[] keyPrefix, int length, OnDiskCursor<?> stored)
-                {
-                    end.partitionsTaken(keyPrefix, length, stored);
-                    addTokensOfStored(keyPrefix, length, stored);
-                }
-            };
+        // One of tokens is given theirs from the paths of what is taken (see ContentCollector#storedTaken).
+        PartitionTrieSections.SectionEnd sectionEnd = filterWriter.bf == FilterFactory.AlwaysPresent || filterWriter.tokens != null
+                                                      ? end
+                                                      : end::endsBefore;
         storedTokens = 0;
 
         sectionsBeingWritten = partitions;
@@ -1031,8 +1018,9 @@ public class TrieTableWriter extends SSTableWriter
 
     /// Gives the filter the tokens of the partitions that were taken in the form that their source stores them in:
     /// the ones whose keys begin with the first `length` bytes of `keyPrefix`, which `stored` has below its
-    /// position.
-    private void addTokensOfStored(byte[] keyPrefix, int length, OnDiskCursor<?> stored)
+    /// position, or as the node that ends at `node` if that is not negative (see
+    /// [OnDiskTrieWriter.DataSerializer#storedTaken]).
+    private void addTokensOfStored(OnDiskCursor<?> stored, long node, byte[] keyPrefix, int length)
     {
         if (length >= TokenFilter.TOKEN_END)
         {
@@ -1042,7 +1030,11 @@ public class TrieTableWriter extends SSTableWriter
         }
 
         System.arraycopy(keyPrefix, 0, storedTokenPath, 0, length);
-        stored.forEachPathBelow(TokenFilter.TOKEN_END - length, storedTokenPath, length, storedTokenReceiver);
+        // What is taken is most often one partition, whose key is one chain.
+        if (stored.storedPathBelow(node, TokenFilter.TOKEN_END - length, storedTokenPath, length))
+            addStoredToken(storedTokenPath, TokenFilter.TOKEN_END);
+        else
+            stored.forEachPathBelow(node, TokenFilter.TOKEN_END - length, storedTokenPath, length, storedTokenReceiver);
     }
 
     private void addStoredToken(byte[] path, int length)
@@ -1141,6 +1133,7 @@ public class TrieTableWriter extends SSTableWriter
                 last = endKey(trie, Direction.REVERSE);
                 lastWrittenKey = last;
                 lastKeyUnknown = false;
+                lastKeyBehindTaken = false;
             }
         }
     }

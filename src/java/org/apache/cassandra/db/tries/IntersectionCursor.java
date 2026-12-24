@@ -217,6 +217,21 @@ implements Cursor<T>
             // When the set is ahead it has no position below the current one, all of whose branch is thus inside it.
             return state == State.SET_AHEAD ? source.storedBranch() : null;
         }
+
+        @Override
+        public int storedSources(OnDiskCursor<?>[] sources, int offset)
+        {
+            return state == State.SET_AHEAD ? source.storedSources(sources, offset) : -1;
+        }
+
+        @Override
+        public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+        {
+            // The set has nothing below the position, so what the source leaves out there is of no concern to it.
+            if (state != State.SET_AHEAD)
+                throw new UnsupportedOperationException();
+            source.storedChildrenTaken(kept0, kept1, kept2, kept3);
+        }
     }
 
     /// A variation of the intersection cursor that only returns content when it falls strictly inside the boundaries

@@ -318,6 +318,9 @@ public class OnDiskCursor<T> implements Cursor<T>
     /// Another one, taken when the first stored span is copied (see [#copyStored]), which reads the file in sequence
     /// and is not to disturb what the walk holds of it. Given back on [#close].
     private Rebufferer copyRebufferer;
+    /// A view of the buffer `copyViewOf`, which is one that the walk has held, to give its bytes to an output.
+    private ByteBuffer copyView;
+    private ByteBuffer copyViewOf;
     final ByteComparable.Version byteComparableVersion;
     final ContentStyle contentStyle;
     final boolean swapContentSides;
@@ -500,7 +503,9 @@ public class OnDiskCursor<T> implements Cursor<T>
     @Override
     public long advance()
     {
-        return returnOrAscend(currentImpl.advance(this));
+        if (keptCount == 0)
+            return returnOrAscend(currentImpl.advance(this));
+        return skipTaken(atKept() ? toFirstKept() : returnOrAscend(currentImpl.advance(this)));
     }
 
     private long returnOrAscend(long descend)
@@ -542,6 +547,13 @@ public class OnDiskCursor<T> implements Cursor<T>
     /// after the target.
     @Override
     public long skipTo(long encodedSkipPosition)
+    {
+        long position = skipToAny(encodedSkipPosition);
+        return keptCount == 0 ? position : skipTaken(position);
+    }
+
+    /// [#skipTo], without regard to what is not to be presented (see [#storedChildrenTaken]).
+    private long skipToAny(long encodedSkipPosition)
     {
         int skipTransition = Cursor.incomingTransition(encodedSkipPosition);
         if (!Cursor.ascended(encodedSkipPosition, currentEncodedPosition))
@@ -586,7 +598,9 @@ public class OnDiskCursor<T> implements Cursor<T>
     @Override
     public long advanceMultiple(TransitionsReceiver receiver)
     {
-        return returnOrAscend(currentImpl.advanceMultiple(this, receiver));
+        if (keptCount == 0)
+            return returnOrAscend(currentImpl.advanceMultiple(this, receiver));
+        return skipTaken(atKept() ? toFirstKept() : returnOrAscend(currentImpl.advanceMultiple(this, receiver)));
     }
 
     @Override
@@ -609,7 +623,103 @@ public class OnDiskCursor<T> implements Cursor<T>
     public long skipBranch()
     {
         // No entry is made for the children of a node until the walk descends into one of them.
-        return ascend();
+        long position = ascend();
+        return keptCount == 0 ? position : skipTaken(position);
+    }
+
+    /// The depths of the positions on the path of the walk of whose children only some are presented, because the
+    /// rest were taken as they are stored ([#storedChildrenTaken]), and for each of them the set of the transitions
+    /// of the children that are: four words, with a bit for each transition.
+    private int[] keptDepths;
+    private long[] keptSets;
+    private int keptCount;
+
+    @Override
+    public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+    {
+        if (keptDepths == null)
+        {
+            keptDepths = new int[4];
+            keptSets = new long[16];
+        }
+        else if (keptCount == keptDepths.length)
+        {
+            keptDepths = Arrays.copyOf(keptDepths, keptCount * 2);
+            keptSets = Arrays.copyOf(keptSets, keptCount * 8);
+        }
+        keptDepths[keptCount] = Cursor.depth(currentEncodedPosition);
+        int set = keptCount++ * 4;
+        keptSets[set] = kept0;
+        keptSets[set + 1] = kept1;
+        keptSets[set + 2] = kept2;
+        keptSets[set + 3] = kept3;
+    }
+
+    /// Whether the walk is at the position that the last set of children to present is for, i.e. has not moved
+    /// since it was given. (A set is dropped when the walk leaves its position, see [#skipTaken].)
+    private boolean atKept()
+    {
+        return keptDepths[keptCount - 1] == Cursor.depth(currentEncodedPosition);
+    }
+
+    /// Moves from the position that the last set is for to the first of its children that is in the set, or past
+    /// them all if this trie has none of them.
+    private long toFirstKept()
+    {
+        int first = nextKept(keptCount - 1, 0);
+        return first < 256 ? returnOrAscend(currentImpl.skipTo(this, first)) : ascend();
+    }
+
+    /// The first transition at or after the given one that is in the set with the given index, 256 if there is
+    /// none.
+    private int nextKept(int index, int transition)
+    {
+        int set = index * 4;
+        int next = transition;
+        long word = keptSets[set + (next >> 6)] & (-1L << next);
+        while (word == 0 && (next = (next | 63) + 1) < 256)
+            word = keptSets[set + (next >> 6)];
+        return word != 0 ? (next & ~63) + Long.numberOfTrailingZeros(word) : 256;
+    }
+
+    /// The walk has moved to the given position. If that is a child which is not to be presented, moves on to the
+    /// first of its siblings that is, or past them all.
+    private long skipTaken(long position)
+    {
+        while (keptCount > 0)
+        {
+            int depth = Cursor.depth(position);
+            int keptDepth = keptDepths[keptCount - 1];
+            if (depth <= keptDepth)
+            {
+                // the walk has left the position that the set is for
+                --keptCount;
+                continue;
+            }
+            if (depth > keptDepth + 1)
+                break;
+
+            int transition = Cursor.incomingTransition(position);
+            int next = nextKept(keptCount - 1, transition);
+            if (next == transition)
+                break;
+            position = skipToAny(Cursor.positionForSibling(position, next));
+        }
+        return position;
+    }
+
+    @Override
+    public int storedSources(OnDiskCursor<?>[] sources, int offset)
+    {
+        // Children are only left out of a forward walk, see storedChildrenTaken.
+        if (storedFormat == null || Cursor.isExhausted(currentEncodedPosition) || Cursor.direction(currentEncodedPosition) != Direction.FORWARD)
+            return -1;
+        if (currentImpl == OnDiskReadNodeType.LEAF)
+            return 0;
+        if (offset >= sources.length)
+            return -1;
+        sources[offset] = this;
+        return 1;
     }
 
     /// The position where the stored form of everything below the current position begins, if that is one piece of
@@ -705,10 +815,193 @@ public class OnDiskCursor<T> implements Cursor<T>
         return count;
     }
 
+    /// Lists the children of the current position: gives their transitions and the positions where their stored
+    /// nodes end, in the order that the node lists them in, i.e. starting with the one closest to the node, and
+    /// returns their number, which is 0 for a position that has none. A child that is not a node of its own in the
+    /// file, which is the case for one inside a chain node, is given the position -1. Only to be called when
+    /// [#storedBranch] could give this cursor, or the position has nothing below it.
+    ///
+    /// This is for a writer that makes the node of the position anew and takes the children that it can as they
+    /// are stored, see [#storedUnitStart].
+    int storedChildren(long[] positions, byte[] transitions)
+    {
+        if (currentImpl == OnDiskReadNodeType.LEAF)
+            return 0;
+        int count = OnDiskReadNodeType.listChildren(this, nodeCode, postCodePos, positions, transitions);
+        if (count >= 0)
+            return count;
+        if (currentImpl != OnDiskReadNodeType.CHAIN)
+            throw corrupt("node with no children before position " + (postCodePos + 1));
+        // The rest of a chain of several transitions.
+        transitions[0] = (byte) readByteBefore(postCodePos);
+        positions[0] = -1;
+        return 1;
+    }
+
+    /// Whether the children that [#storedChildren] has just listed are stored directly before the node, as one
+    /// piece that holds nothing else and no alternate branch: each of them then begins where the one listed after
+    /// it ends, and the last one where [#storedBranchStart] says. `first` is the position that was given for the
+    /// first of them.
+    boolean storedChildrenAreOnePiece(long first)
+    {
+        // A relay in the place of the closest child is followed when the children are listed. A dense node says
+        // where its closest child is, and that is directly before it if the node is not marked.
+        return !scattered && spanStart < 0 && (currentImpl == OnDiskReadNodeType.DENSE || first == OnDiskReadNodeType.listStart(nodeCode, postCodePos, this));
+    }
+
+    /// The position where the stored form of a child that [#storedChildren] gave the position `child` for begins,
+    /// if that is one piece of at most `maxLength` bytes that has the node of the child and everything below it,
+    /// nothing else, and no alternate branch (see [#storedBranchStart]); -1 if not, or if not all of it is in one
+    /// buffer of the file. Unlike what is taken below a position, this has the content of the child.
+    long storedUnitStart(long child, int maxLength)
+    {
+        seekTo(child);
+        int end = (int) (child - currentBufferOffset);
+        int lowest = Math.max(end - maxLength, 0);
+        if (end - 1 < lowest)
+            return -1;
+        int start = OnDiskReadNodeType.pieceStart(currentBuffer, currentBuffer.get(end - 1) & 0xFF, end - 1, lowest);
+        assert start < 0 || start == unitStartByScan(end, lowest) : "A node at " + child + " that is not marked has a branch that is not one piece";
+        return start >= 0 ? currentBufferOffset + start : -1;
+    }
+
+    /// [#storedUnitStart] as found by reading the whole branch, which is what it is checked against.
+    private int unitStartByScan(int end, int lowest)
+    {
+        byte[] bytes = new byte[end - lowest];
+        FastByteOperations.copy(currentBuffer, lowest, bytes, 0, bytes.length);
+        int start = OnDiskReadNodeType.branchStart(bytes, bytes[bytes.length - 1] & 0xFF, bytes.length - 1, 0, Integer.MAX_VALUE);
+        return start >= 0 ? lowest + start : -1;
+    }
+
+    /// If the stored form of a child that [#storedChildren] gave the position `child` for begins, in the order that
+    /// a node is read in, with a chain node, i.e. if the child has no content and one child of its own, returns the
+    /// number of transitions of that chain node, times 256, plus the first of them. Returns -1 if not.
+    ///
+    /// Without the last two bytes of such a form, and with the code of a chain that is one shorter in their place
+    /// if there is more than one transition, it is the stored form of what follows that first transition.
+    int storedChainHead(long child)
+    {
+        int code = readByteBefore(child);
+        if (code >> 6 != 1)
+            return -1;
+        return (((code & 63) + 1) << 8) | readByteBefore(child - 1);
+    }
+
+    /// Whether the stored form of a child that [#storedChildren] gave the position `child` for can be followed
+    /// directly by content of its node, i.e. whether it does not itself begin with such content, in the order that
+    /// a node is read in.
+    boolean storedUnitTakesContent(long child)
+    {
+        int type = readByteBefore(child) >> 3;
+        return type >= 8 && type != 30;
+    }
+
+    /// Copies the bytes of the file from `start` to `end` to `target` from `offset`.
+    void copyStoredBytes(long start, long end, byte[] target, int offset)
+    {
+        seekTo(end);
+        if (start >= currentBufferOffset)
+        {
+            FastByteOperations.copy(currentBuffer, (int) (start - currentBufferOffset), target, offset, (int) (end - start));
+            return;
+        }
+
+        if (copyRebufferer == null)
+            copyRebufferer = rebuffererFactory.instantiateRebufferer(true);
+        long pos = start;
+        while (pos < end)
+        {
+            Rebufferer.BufferHolder holder = copyRebufferer.rebuffer(pos);
+            try
+            {
+                ByteBuffer buffer = holder.buffer();
+                int inBuffer = (int) (pos - holder.offset());
+                int count = (int) Math.min(end - pos, buffer.limit() - inBuffer);
+                if (count <= 0)
+                    throw corrupt("read past the end of the data, at position " + pos);
+                FastByteOperations.copy(buffer, inBuffer, target, offset + (int) (pos - start), count);
+                pos += count;
+            }
+            finally
+            {
+                holder.release();
+            }
+        }
+    }
+
+    /// Gives the `count` transitions that follow a position if they are a single path that is stored as a chain,
+    /// i.e. if the position has one child, that child has one, and so on: they are placed in `path` from `offset`.
+    /// The position is the child of the current one whose stored node ends at `node` (see [#storedChildren]), or
+    /// the current one if that is negative. Returns false if they are not such a path, in which case the bytes of
+    /// `path` from `offset` can have been changed; [#forEachPathBelow] gives the paths below any position.
+    public boolean storedPathBelow(long node, int count, byte[] path, int offset)
+    {
+        long pos;
+        int code;
+        if (node >= 0)
+        {
+            pos = node - 1;
+            code = readByteBefore(node);
+        }
+        else
+        {
+            pos = postCodePos;
+            code = nodeCode;
+        }
+        // The usual case is one chain node that has all of them, which are read at once where they can be.
+        if (code >> 6 == 1 && (code & 63) + 1 >= count && count <= 8)
+        {
+            seekTo(pos);
+            int end = (int) (pos - currentBufferOffset);
+            if (end >= 8)
+            {
+                long transitions = currentBuffer.getLong(end - 8);
+                if (currentBuffer.order() != java.nio.ByteOrder.BIG_ENDIAN)
+                    transitions = Long.reverseBytes(transitions);
+                for (int i = 0; i < count; ++i, transitions >>>= 8)
+                    path[offset + i] = (byte) transitions;
+                return true;
+            }
+        }
+        while (true)
+        {
+            // only chain nodes, which have the transitions before their code, the first one last
+            if (code >> 6 != 1)
+                return false;
+            int length = (code & 63) + 1;
+            for (int i = 0; i < length; ++i)
+            {
+                path[offset++] = (byte) readByteBefore(pos - i);
+                if (--count == 0)
+                    return true;
+            }
+            pos -= length;
+            if (pos <= 0)
+                return false;
+            code = readByteBefore(pos);
+            --pos;
+        }
+    }
+
     /// Copies the bytes of the file from `start` to `end` to the given output, without moving this cursor or
     /// replacing what it holds of the file.
     void copyStored(long start, long end, DataOutputPlus out) throws IOException
     {
+        // What the walk holds of the file serves for what is in it, which is the case for what is close to the
+        // position of the walk.
+        if (start >= currentBufferOffset && end - currentBufferOffset <= currentBuffer.limit())
+        {
+            if (copyView == null || copyViewOf != currentBuffer)
+            {
+                copyViewOf = currentBuffer;
+                copyView = currentBuffer.duplicate();
+            }
+            copyView.limit((int) (end - currentBufferOffset)).position((int) (start - currentBufferOffset));
+            out.write(copyView);
+            return;
+        }
+
         if (copyRebufferer == null)
             copyRebufferer = rebuffererFactory.instantiateRebufferer(true);
         long pos = start;
@@ -748,56 +1041,114 @@ public class OnDiskCursor<T> implements Cursor<T>
         void accept(byte[] path, int length);
     }
 
-    /// A cursor over what is below the position that [#forEachPathBelow] was last called at, kept between the calls
-    /// because they are made for every branch that is taken, which can be as little as one key.
-    private OnDiskCursor<T> pathWalker;
+    /// The children of the nodes that [#forEachPathBelow] is in, for each number of transitions that are left.
+    private long[][] pathPositions;
+    private byte[][] pathTransitions;
 
     /// Gives the receiver, in the order of a forward walk, every path of `levels` transitions that the trie has
     /// below the current position. A path is given as the bytes of `path` up to `offset + levels`, of which the
     /// first `offset` are left as they are: the caller can have the path of the current position there. What is
-    /// below these paths is not walked.
+    /// below these paths is not walked, and neither is any alternate branch.
     ///
     /// This is for the consumers of a stored branch (see [#storedBranch]) that need to know the beginnings of the
-    /// keys in it, which they do not see when they take the branch as it is stored. The cursor does not move.
+    /// keys in it, which they do not see when they take the branch as it is stored. The cursor does not move: the
+    /// nodes are read where they are, and no content is.
     public void forEachPathBelow(int levels, byte[] path, int offset, PathReceiver receiver)
     {
-        if (levels <= 0)
-        {
-            receiver.accept(path, offset);
-            return;
-        }
-
-        OnDiskCursor<T> walker = pathWalker;
-        if (walker == null)
-            walker = pathWalker = new OnDiskCursor<>(this, Direction.FORWARD);
-        else
-            walker.restartAsTailOf(this);
-
-        long position = walker.advance();
-        while (!Cursor.isExhausted(position))
-        {
-            int depth = Cursor.depth(position);
-            path[offset + depth - 1] = (byte) Cursor.incomingTransition(position);
-            if (depth < levels)
-                position = walker.advance();
-            else
-            {
-                receiver.accept(path, offset + levels);
-                position = walker.skipBranch();
-            }
-        }
+        forEachPathBelow(-1, levels, path, offset, receiver);
     }
 
-    /// Moves this cursor, which was made as a forward tail of a cursor over the same trie, to where `source` is
-    /// now, as a new tail of it would be.
-    private void restartAsTailOf(OnDiskCursor<T> source)
+    /// As above, for the paths below a child of the current position: `node` is where the stored node of the child
+    /// ends (see [#storedChildren]), and the first `offset` bytes of `path` are for the path of the child. With a
+    /// negative `node` this is for the current position itself.
+    public void forEachPathBelow(long node, int levels, byte[] path, int offset, PathReceiver receiver)
     {
-        stackLength = 0;
-        contextTop = 0;
-        if (contexts != null)
-            setBaseContext(source.contexts, source.contextOffset(source.contextAbovePosition()));
-        descendInto(Cursor.rootPosition(Direction.FORWARD), source.currentFullNodePostCodePos, source.currentFullNodeCode);
-        takeMarkersOf(source);
+        if (levels <= 0)
+            receiver.accept(path, offset);
+        else if (node >= 0)
+            pathsBelow(readByteBefore(node), node - 1, levels, path, offset, receiver);
+        else if (!Cursor.isExhausted(currentEncodedPosition))
+            pathsBelow(nodeCode, postCodePos, levels, path, offset, receiver);
+    }
+
+    /// [#forEachPathBelow] for the node with the given code, whose bytes are the ones before `postCodePos`.
+    private void pathsBelow(int code, long postCodePos, int levels, byte[] path, int offset, PathReceiver receiver)
+    {
+        while (true)
+        {
+            switch (code >> 3)
+            {
+                case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
+                    // a leaf, which has nothing below it
+                    return;
+                case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15:
+                {
+                    // A chain: the transitions, the first one last, directly preceded by the node they lead to.
+                    int length = (code & 63) + 1;
+                    int taken = Math.min(length, levels);
+                    for (int i = 0; i < taken; ++i)
+                        path[offset + i] = (byte) readByteBefore(postCodePos - i);
+                    offset += taken;
+                    levels -= taken;
+                    if (levels == 0)
+                    {
+                        receiver.accept(path, offset);
+                        return;
+                    }
+                    postCodePos -= length;
+                    break;
+                }
+                case 30: case 31:
+                {
+                    // Content, a span node, a scattered marker or a relay: on to the node that it is for or leads
+                    // to, if there is one.
+                    long child = OnDiskReadNodeType.selectNodeImpl(code).getFirstChild(this, Direction.FORWARD, code, postCodePos);
+                    if (child == NO_CHILD)
+                        return;
+                    postCodePos = child;
+                    break;
+                }
+                default:
+                {
+                    if (pathPositions == null || pathPositions.length <= levels)
+                    {
+                        pathPositions = pathPositions == null ? new long[levels + 1][] : Arrays.copyOf(pathPositions, levels + 1);
+                        pathTransitions = pathTransitions == null ? new byte[levels + 1][] : Arrays.copyOf(pathTransitions, levels + 1);
+                    }
+                    if (pathPositions[levels] == null)
+                    {
+                        pathPositions[levels] = new long[256];
+                        pathTransitions[levels] = new byte[256];
+                    }
+                    long[] positions = pathPositions[levels];
+                    byte[] transitions = pathTransitions[levels];
+                    int count = OnDiskReadNodeType.listChildren(this, code, postCodePos, positions, transitions);
+                    if (count < 0)
+                        throw corrupt("node with no children before position " + (postCodePos + 1));
+                    // The children are listed starting with the closest one.
+                    boolean ascending = childOrder == ChildOrder.FIRST_CLOSEST;
+                    for (int i = 0; i < count; ++i)
+                    {
+                        int index = ascending ? i : count - 1 - i;
+                        path[offset] = transitions[index];
+                        if (levels == 1)
+                            receiver.accept(path, offset + 1);
+                        else
+                        {
+                            long child = positions[index];
+                            pathsBelow(readByteBefore(child), child - 1, levels - 1, path, offset + 1, receiver);
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // On to the node that ends at `postCodePos`.
+            if (postCodePos <= 0)
+                throw corrupt("node without a child before position " + (postCodePos + 1));
+            code = readByteBefore(postCodePos);
+            --postCodePos;
+        }
     }
 
     /// The position of the alternate branch the current node carries in its ascent-side content slot, or [#NO_CHILD]
@@ -1153,17 +1504,13 @@ public class OnDiskCursor<T> implements Cursor<T>
         Rebufferer toRelease = rebufferer;
         rebufferer = null;
         toRelease.closeReader();
+        copyView = null;
+        copyViewOf = null;
         if (copyRebufferer != null)
         {
             toRelease = copyRebufferer;
             copyRebufferer = null;
             toRelease.closeReader();
-        }
-        if (pathWalker != null)
-        {
-            OnDiskCursor<T> walker = pathWalker;
-            pathWalker = null;
-            walker.close();
         }
     }
 

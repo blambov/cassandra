@@ -160,6 +160,18 @@ interface VerificationCursor
         }
 
         @Override
+        public int storedSources(OnDiskCursor<?>[] sources, int offset)
+        {
+            return source.storedSources(sources, offset);
+        }
+
+        @Override
+        public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+        {
+            source.storedChildrenTaken(kept0, kept1, kept2, kept3);
+        }
+
+        @Override
         public long skipTo(long encodedSkipPosition)
         {
             verifySkipRequest(encodedSkipPosition);

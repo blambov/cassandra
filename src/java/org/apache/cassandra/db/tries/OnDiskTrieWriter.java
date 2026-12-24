@@ -113,9 +113,21 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
             return null;
         }
 
-        /// Tells the serializer that a stored branch of the given length was taken for the position that the walk
-        /// is at, i.e. that content which it is not given is written below that position.
-        default void storedBranchTaken(long length)
+        /// Tells the serializer that something was taken in the form that the trie of the cursor `source` stores it
+        /// in, i.e. that content which it is not given is written at or below the position that the walk is at.
+        /// The first `pathLength` bytes of `path`, which must not be changed or kept, are the path of what was taken:
+        /// - with a negative `node`, everything below the position of the walk, which is everything below the
+        ///   position of `source`; the path is the one of that position;
+        /// - otherwise a child of the position of the walk with everything below it and its own content, which
+        ///   `source` has stored as the node that ends at `node`; the path is the one of the child.
+        ///
+        /// `length` is the number of bytes that were copied. The cursor must not be moved; it can give the
+        /// beginnings of the paths in what was taken (see [OnDiskCursor#forEachPathBelow]).
+        ///
+        /// What is below a position is told when the walk is there, i.e. in the order of the walk. The children of
+        /// a position are all told when the walk reaches the position, in no particular order and before any
+        /// content of its other children is given, which can be before or after them in the order of the trie.
+        default void storedTaken(OnDiskCursor<?> source, long node, byte[] path, int pathLength, long length)
         {
         }
     }

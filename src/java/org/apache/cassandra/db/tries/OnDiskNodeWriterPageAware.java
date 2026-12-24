@@ -111,6 +111,17 @@ import org.apache.cassandra.utils.Hex;
 /// copied to the same place in a page that it started at, so that this still holds; a short one is not, as that can
 /// cost more padding than the span is long, and some of its pieces then cross pages.
 ///
+/// ### Units
+///
+/// A node that several stored tries have a node for is made of theirs: the children that one of them has are taken
+/// as that trie has them, each as the piece that ends with the node of the child ([#attachStoredUnits]). Where
+/// these take more than half a page together, the small ones are copied to the output as soon as they are taken, in
+/// the order that their source has them in, so that the ones which are next to each other there go in one write;
+/// none is made to cross a page. Nothing is kept of such children but where they are, and the node is written when
+/// it is completed, after the rest of its children, which are laid out then: with a span node where one can be
+/// recorded, by which what was made of the nodes of several tries is taken whole the next time, unless it ends one
+/// piece. The others are kept as their bytes and placed like the children that are buffered.
+///
 /// ### Limits
 ///
 /// A node that is by itself larger than a page (a large payload, or a wide node when pages are small) cannot be kept
@@ -158,6 +169,9 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     /// True if the trie is walked forward, i.e. if the children of a node are attached in ascending order of their
     /// transitions.
     private boolean forwardWalk = false;
+
+    /// Scratch space for putting the children of a node in order, see [PathNode#takeChildren].
+    private final Buffered[] childrenByTransition = new Buffered[256];
 
     // Scratch space for passing the children of a node to the encoders.
     private long[] scratchPositions = new long[4];
@@ -209,6 +223,8 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     static final class PathNode<T> extends Node<T>
     {
         private static final Buffered[] NO_CHILDREN = new Buffered[0];
+        private static final byte[] NO_TRANSITIONS = new byte[0];
+        private static final long[] NO_POSITIONS = new long[0];
 
         /// Grown on demand; a node can have up to 256 children, but the vast majority have very few.
         Buffered[] children = NO_CHILDREN;
@@ -219,24 +235,67 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         /// Where the span of the node's children starts in the output, if they were taken as a stored span (see
         /// [#attachStoredSpan]); -1 if not.
         long spanStart = -1;
+        /// The children that were written to the output when they were attached, as stored units (see
+        /// [#attachStoredUnits]): their transitions, where their branches begin and where they end, in no
+        /// particular order. These are not among `children`.
+        byte[] writtenTransitions = NO_TRANSITIONS;
+        long[] writtenStarts = NO_POSITIONS;
+        long[] writtenPositions = NO_POSITIONS;
+        int writtenCount;
+
+        void addWritten(int transition, long start, long position)
+        {
+            if (writtenCount == writtenPositions.length)
+            {
+                int length = Math.max(16, writtenCount * 2);
+                writtenTransitions = Arrays.copyOf(writtenTransitions, length);
+                writtenStarts = Arrays.copyOf(writtenStarts, length);
+                writtenPositions = Arrays.copyOf(writtenPositions, length);
+            }
+            writtenTransitions[writtenCount] = (byte) transition;
+            writtenStarts[writtenCount] = start;
+            writtenPositions[writtenCount++] = position;
+        }
         /// The root of the node's alternate branch, null if it has none.
         Buffered alternateBranch;
 
-        void addChild(Buffered child)
+        /// Whether the children were added in the order of their transitions. The ones that a walk completes
+        /// come in that order; the ones taken as stored units can be attached ahead of the ones that precede them.
+        boolean inOrder = true;
+
+        void addChild(Buffered child, boolean ascending)
         {
             if (childCount == children.length)
                 children = Arrays.copyOf(children, Math.max(4, childCount * 2));
+            if (childCount > 0 && (ascending ? children[childCount - 1].transition > child.transition
+                                             : children[childCount - 1].transition < child.transition))
+                inOrder = false;
             children[childCount++] = child;
         }
 
         /// Returns the children collected so far in descending order of their transitions, or null if there are none,
-        /// and leaves the node without children. `ascending` tells which order they were collected in.
-        Buffered[] takeChildren(boolean ascending)
+        /// and leaves the node without children. `ascending` tells which order they were collected in, if they were
+        /// collected in order; `byTransition` has a place for each transition, all empty, for the case that they
+        /// were not.
+        Buffered[] takeChildren(boolean ascending, Buffered[] byTransition)
         {
             if (childCount == 0)
                 return null;
             Buffered[] taken = Arrays.copyOf(children, childCount);
-            if (ascending)
+            if (!inOrder)
+            {
+                for (Buffered child : taken)
+                    byTransition[child.transition] = child;
+                int index = 0;
+                for (int transition = 255; index < childCount; --transition)
+                    if (byTransition[transition] != null)
+                    {
+                        taken[index++] = byTransition[transition];
+                        byTransition[transition] = null;
+                    }
+                inOrder = true;
+            }
+            else if (ascending)
                 ArrayUtils.reverse(taken);
             // clear the used part of the array to avoid retaining the completed branches
             Arrays.fill(children, 0, childCount, null);
@@ -302,6 +361,16 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         static final long OWN_START = -2;
         /// Whether the node is to be written with a scattered marker, see [#computeSize]. Set together with `size`.
         boolean scattered;
+
+        /// Whether the children of this node are all written. What its size depends on is then the same at every
+        /// position, and kept: the positions of the closest child and of the furthest of the others, where the
+        /// piece of the children begins if they are one (as `pieceStart`, without regard to where the node is), and
+        /// whether any of their branches has an alternate branch.
+        boolean childrenWritten;
+        long closestChild;
+        long furthestChild;
+        long childrenPieceStart;
+        boolean childrenHaveAlternate;
         /// Whether the branch rooted at this node has an alternate branch in it. Set together with `size`, and kept
         /// when the node is written.
         boolean hasAlternate;
@@ -371,7 +440,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     boolean hasChildren(Node<T> node)
     {
         PathNode<T> pathNode = (PathNode<T>) node;
-        return pathNode.childCount > 0 || pathNode.storedChildren != null;
+        return pathNode.childCount > 0 || pathNode.storedChildren != null || pathNode.writtenCount > 0;
     }
 
     @Override
@@ -448,10 +517,272 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             child.transition = transitions[index] & 0xFF;
             child.position = positions[index] + shift;
             child.earliest = start;
-            pathNode.addChild(child);
+            pathNode.addChild(child, forwardWalk);
         }
         pathNode.spanStart = start;
         return length;
+    }
+
+    @Override
+    boolean takesStoredUnits(OnDiskCursor.ChildOrder childOrder)
+    {
+        return recordSpans && childOrder == OnDiskCursor.ChildOrder.FIRST_CLOSEST;
+    }
+
+    /// The largest part of a page that a stored unit can be to be copied to the output as soon as it is taken,
+    /// together with the units that follow it in its source. A page takes these in the order that they have there,
+    /// and what is left of it when the next one does not fit is padding, which is thus less than this. A larger unit
+    /// is kept and placed like the branches that are buffered, among which the page-aware layout finds one that
+    /// fits.
+    private static final int UNITS_IN_ORDER_PER_PAGE = 8;
+
+    // Scratch space for the units of one call: their order, where they were written, and their copies.
+    private int[] unitOrder = new int[16];
+    private long[] unitPositions = new long[16];
+    private byte[] unitBytes;
+
+    @Override
+    boolean storedUnitsGoInPlace(long bytes)
+    {
+        // Children that take less are, with their node, likely to fit a page, in which the layout keeps them
+        // together: what is written here at once is away from its node, which then has to say where it is.
+        return bytes > maxBytesPerPage / 2;
+    }
+
+    @Override
+    byte[] serialized(T content) throws IOException
+    {
+        return serialize(content);
+    }
+
+    /// {@inheritDoc}
+    ///
+    /// A unit that is held is a node with the unit's bytes in the place of its children. In place, the units that
+    /// are small are written in the order that the source has them in, so that the ones that are next to each other
+    /// there go in one write, and none of them is made to cross a page: the output is padded when the next one does
+    /// not fit what remains of the page. The large ones are held: the layout places them better. A node that has
+    /// children written this way gets the rest of its children written out when it is completed, and a span node.
+    @Override
+    void attachStoredUnits(Node<T> node, OnDiskCursor<?> source, byte[] transitions, long[] starts, long[] ends, int count, boolean inPlace, byte[] content) throws IOException
+    {
+        PathNode<T> pathNode = (PathNode<T>) node;
+        assert pathNode.storedChildren == null && pathNode.spanStart < 0;
+        if (unitOrder.length < count)
+        {
+            unitOrder = new int[256];
+            unitPositions = new long[256];
+        }
+        long[] positions = unitPositions;
+        Arrays.fill(positions, 0, count, 0);
+        if (inPlace)
+            writeStoredUnits(source, starts, ends, count, content, positions);
+
+        int contentSize = content != null ? OnDiskWriteNodeType.sizePayload(content.length, -1, false, true) : 0;
+        for (int i = 0; i < count; ++i)
+        {
+            int unit = forwardWalk ? i : count - 1 - i;
+            int length = (int) (ends[unit] - starts[unit]);
+            int transition = transitions[unit] & 0xFF;
+            if (positions[unit] > 0)
+            {
+                pathNode.addWritten(transition, positions[unit] - length - contentSize, positions[unit]);
+                continue;
+            }
+
+            // The node of the child with all that is below it, in the place of the children of a node that has
+            // nothing else, or only the content that the child is given.
+            Buffered child = new Buffered();
+            child.transition = transition;
+            byte[] stored = new byte[length];
+            source.copyStoredBytes(starts[unit], ends[unit], stored, 0);
+            child.storedChildren = stored;
+            child.descentContent = content;
+            child.payloadSize = contentSize;
+            pathNode.addChild(child, forwardWalk);
+        }
+    }
+
+    /// {@inheritDoc}
+    ///
+    /// In place, what follows the first transitions is written in the order of these transitions with the node
+    /// that lists them directly after it, all within a page: the child is then one piece, and is listed where it is.
+    @Override
+    void attachStoredChains(Node<T> node, int transition, OnDiskCursor<?>[] sources, long[] starts, long[] ends, int[] heads, int count, boolean inPlace) throws IOException
+    {
+        PathNode<T> pathNode = (PathNode<T>) node;
+        // in descending order of the transitions, which is the order of writing
+        if (unitOrder.length < count)
+        {
+            unitOrder = new int[Math.max(256, count)];
+            unitPositions = new long[Math.max(256, count)];
+        }
+        int[] order = unitOrder;
+        for (int i = 0; i < count; ++i)
+        {
+            int index = i;
+            while (index > 0 && (heads[order[index - 1]] & 0xFF) < (heads[i] & 0xFF))
+            {
+                order[index] = order[index - 1];
+                --index;
+            }
+            order[index] = i;
+        }
+
+        // What follows the first transition of each chain is its stored form without that transition and the code
+        // of the chain, with the code of the rest of the chain if there is more of it.
+        long total = 0;
+        for (int i = 0; i < count; ++i)
+            total += ends[i] - 2 - starts[i] + (heads[i] >> 8 > 1 ? 1 : 0);
+        long afterFirst = total - (ends[order[0]] - 2 - starts[order[0]] + (heads[order[0]] >> 8 > 1 ? 1 : 0));
+        OnDiskWriteNodeType listType = OnDiskWriteNodeType.selectChildrenType(afterFirst, count);
+        long size = total + listType.sizeChildren(count);
+
+        if (inPlace && size <= maxBytesPerPage)
+        {
+            if (size > out.bytesLeftInPage())
+                out.padToPageBoundary();
+            if (scratchPositions.length < count)
+            {
+                scratchPositions = new long[Math.max(256, count)];
+                scratchTransitions = new byte[Math.max(256, count)];
+            }
+            long start = out.position();
+            for (int i = 0; i < count; ++i)
+            {
+                int part = order[i];
+                int length = heads[part] >> 8;
+                sources[part].copyStored(starts[part], ends[part] - 2, out);
+                if (length > 1)
+                    out.writeByte(OnDiskWriteNodeType.CHAIN_BITS | (length - 2));
+                scratchPositions[i] = out.position();
+                scratchTransitions[i] = (byte) heads[part];
+            }
+            listType.writeChildren(out, scratchPositions, scratchTransitions, count, out.position());
+            if (out.position() - start != size)
+                throw new IOException(String.format("Stored units of %d bytes with their node took %d at position %x", size, out.position() - start, start));
+            pathNode.addWritten(transition, start, out.position());
+            return;
+        }
+
+        Buffered parted = new Buffered();
+        parted.transition = transition;
+        Buffered[] children = new Buffered[count];
+        for (int i = 0; i < count; ++i)
+        {
+            int part = order[i];
+            int length = heads[part] >> 8;
+            int bytes = (int) (ends[part] - 2 - starts[part]);
+            byte[] stored = new byte[bytes + (length > 1 ? 1 : 0)];
+            sources[part].copyStoredBytes(starts[part], ends[part] - 2, stored, 0);
+            if (length > 1)
+                stored[bytes] = (byte) (OnDiskWriteNodeType.CHAIN_BITS | (length - 2));
+            Buffered child = new Buffered();
+            child.transition = heads[part] & 0xFF;
+            child.storedChildren = stored;
+            children[i] = child;
+        }
+        parted.children = children;
+        pathNode.addChild(parted, forwardWalk);
+    }
+
+    /// Writes the stored forms of the given units that are small to the output, each followed by a node with the
+    /// given content if there is some, and gives the positions where they end up in `positions`, which is left as
+    /// it is for the others.
+    private void writeStoredUnits(OnDiskCursor<?> source, long[] starts, long[] ends, int count, byte[] content, long[] positions) throws IOException
+    {
+        int[] order = unitOrder;
+        sortByStart(starts, order, count);
+
+        byte[] contentNode = null;
+        if (content != null)
+        {
+            scratch.clear();
+            OnDiskWriteNodeType.writePayload(scratch, SERIALIZED, content, null, 0, true);
+            contentNode = scratch.toByteArray();
+            if (unitBytes == null)
+                unitBytes = new byte[maxBytesPerPage];
+        }
+        int contentSize = contentNode != null ? contentNode.length : 0;
+        int inOrderLimit = maxBytesPerPage / UNITS_IN_ORDER_PER_PAGE;
+        for (int i = 0; i < count; )
+        {
+            int unit = order[i];
+            long start = starts[unit];
+            long end = ends[unit];
+            if (end - start + contentSize > inOrderLimit)
+            {
+                ++i;
+                continue;
+            }
+
+            int bytesLeft = out.bytesLeftInPage();
+            if (end - start + contentSize > bytesLeft)
+            {
+                out.padToPageBoundary();
+                bytesLeft = maxBytesPerPage;
+            }
+            long destination = out.position();
+            if (contentNode == null)
+            {
+                // The units that follow this one directly in the source and fit the page with it.
+                int next = i + 1;
+                while (next < count && starts[order[next]] == end && ends[order[next]] - start <= bytesLeft && ends[order[next]] - end <= inOrderLimit)
+                    end = ends[order[next++]];
+                source.copyStored(start, end, out);
+                for (; i < next; ++i)
+                    positions[order[i]] = ends[order[i]] + destination - start;
+            }
+            else
+            {
+                // The same, with the node of the content after each of them.
+                int length = 0;
+                while (true)
+                {
+                    int unitLength = (int) (ends[unit] - starts[unit]);
+                    source.copyStoredBytes(starts[unit], ends[unit], unitBytes, length);
+                    System.arraycopy(contentNode, 0, unitBytes, length + unitLength, contentSize);
+                    length += unitLength + contentSize;
+                    positions[unit] = destination + length;
+                    if (++i == count)
+                        break;
+                    unit = order[i];
+                    int nextLength = (int) (ends[unit] - starts[unit]) + contentSize;
+                    if (nextLength > inOrderLimit || length + nextLength > bytesLeft)
+                        break;
+                }
+                out.write(unitBytes, 0, length);
+                end = start + length;
+            }
+            if (out.position() - destination != end - start)
+                throw new IOException(String.format("Stored units of %d bytes took %d at position %x", end - start, out.position() - destination, destination));
+        }
+    }
+
+    /// Fills `order` with the indexes of the first `count` values in ascending order of the values. The values are
+    /// in descending order when they are the units of a node that is stored in one piece, and in no particular
+    /// order otherwise.
+    private static void sortByStart(long[] values, int[] order, int count)
+    {
+        boolean descending = true;
+        for (int i = 1; i < count && descending; ++i)
+            descending = values[i] < values[i - 1];
+        if (descending)
+        {
+            for (int i = 0; i < count; ++i)
+                order[i] = count - 1 - i;
+            return;
+        }
+        for (int i = 0; i < count; ++i)
+        {
+            int index = i;
+            long value = values[i];
+            while (index > 0 && values[order[index - 1]] > value)
+            {
+                order[index] = order[index - 1];
+                --index;
+            }
+            order[index] = i;
+        }
     }
 
     @Override
@@ -459,12 +790,12 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     {
         PathNode<T> source = (PathNode<T>) pathNode;
         Buffered node = new Buffered();
-        node.children = source.takeChildren(forwardWalk);
+        node.children = source.takeChildren(forwardWalk, childrenByTransition);
         node.storedChildren = source.storedChildren;
         node.alternateBranch = source.alternateBranch;
         node.descentContent = serialize(source.descentContent);
         node.ascentContent = serialize(source.ascentContent);
-        boolean hasChildren = node.children != null || node.storedChildren != null;
+        boolean hasChildren = node.children != null || node.storedChildren != null || source.writtenCount > 0;
         node.payloadSize = OnDiskWriteNodeType.sizePayload(node.descentContent != null ? node.descentContent.length : -1,
                                                            node.ascentContent != null ? node.ascentContent.length : -1,
                                                            node.alternateBranch != null,
@@ -481,6 +812,12 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         source.alternateBranch = null;
         source.descentContent = null;
         source.ascentContent = null;
+        if (source.writtenCount > 0)
+        {
+            writeWithWrittenChildren(source, node, path, chainStart, chainEnd);
+            lastCompleted = node;
+            return;
+        }
 
         Buffered onlyBufferedChild = null;
         if (foldChains && node.children != null && node.children.length == 1 && !node.children[0].isWritten())
@@ -512,8 +849,134 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             if (recordSpans)
                 recordSpan(node);
         }
+        else if (recordSpans && node.childrenWritten && node.pieceStart == Buffered.NOT_ONE_PIECE)
+        {
+            // The children are in the output also where it took no layout to get them there, e.g. below a node whose
+            // children were written with it (see writeWithWrittenChildren).
+            recordSpan(node);
+        }
 
         lastCompleted = node;
+    }
+
+    // Scratch space for the children of a node that is written when it is completed: where the branch of the child
+    // with each transition ends and where it begins, and the set of the transitions that it has children for.
+    private final long[] positionsByTransition = new long[256];
+    private final long[] startsByTransition = new long[256];
+    private final long[] presentTransitions = new long[4];
+
+    /// Completes a node some of whose children were written to the output when they were attached, as stored units
+    /// ([#attachStoredUnits]): the rest of its children are written out too, and the node itself after them, in
+    /// the same page if it fits what is left of it. Nothing is kept of such a node but where it is: its children
+    /// are not objects, and there is nothing of it for a layout to place. All of them are in a span, which is
+    /// recorded for the node unless it turns out to directly follow them as the end of one piece, or a nested trie
+    /// was written to the output among them (see [#recordSpan]); it then has a relay or a scattered marker.
+    private void writeWithWrittenChildren(PathNode<T> source, Buffered node, byte[] path, int chainStart, int chainEnd) throws IOException
+    {
+        assert node.alternateBranch == null && node.storedChildren == null : "Stored units taken for a node with an alternate branch";
+        Buffered[] children = node.children;
+        layoutChildren(reusableLayoutSet, null, children);
+
+        long[] ends = positionsByTransition;
+        long[] starts = startsByTransition;
+        long[] present = presentTransitions;
+        present[0] = present[1] = present[2] = present[3] = 0;
+        int count = source.writtenCount;
+        long earliest = Long.MAX_VALUE;
+        boolean alternate = false;
+        for (int i = 0; i < count; ++i)
+        {
+            int transition = source.writtenTransitions[i] & 0xFF;
+            ends[transition] = source.writtenPositions[i];
+            starts[transition] = source.writtenStarts[i];
+            present[transition >> 6] |= 1L << transition;
+            earliest = Math.min(earliest, source.writtenStarts[i]);
+        }
+        source.writtenCount = 0;
+        if (children != null)
+            for (Buffered child : children)
+            {
+                ends[child.transition] = child.position;
+                starts[child.transition] = child.pieceStart;
+                present[child.transition >> 6] |= 1L << child.transition;
+                if (child.earliest >= 0)
+                    earliest = Math.min(earliest, child.earliest);
+                alternate |= child.hasAlternate;
+                ++count;
+            }
+
+        // The children in descending order of their transitions. They are one piece if each of them is one that
+        // begins where the one before it in this order ends.
+        if (scratchPositions.length < count)
+        {
+            scratchPositions = new long[256];
+            scratchTransitions = new byte[256];
+        }
+        long[] positions = scratchPositions;
+        byte[] transitions = scratchTransitions;
+        long furthest = Long.MAX_VALUE;
+        long pieceStart = Buffered.NOT_ONE_PIECE;
+        boolean onePiece = true;
+        int index = 0;
+        for (int word = 3; word >= 0; --word)
+            for (long left = present[word]; left != 0; )
+            {
+                int bit = 63 - Long.numberOfLeadingZeros(left);
+                left &= ~(1L << bit);
+                int transition = word * 64 + bit;
+                long start = starts[transition];
+                if (start < 0 || index > 0 && start != positions[index - 1])
+                    onePiece = false;
+                else if (index == 0)
+                    pieceStart = start;
+                if (index > 0)
+                    furthest = Math.min(furthest, positions[index - 1]);
+                positions[index] = ends[transition];
+                transitions[index++] = (byte) transition;
+            }
+        if (index != count)
+            throw new IllegalStateException("Two children of a node with one transition, at position " + out.position());
+        long closest = positions[count - 1];
+        int chainSize = chainEnd > chainStart ? OnDiskWriteNodeType.sizeChain(chainEnd - chainStart) : 0;
+
+        boolean padded = false;
+        while (true)
+        {
+            long base = out.position();
+            boolean piece = onePiece && closest == base;
+            OnDiskWriteNodeType nodeType = OnDiskWriteNodeType.selectChildrenType(base - furthest, base - closest, count, false);
+            // What a nested writer wrote in between is not the children's, see recordSpan.
+            boolean span = !piece && recordSpans && lastNestedWriteEnd <= earliest;
+            boolean marker = !piece && !span && !(nodeType instanceof OnDiskWriteNodeType.WithRelay);
+            long size = nodeType.sizeChildren(count) + (span ? OnDiskWriteNodeType.SPAN_SIZE : marker ? 1 : 0) + node.payloadSize + chainSize;
+            // The node is kept within a page if it can be, and crosses no more boundaries than it has to if not.
+            if (!padded && out.bytesLeftInPage() < (size - 1) % maxBytesPerPage + 1)
+            {
+                out.padToPageBoundary();
+                padded = true;
+                continue;
+            }
+
+            nodeType.writeChildren(out, positions, transitions, count, base);
+            if (span)
+                OnDiskWriteNodeType.writeSpan(out, earliest, alternate);
+            else if (marker)
+                out.writeByte(OnDiskWriteNodeType.SCATTERED_BITS);
+            if (node.payloadSize > 0)
+                OnDiskWriteNodeType.writePayload(out, SERIALIZED, node.descentContent, node.ascentContent, 0, true);
+            OnDiskWriteNodeType.writeChain(out, path, chainStart, chainEnd);
+            if (out.position() - base != size)
+                throw new IOException(String.format("A node expected to take %d bytes at position %x took %d", size, base, out.position() - base));
+
+            node.position = out.position();
+            node.pieceStart = piece ? pieceStart : Buffered.NOT_ONE_PIECE;
+            node.earliest = earliest;
+            node.hasAlternate = alternate;
+            node.children = null;
+            node.descentContent = null;
+            node.ascentContent = null;
+            return;
+        }
     }
 
     /// Records the span of a node that has just been completed and laid out, if all its children are now written:
@@ -586,7 +1049,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     void attachCompleted(Node<T> parent, int transition)
     {
         lastCompleted.transition = transition;
-        ((PathNode<T>) parent).addChild(lastCompleted);
+        ((PathNode<T>) parent).addChild(lastCompleted, forwardWalk);
         lastCompleted = null;
     }
 
@@ -720,7 +1183,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             // The children are sized from here, so that a level of nodes takes one call, with little to keep for
             // it: the depth of this recursion is the depth of the branch. What follows finds their sizes in place.
             Buffered[] children = node.children;
-            if (children != null)
+            if (children != null && !node.childrenWritten)
             {
                 long childStart = start + node.size;
                 for (Buffered child : children)
@@ -763,12 +1226,32 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     {
         Buffered[] children = node.children;
         long piecesStart = Buffered.OWN_START;
+        if (node.childrenWritten)
+        {
+            // What a walk of the children finds is known.
+            int count = children.length;
+            long base = start + node.size;
+            long furthestDelta = base - node.furthestChild;
+            long firstDelta = base - node.closestChild;
+            OnDiskWriteNodeType nodeType = OnDiskWriteNodeType.selectChildrenType(furthestDelta, firstDelta, count, children[0].folded);
+            node.size += nodeType.sizeChildren(count);
+            node.sizeValidUntil = Math.min(node.sizeValidUntil, addValidFor(start, nodeType.sizeValidFor(furthestDelta, firstDelta, true)));
+            node.hasAlternate |= node.childrenHaveAlternate;
+            boolean onePiece = node.childrenPieceStart >= 0 && firstDelta == 0;
+            node.scattered = !onePiece && node.spanStart < 0 && !(nodeType instanceof OnDiskWriteNodeType.WithRelay);
+            if (!onePiece)
+                return Buffered.NOT_ONE_PIECE;
+            node.sizeValidUntil = Math.min(node.sizeValidUntil, start + 1);
+            return node.childrenPieceStart;
+        }
         if (children != null)
         {
             int count = children.length;
             long furthest = Long.MAX_VALUE;
             long first = 0;
             boolean anyWritten = false;
+            boolean anyUnwritten = false;
+            boolean anyAlternate = false;
             boolean onePiece = true;
             long previousEnd = 0;
             for (int i = 0; i < count; ++i)
@@ -789,6 +1272,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
                     childPiece = child.pieceStart;
                     if (childPiece == Buffered.OWN_START)
                         childPiece = childStart;
+                    anyUnwritten = true;
                 }
                 else
                     anyWritten = true;
@@ -798,7 +1282,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
                 else if (i == 0)
                     piecesStart = childPiece;
                 previousEnd = childPos;
-                node.hasAlternate |= child.hasAlternate;
+                anyAlternate |= child.hasAlternate;
 
                 if (i < count - 1)
                     furthest = Math.min(furthest, childPos);
@@ -814,6 +1298,15 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             node.size += nodeType.sizeChildren(count);
             if (anyWritten)
                 node.sizeValidUntil = Math.min(node.sizeValidUntil, addValidFor(start, nodeType.sizeValidFor(furthestDelta, firstDelta, children[count - 1].isWritten())));
+            node.hasAlternate |= anyAlternate;
+            if (!anyUnwritten)
+            {
+                node.childrenWritten = true;
+                node.closestChild = first;
+                node.furthestChild = furthest;
+                node.childrenPieceStart = onePiece ? piecesStart : Buffered.NOT_ONE_PIECE;
+                node.childrenHaveAlternate = anyAlternate;
+            }
             onePiece &= previousEnd == base;
             node.scattered = !onePiece && node.spanStart < 0 && !(nodeType instanceof OnDiskWriteNodeType.WithRelay);
             if (!onePiece)

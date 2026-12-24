@@ -51,6 +51,12 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> extends BasicCollec
     }
 
     @Override
+    public int storedSources(OnDiskCursor<?>[] sources, int offset)
+    {
+        return -1;
+    }
+
+    @Override
     public long skipTo(long encodedSkipPosition)
     {
         // We need to advance all cursors that stand before the requested position.

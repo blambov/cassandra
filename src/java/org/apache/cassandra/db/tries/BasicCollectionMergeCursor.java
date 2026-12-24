@@ -385,6 +385,47 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
         return maybeSwapHead(head.skipBranch());
     }
 
+    /// Where [#storedSources] collects what the sources give, and how many they have given, -1 once one of them
+    /// has given nothing.
+    private OnDiskCursor<?>[] storedCollected;
+    private int storedCount;
+
+    private final SourceOp<T, C> collectStored = cursor ->
+    {
+        if (storedCount < 0)
+            return;
+        int given = cursor.storedSources(storedCollected, storedCount);
+        storedCount = given < 0 ? -1 : storedCount + given;
+    };
+
+    @Override
+    public int storedSources(OnDiskCursor<?>[] sources, int offset)
+    {
+        // What is below the position is the union of what the sources that are at it have there: the others are at
+        // later positions. The content of what only one of them has is that source's.
+        storedCollected = sources;
+        storedCount = offset;
+        applyToSelectedSources(collectStored);
+        storedCollected = null;
+        return storedCount < 0 ? -1 : storedCount - offset;
+    }
+
+    // What the consumer has kept of the children of the current position, for the sources that are told so.
+    private long kept0, kept1, kept2, kept3;
+    private final SourceOp<T, C> tellTaken = cursor -> cursor.storedChildrenTaken(kept0, kept1, kept2, kept3);
+
+    @Override
+    public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+    {
+        // The sources that are at the position are the stored tries that the children were taken from, and each of
+        // them leaves out what was taken of its own children: this cursor is not shown them.
+        this.kept0 = kept0;
+        this.kept1 = kept1;
+        this.kept2 = kept2;
+        this.kept3 = kept3;
+        applyToSelectedSources(tellTaken);
+    }
+
     @Override
     public long encodedPosition()
     {
@@ -551,6 +592,18 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
             }
 
             @Override
+            public int storedSources(OnDiskCursor<?>[] sources, int offset)
+            {
+                return cursor.storedSources(sources, offset);
+            }
+
+            @Override
+            public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+            {
+                cursor.storedChildrenTaken(kept0, kept1, kept2, kept3);
+            }
+
+            @Override
             public void close()
             {
                 cursor.close();
@@ -630,6 +683,14 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
         {
             leavePosition();
             return super.skipBranch();
+        }
+
+        @Override
+        public int storedSources(OnDiskCursor<?>[] sources, int offset)
+        {
+            // As for a branch that one source has: nothing of another source may cover what is below the position,
+            // and a deletion at the position makes what follows it something that only a walk can tell.
+            return coveringCount == 0 && (currentPosition & Cursor.MAY_HAVE_DELETION_BIT) == 0 ? super.storedSources(sources, offset) : -1;
         }
 
         /// The boundaries at the position that the walk is leaving determine the deletions that cover what follows.

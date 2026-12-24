@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -950,6 +951,147 @@ public class TrieCompactionTest extends CQLTester
             assertEquals(filter, ((SSTableReaderWithFilter) sstable).getFilter().isInformative());
             assertFilterHasPartitions(sstable);
         }
+    }
+
+    /// The partitions that only one sstable has below a node are copied when the compaction reaches the node, before
+    /// it walks the partitions that the sstables share below the same node, whichever of them come first. The last
+    /// key of the result is the last one also where its partition was copied before the one that precedes it was
+    /// walked.
+    @Test
+    public void testKeysOfResultAroundCopiedPartitions() throws Throwable
+    {
+        testKeysOfResultAroundCopiedPartitions(" AND bloom_filter_fp_chance = 1");
+    }
+
+    @Test
+    public void testKeysOfResultAroundCopiedPartitionsWithFilter() throws Throwable
+    {
+        testKeysOfResultAroundCopiedPartitions("");
+    }
+
+    private void testKeysOfResultAroundCopiedPartitions(String options) throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie'" + options);
+        disableCompaction();
+        ColumnFamilyStore cfs = cfs();
+        // Keys in the order of their tokens, of which the last two have tokens that begin with the same two bytes:
+        // the node at which their paths part is not one that the last token of all is below, under which nothing
+        // is copied from above, as the writer could be switched there.
+        List<Integer> candidates = new ArrayList<>();
+        for (int pk = 0; pk < 200_000; ++pk)
+            candidates.add(pk);
+        Function<Integer, Long> token = pk -> cfs.getPartitioner().decorateKey(Int32Type.instance.decompose(pk)).getToken().getLongValue();
+        candidates.sort(Comparator.comparing(token));
+        int partitions = 3000;
+        int last = partitions;
+        while (token.apply(candidates.get(last)) >> 48 != token.apply(candidates.get(last - 1)) >> 48
+               || token.apply(candidates.get(last)) >> 56 == Byte.MAX_VALUE)
+            ++last;
+        List<Integer> byToken = candidates.subList(last + 1 - partitions, last + 1);
+
+        // One sstable has all partitions, and the other only the ones next to the first and to the last of them.
+        for (int pk : byToken)
+            execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, 1, "v" + pk, pk, 10_000L + pk % 5);
+        flush();
+        for (int i : new int[]{ 1, partitions - 2 })
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?) USING TIMESTAMP ?", byToken.get(i), 2, "second", 20_000L);
+        flush();
+        assertEquals(2, liveSSTables().size());
+
+        Object[] results = compactCopying();
+        Result copying = (Result) results[0];
+        long[] copied = (long[]) results[1];
+        Result fromIterators = (Result) results[2];
+        assertThat(copied[0]).isGreaterThan(10);
+        assertEquals(1, copying.statistics.size());
+        String exact = fromIterators.statistics.get(0);
+        String estimated = copying.statistics.get(0);
+        assertEquals(exact.substring(exact.indexOf(" partitions from ")), estimated.substring(estimated.indexOf(" partitions from ")));
+    }
+
+    /// The first partition of an sstable is deleted in another, and the deletion is old enough for nothing to be
+    /// left of the two: the first key of the result is the one of a partition that is copied, and is read from
+    /// what was written.
+    @Test
+    public void testFirstKeyOfResultAfterPurgedPartition() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie' AND gc_grace_seconds = 0");
+        disableCompaction();
+        ColumnFamilyStore cfs = cfs();
+        int partitions = 3000;
+        List<Integer> byToken = new ArrayList<>();
+        for (int pk = 0; pk < partitions; ++pk)
+            byToken.add(pk);
+        byToken.sort(Comparator.comparing(pk -> cfs.getPartitioner().decorateKey(Int32Type.instance.decompose(pk))));
+        for (int pk : byToken)
+            execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, 1, "v" + pk, pk, 10_000L + pk % 5);
+        flush();
+        execute("DELETE FROM %s USING TIMESTAMP 20000 WHERE pk = ?", byToken.get(0));
+        flush();
+        assertEquals(2, liveSSTables().size());
+        Uninterruptibles.sleepUninterruptibly(2100, TimeUnit.MILLISECONDS);
+
+        snapshotInputs();
+        long[] before = copied();
+        CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(true);
+        Result copying = compact(true, sstable -> true, true);
+        copying.assertCompactedByTries(true);
+        assertThat(copied()[0] - before[0]).isGreaterThan(10);
+        assertEquals(1, liveSSTables().size());
+        assertEquals(cfs.getPartitioner().decorateKey(Int32Type.instance.decompose(byToken.get(1))), liveSSTables().get(0).getFirst());
+        assertEquals(cfs.getPartitioner().decorateKey(Int32Type.instance.decompose(byToken.get(partitions - 1))), liveSSTables().get(0).getLast());
+        assertThat(execute("SELECT v FROM %s WHERE pk = ?", byToken.get(1)).size()).isEqualTo(1);
+        assertThat(execute("SELECT v FROM %s WHERE pk = ?", byToken.get(0)).size()).isEqualTo(0);
+
+        restoreInputs();
+        Result fromIterators = compact(false, sstable -> true, true);
+        fromIterators.assertCompactedByTries(false);
+        assertEquals(fromIterators.contents, copying.contents);
+        assertRowsEqual(fromIterators.rows, copying.rows);
+        String exact = fromIterators.statistics.get(0);
+        String estimated = copying.statistics.get(0);
+        assertEquals(exact.substring(exact.indexOf(", partition deletions ")), estimated.substring(estimated.indexOf(", partition deletions ")));
+    }
+
+    /// Two sstables whose partitions alternate in the order of their tokens: no branch of the trie above the
+    /// partitions is one sstable's alone, and the partitions are copied as the children of the nodes that the two
+    /// share. They are counted, and the times of the result are bounds of what it has.
+    @Test
+    public void testCopiedPartitionsBelowSharedNodes() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = cfs();
+        int partitions = 6000;
+        List<Integer> byToken = new ArrayList<>();
+        for (int pk = 0; pk < partitions; ++pk)
+            byToken.add(pk);
+        byToken.sort(Comparator.comparing(pk -> cfs.getPartitioner().decorateKey(Int32Type.instance.decompose(pk))));
+        for (int sstable = 0; sstable < 2; ++sstable)
+        {
+            for (int i = sstable; i < partitions; i += 2)
+                execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", byToken.get(i), 1, "v" + i, i, 10_000L * (sstable + 1) + i % 5);
+            flush();
+        }
+        assertEquals(2, liveSSTables().size());
+
+        Object[] results = compactCopying();
+        Result copying = (Result) results[0];
+        long[] copied = (long[]) results[1];
+        Result fromIterators = (Result) results[2];
+        // once for every node that had children taken
+        assertThat(copied[0]).isGreaterThan(200);
+        assertEquals(1, copying.statistics.size());
+        String exact = fromIterators.statistics.get(0);
+        String estimated = copying.statistics.get(0);
+        assertEquals(exact.substring(exact.indexOf(", partition deletions ")), estimated.substring(estimated.indexOf(", partition deletions ")));
+        java.util.regex.Pattern timestamps = java.util.regex.Pattern.compile("timestamps (\\d+) to (\\d+),");
+        java.util.regex.Matcher exactTimes = timestamps.matcher(exact);
+        java.util.regex.Matcher estimatedTimes = timestamps.matcher(estimated);
+        assertTrue(exact, exactTimes.find());
+        assertTrue(estimated, estimatedTimes.find());
+        assertThat(Long.parseLong(estimatedTimes.group(1))).isLessThanOrEqualTo(Long.parseLong(exactTimes.group(1)));
+        assertThat(Long.parseLong(estimatedTimes.group(2))).isGreaterThanOrEqualTo(Long.parseLong(exactTimes.group(2)));
     }
 
     /// A filter that is loaded some time after its sstable was opened is one of tokens as well.

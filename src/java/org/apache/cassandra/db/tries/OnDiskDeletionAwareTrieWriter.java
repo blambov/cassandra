@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.tries;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.function.Predicate;
 
 import org.agrona.DirectBuffer;
@@ -393,10 +394,15 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
 
                     if (branchDepth >= 0)
                         position = stepInBranch(c, position);
+                    else if (!takesStoredBranches)
+                        position = step(c, position);
                     else if (takeStoredBranch(c))
                         position = moveTo(c.skipBranch(), position);
                     else
+                    {
+                        takeStoredNode(c);
                         position = step(c, position);
+                    }
                 }
                 while (!Cursor.isExhausted(position));
             }
@@ -408,10 +414,29 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
         /// be written as it is (see [BasicCursor#storedBranch] and [OnDiskBaseTrieWriter#takeStoredBranch]).
         private boolean takeStoredBranch(BasicDeletionAwareCursor<T, D> c) throws IOException
         {
-            if (!takesStoredBranches)
-                return false;
             OnDiskCursor<?> stored = c.storedBranch();
             return stored != null && takeStoredBranch(stored);
+        }
+
+        /// The cursors of the stored tries that have something below a position, see [#takeStoredNode]. A position
+        /// that more of them have is walked.
+        private final OnDiskCursor<?>[] storedSources = new OnDiskCursor<?>[64];
+
+        /// Makes the node of the position of the cursor from the nodes that stored tries have for it, if all that
+        /// is below the position is what such tries have there (see [BasicCursor#storedSources] and
+        /// [OnDiskBaseTrieWriter#takeStoredNode]): what only one of them has is then taken as it is stored, and the
+        /// walk goes on to the rest.
+        private void takeStoredNode(BasicDeletionAwareCursor<T, D> c) throws IOException
+        {
+            if (!triesStoredNode())
+                return;
+            int count = c.storedSources(storedSources, 0);
+            boolean taken = count > 0 && takeStoredNode(storedSources, count);
+            triedStoredNode(taken);
+            // What was taken is not walked.
+            if (taken)
+                c.storedChildrenTaken(storedNodeKept[0], storedNodeKept[1], storedNodeKept[2], storedNodeKept[3]);
+            Arrays.fill(storedSources, 0, Math.max(count, 0), null);
         }
 
         /// The walk is at the root of a deletion branch: prepare both writers for it.
