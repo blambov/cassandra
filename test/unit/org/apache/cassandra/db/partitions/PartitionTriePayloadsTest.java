@@ -64,6 +64,7 @@ import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskRangeTrie;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
+import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieUtil;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -75,6 +76,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.CONTEXT_ONLY;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.DELETION_HAS_LOCAL_TIME;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.DELETION_HAS_TIMESTAMP;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.HAS_LOCAL_TIME;
@@ -99,7 +101,9 @@ import static org.apache.cassandra.db.partitions.TrieBackedPartition.PARTITION_M
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -536,10 +540,111 @@ public class PartitionTriePayloadsTest
         assertEquals(TrieTombstoneMarker.Kind.RANGE, marker.rightDeletion().deletionKind());
     }
 
+    /// A writer that takes branches as another trie stores them is told the context that they were written with. The
+    /// payloads above that have yet to take what they carry take it from the first such branch like they do from a
+    /// payload, and a branch with another context gets a payload that gives it, written against what is above.
+    @Test
+    public void testContextOfCopiedBranches()
+    {
+        assertNull(PartitionTriePayloads.serializers().live().storedFormat());
+        OnDiskTrieWriter.DataSerializer<Object> live = PartitionTriePayloads.serializers("form").live();
+        assertEquals(live.storedFormat(), PartitionTriePayloads.liveDeserializer(helper, false, "form").storedFormat());
+        assertNotEquals(live.storedFormat(), PartitionTriePayloads.liveDeserializer(helper, false, "other form").storedFormat());
+        assertNull(PartitionTriePayloads.liveDeserializer(helper, false).storedFormat());
+
+        live.started();
+        // Whole partitions are written against the epoch.
+        assertTrue(live.hasContext(new long[]{ TIMESTAMP_EPOCH, 0, TIMESTAMP_EPOCH }, 0));
+        assertFalse(live.hasContext(new long[]{ TIMESTAMP_EPOCH + 1, 0, TIMESTAMP_EPOCH }, 0));
+
+        live.reached(PARTITION_MARKER);
+        // The first branch gives the partition its timestamp and its TTL, whatever the timestamp of its partition
+        // was, which only deletions are read with.
+        assertTrue(live.hasContext(new long[]{ 5, NOW_MICROS, 60, 0 }, 1));
+        assertTrue(live.hasContext(new long[]{ NOW_MICROS, 60, 1 }, 0));
+
+        // A branch that was written against another timestamp.
+        long[] other = { NOW_MICROS + 500, 60, NOW_MICROS + 500 };
+        assertFalse(live.hasContext(other, 0));
+        Object timestampContext = live.contextContent(other, 0);
+        live.reached(timestampContext);
+        assertTrue(live.hasContext(other, 0));
+        assertPayload("context with another timestamp", live, timestampContext, out -> {
+            out.writeByte(CONTEXT_ONLY | HAS_TIMESTAMP);
+            out.writeVInt(500L);
+        });
+
+        // One that was written against no TTL, under a row that gives the timestamp.
+        LivenessInfo row = LivenessInfo.create(NOW_MICROS + 7, NOW);
+        live.reached(row);
+        long[] noTTL = { NOW_MICROS + 7, 0, NOW_MICROS };
+        assertFalse(live.hasContext(noTTL, 0));
+        Object ttlContext = live.contextContent(noTTL, 0);
+        live.reached(ttlContext);
+        assertTrue(live.hasContext(noTTL, 0));
+        assertPayload("context with another TTL", live, ttlContext, out -> {
+            out.writeByte(CONTEXT_ONLY | HAS_TTL);
+            out.writeUnsignedVInt32(0);
+        });
+        assertPayload("row", live, row, out -> {
+            out.writeByte(KIND_ROW | STATE_LIVE | HAS_TIMESTAMP);
+            out.writeVInt(7L);
+        });
+
+        assertPayload("marker of the partition", live, PARTITION_MARKER, out -> {
+            out.writeByte(KIND_PARTITION | STATE_NONE | HAS_TIMESTAMP | HAS_TTL);
+            out.writeVInt(NOW_MICROS - TIMESTAMP_EPOCH);
+            out.writeUnsignedVInt32(60);
+        });
+    }
+
+    /// A payload that only gives a context is no content, and what is below it is read with what it gives.
+    @Test
+    public void testContextPayloadsAreRead() throws IOException
+    {
+        assertNull(readLive(out -> {
+            out.writeByte(CONTEXT_ONLY | HAS_TIMESTAMP | HAS_TTL);
+            out.writeVInt(5L);
+            out.writeUnsignedVInt32(60);
+        }));
+        assertNull(readLive(out -> out.writeByte(CONTEXT_ONLY)));
+
+        // An expiring cell without times of its own, under the transition 0x07 from a node with the payload.
+        byte[] cell = bytes(out -> {
+            out.writeByte(KIND_CELL | STATE_EXPIRING);
+            out.writeInt(5);
+        });
+        byte[] context = bytes(out -> {
+            out.writeByte(CONTEXT_ONLY | HAS_TIMESTAMP | HAS_TTL);
+            out.writeVInt(NOW_MICROS - TIMESTAMP_EPOCH);
+            out.writeUnsignedVInt32(60);
+        });
+        ByteBuffer trie = ByteBuffer.wrap(bytes(out -> {
+            out.write(cell);
+            out.writeByte(cell.length);     // leaf
+            out.writeByte(0x07);
+            out.writeByte(0x40);            // chain of one transition
+            out.write(context);
+            out.writeByte(context.length);
+            out.writeByte(0xF5);            // content on the descent side, with children
+        }));
+        Trie<Object> read = OnDiskTrie.open(trie, PartitionTriePayloads.liveDeserializer(helper, false), BYTE_COMPARABLE_VERSION, false, -1);
+        assertNull(read.get(ByteComparable.EMPTY));
+        CellData<?, ?> below = (CellData<?, ?>) read.get(ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, new byte[]{ 7 }));
+        assertEquals(NOW_MICROS, below.timestamp());
+        assertEquals(60, below.ttl());
+        assertEquals(NOW + 60, below.localDeletionTime());
+
+        // It has no times of its own.
+        assertRejected("neither expiring nor deleted", () -> readLive(out -> {
+            out.writeByte(CONTEXT_ONLY | HAS_LOCAL_TIME);
+            out.writeVInt(1L);
+        }));
+    }
+
     @Test
     public void testInvalidLivePayloadsAreRejected()
     {
-        assertRejected("Cell without a state", () -> readLive(out -> out.writeByte(KIND_CELL | STATE_NONE)));
         assertRejected("neither expiring nor deleted", () -> readLive(out -> {
             out.writeByte(KIND_CELL | STATE_LIVE | HAS_LOCAL_TIME);
             out.writeVInt(1L);

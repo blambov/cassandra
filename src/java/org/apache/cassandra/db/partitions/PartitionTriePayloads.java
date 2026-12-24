@@ -90,6 +90,20 @@ import org.apache.cassandra.utils.CassandraUInt;
 /// A cell's column and path are its key in the trie. Whether it is a counter is not written either: it is one if it
 /// is not deleted and its table is a counter table, all of whose columns outside the primary key hold counters.
 ///
+/// ## Branches that are copied
+///
+/// A writer can take a branch of another trie in the form that it is stored in, without its content passing through
+/// the serializers (see [OnDiskContentForm#storedFormat]). What is copied was encoded against the context
+/// that its source had above it. The context of a branch that has the marker of its partition is the fixed one of
+/// the root, but one that is a part of a partition depends on the payloads that its source had above it, which the
+/// trie that is being written may not have. Where the two differ, the writer puts a payload of the kind
+/// [#CONTEXT_ONLY] at the root of what it copies: it has the timestamp and the TTL that the context is to be for
+/// what is below it, each written (as a payload's own are) if it differs from the context that the payload is read
+/// with, and is nothing to the readers of the trie, which do not see it as content.
+///
+/// The marker of a partition and a liveness without times take what they carry from the first branch copied below
+/// them like they do from a payload, so that the branches of the first source of a partition need no such payload.
+///
 /// ## Deletions
 ///
 /// A deletion marker is a byte of flags ([#MARKER_HAS_RIGHT] and the ones after it) followed by the deletions that
@@ -136,6 +150,11 @@ public final class PartitionTriePayloads
     public static final int HAS_LOCAL_TIME = 0x40;
     // 0x80 is not used. Readers ignore it, so that it is free for a flag that adds no field.
 
+    /// The kind and state of a payload that is not content: all that it does is give its timestamp and TTL, where it
+    /// has them, to what is below it. See "Branches that are copied" in the class documentation. A cell always has
+    /// a state, so this is not one.
+    public static final int CONTEXT_ONLY = KIND_CELL | STATE_NONE;
+
     /// The marker has a deletion that applies after its position, i.e. to what follows it in forward order.
     public static final int MARKER_HAS_RIGHT = 0x01;
     /// The marker has a deletion that applies before its position, which is written.
@@ -179,7 +198,16 @@ public final class PartitionTriePayloads
     /// [OnDiskTrieWriter.DataSerializer#reached]).
     public static Serializers serializers()
     {
-        return new Serializers();
+        return new Serializers(null);
+    }
+
+    /// As above, for a writer that can take the branches of other tries in the form that they are stored in:
+    /// `storedForm` identifies everything other than these payloads that the bytes of a branch depend on, e.g. the
+    /// columns that the cells of the trie are keyed by. The branches of the tries whose deserializer was given an
+    /// equal object ([#liveDeserializer(DeserializationHelper, boolean, Object)]) are taken where they can be.
+    public static Serializers serializers(Object storedForm)
+    {
+        return new Serializers(storedForm);
     }
 
     /// The deserializer of the payloads of the live branch. Cells are read as [CellData], which do not hold a column:
@@ -188,7 +216,56 @@ public final class PartitionTriePayloads
     /// @param isCounterTable whether the trie is of a counter table, all of whose cells that are not deleted are counters
     public static OnDiskCursor.DataDeserializer<Object> liveDeserializer(DeserializationHelper helper, boolean isCounterTable)
     {
-        return new LiveDeserializer(helper, isCounterTable);
+        return new LiveDeserializer(helper, isCounterTable, null);
+    }
+
+    /// As above, for a trie whose stored branches a writer can take as they are, see [#serializers(Object)].
+    public static OnDiskCursor.DataDeserializer<Object> liveDeserializer(DeserializationHelper helper, boolean isCounterTable, Object storedForm)
+    {
+        return new LiveDeserializer(helper, isCounterTable, storedForm);
+    }
+
+    /// What the serializers and deserializers of this class give as the form that their content is stored in, which
+    /// is the same for two of them if they were given equal objects for the rest of what it depends on.
+    private static final class StoredFormat
+    {
+        private final Object form;
+
+        StoredFormat(Object form)
+        {
+            this.form = form;
+        }
+
+        @Override
+        public boolean equals(Object other)
+        {
+            return other instanceof StoredFormat && form.equals(((StoredFormat) other).form);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return form.hashCode();
+        }
+    }
+
+    /// The content of a payload that only gives a context to what is below it, see [#CONTEXT_ONLY].
+    private static final class Context
+    {
+        final long timestamp;
+        final int ttl;
+
+        Context(long timestamp, int ttl)
+        {
+            this.timestamp = timestamp;
+            this.ttl = ttl;
+        }
+
+        @Override
+        public String toString()
+        {
+            return "CONTEXT(" + timestamp + ", " + ttl + ')';
+        }
     }
 
     /// The deserializer of the deletion markers of the deletion branches.
@@ -218,9 +295,11 @@ public final class PartitionTriePayloads
 
         private final Live live = new Live();
         private final Deletions deletions = new Deletions();
+        private final StoredFormat storedFormat;
 
-        private Serializers()
+        private Serializers(Object storedForm)
         {
+            this.storedFormat = storedForm != null ? new StoredFormat(storedForm) : null;
         }
 
         /// The serializer of the payloads of the live branch: [CellData], [LivenessInfo], and the markers of complex
@@ -311,12 +390,37 @@ public final class PartitionTriePayloads
                 }
                 else if (TrieBackedPartition.isPartitionBoundary(content))
                     push(TIMESTAMP_FROM_BELOW | TTL_FROM_BELOW | IS_PARTITION, 0, 0);
+                else if (content instanceof Context)
+                    push(TIMESTAMP_SET | TTL_SET, ((Context) content).timestamp, ((Context) content).ttl);
+            }
+
+            @Override
+            public Object storedFormat()
+            {
+                return storedFormat;
+            }
+
+            @Override
+            public boolean hasContext(long[] context, int offset)
+            {
+                // A payload above that has yet to take what it carries takes it from this, like from a payload. The
+                // timestamp of the partition is not compared: only deletions are read with it, and a branch that
+                // has any is not taken.
+                long timestamp = context[offset + CONTEXT_TIMESTAMP];
+                int ttl = (int) context[offset + CONTEXT_TTL];
+                return timestampAbove(size - 1, timestamp) == timestamp && ttlAbove(size - 1, ttl) == ttl;
+            }
+
+            @Override
+            public Object contextContent(long[] context, int offset)
+            {
+                return new Context(context[offset + CONTEXT_TIMESTAMP], (int) context[offset + CONTEXT_TTL]);
             }
 
             @Override
             public void dropped(Object content)
             {
-                if (!(content instanceof LivenessInfo) && !TrieBackedPartition.isPartitionBoundary(content))
+                if (!(content instanceof LivenessInfo) && !TrieBackedPartition.isPartitionBoundary(content) && !(content instanceof Context))
                     return;
                 int state = states[--size];
                 // What is dropped has nothing below it in the live branch. If a deletion was encoded against it, the
@@ -339,6 +443,8 @@ public final class PartitionTriePayloads
                     out.writeByte(KIND_COMPLEX_COLUMN | STATE_NONE);
                 else if (TrieBackedPartition.isPartitionBoundary(content))
                     serializeCarried(KIND_PARTITION, out);
+                else if (content instanceof Context)
+                    serializeCarried(CONTEXT_ONLY, out);
                 else
                     throw new IllegalArgumentException("Unknown content type in trie: " + content.getClass().getName());
             }
@@ -399,7 +505,7 @@ public final class PartitionTriePayloads
             }
 
             /// Writes the last payload listed, which is one that has no times of its own, with what it has come to
-            /// carry for the payloads below it.
+            /// carry for the payloads below it. `kind` is its flags without the ones of what it carries.
             private void serializeCarried(int kind, DataOutputPlus out) throws IOException
             {
                 int index = --size;
@@ -542,11 +648,19 @@ public final class PartitionTriePayloads
     {
         private final DeserializationHelper helper;
         private final boolean isCounterTable;
+        private final StoredFormat storedFormat;
 
-        LiveDeserializer(DeserializationHelper helper, boolean isCounterTable)
+        LiveDeserializer(DeserializationHelper helper, boolean isCounterTable, Object storedForm)
         {
             this.helper = helper;
             this.isCounterTable = isCounterTable;
+            this.storedFormat = storedForm != null ? new StoredFormat(storedForm) : null;
+        }
+
+        @Override
+        public Object storedFormat()
+        {
+            return storedFormat;
         }
 
         @Override
@@ -580,6 +694,13 @@ public final class PartitionTriePayloads
             }
             else if ((flags & HAS_LOCAL_TIME) != 0)
                 throw new IOException("Local deletion time in a payload that is neither expiring nor deleted");
+
+            if ((flags & (KIND_MASK | STATE_MASK)) == CONTEXT_ONLY)
+            {
+                setContext(context, offset, flags, timestamp, ttl);
+                checkReadToEnd(in, start, length);
+                return null;
+            }
 
             Object content;
             switch (kind)
@@ -640,8 +761,6 @@ public final class PartitionTriePayloads
         /// `end` is the position that the payload ends at, which is where the value of the cell does.
         private CellData<?, ?> deserializeCell(DataInputPlus in, long end, int state, long timestamp, int ttl, long localDeletionTime) throws IOException
         {
-            if (state == STATE_NONE)
-                throw new IOException("Cell without a state");
             if (state != STATE_EXPIRING)
                 ttl = CellData.NO_TTL;
             // Cell.Serializer asks the cell's column, which the payload does not have, but every column of a counter
