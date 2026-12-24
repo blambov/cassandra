@@ -321,6 +321,12 @@ public class OnDiskCursor<T> implements Cursor<T>
     Rebufferer.BufferHolder currentBH;
     ByteBuffer currentBuffer;
     long currentBufferOffset;
+    /// The buffer that was the current one before the current one, which is kept because walks come back to it: a
+    /// node whose children are in other pages is read again after each of them, and so is the page of one child
+    /// when the next is in it too.
+    private Rebufferer.BufferHolder previousBH = Rebufferer.EMPTY;
+    private ByteBuffer previousBuffer = previousBH.buffer();
+    private long previousBufferOffset;
 
     long[] stack = new long[3 * 16];
     int stackLength;
@@ -810,11 +816,42 @@ public class OnDiskCursor<T> implements Cursor<T>
     {
         if (filePos <= 0)
             throw corrupt("read before the start of the data, at position " + filePos);
+
+        long inPrevious = filePos - previousBufferOffset;
+        if (inPrevious > 0 && inPrevious <= previousBuffer.limit())
+        {
+            Rebufferer.BufferHolder holder = currentBH;
+            ByteBuffer buffer = currentBuffer;
+            long offset = currentBufferOffset;
+            currentBH = previousBH;
+            currentBuffer = previousBuffer;
+            currentBufferOffset = previousBufferOffset;
+            previousBH = holder;
+            previousBuffer = buffer;
+            previousBufferOffset = offset;
+            return;
+        }
+
         long fileLength = rebufferer.fileLength();
         if (filePos > fileLength)
             throw corrupt("read past the end of the data, at position " + filePos + ", length " + fileLength);
-        currentBH.release();
+
+        if (currentBH instanceof Rebufferer)
+        {
+            // A source of buffers that gives itself as the holder has one buffer, which it fills again: what it
+            // gave before cannot be kept.
+            currentBH.release();
+        }
+        else
+        {
+            previousBH.release();
+            previousBH = currentBH;
+            previousBuffer = currentBuffer;
+            previousBufferOffset = currentBufferOffset;
+        }
         currentBH = Rebufferer.EMPTY;
+        currentBuffer = currentBH.buffer();
+        currentBufferOffset = 0;
         currentBH = rebufferer.rebuffer(filePos - 1);
         currentBuffer = currentBH.buffer();
         currentBufferOffset = currentBH.offset();
@@ -848,6 +885,11 @@ public class OnDiskCursor<T> implements Cursor<T>
         currentBH.release();
         currentBH = Rebufferer.EMPTY;
         currentBuffer = currentBH.buffer();
+        currentBufferOffset = 0;
+        previousBH.release();
+        previousBH = Rebufferer.EMPTY;
+        previousBuffer = previousBH.buffer();
+        previousBufferOffset = 0;
         rdr.releaseBuffer();
         Rebufferer toRelease = rebufferer;
         rebufferer = null;
