@@ -23,6 +23,7 @@ import java.util.EnumMap;
 import java.util.Map;
 import java.util.UUID;
 
+import com.clearspring.analytics.stream.cardinality.CardinalityMergeException;
 import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
 import com.clearspring.analytics.stream.cardinality.ICardinality;
 import org.apache.cassandra.db.Clustering;
@@ -384,6 +385,65 @@ public class MetadataCollector implements PartitionStatisticsCollector
     public void updateHasLegacyCounterShards(boolean hasLegacyCounterShards)
     {
         this.hasLegacyCounterShards = this.hasLegacyCounterShards || hasLegacyCounterShards;
+    }
+
+    /**
+     * Takes the bounds that the statistics of the given sstable give for its content, for a writer that copies some
+     * of that content without giving it to this collector. The bounds of the result are then no narrower than the
+     * ones of the sstable, whatever part of it was copied.
+     */
+    public void updateBounds(StatsMetadata stats)
+    {
+        timestampTracker.update(stats.minTimestamp);
+        timestampTracker.update(stats.maxTimestamp);
+        localDeletionTimeTracker.update(stats.minLocalDeletionTime);
+        localDeletionTimeTracker.update(stats.maxLocalDeletionTime);
+        ttlTracker.update(stats.minTTL);
+        ttlTracker.update(stats.maxTTL);
+        hasLegacyCounterShards |= stats.hasLegacyCounterShards;
+        hasPartitionLevelDeletions |= stats.hasPartitionLevelDeletions;
+    }
+
+    /**
+     * Adds the keys that the given estimator has counted to the ones counted here, for a writer that copies
+     * partitions without giving their keys to this collector. Returns false if the two cannot be combined.
+     */
+    public boolean mergeCardinality(ICardinality other)
+    {
+        try
+        {
+            cardinality = cardinality.merge(other);
+            return true;
+        }
+        catch (CardinalityMergeException e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Counts rows and cells of the partition that is being collected which are written without being given to this
+     * collector.
+     */
+    public void addUncollected(long rows, long cells)
+    {
+        totalRows += rows;
+        totalColumnsSet += cells;
+        currentPartitionCells += cells;
+    }
+
+    /**
+     * Counts partitions that are written without being given to this collector, with what they are taken to have
+     * between them.
+     */
+    public void addUncollectedPartitions(long count, long bytes, long rows, long cells)
+    {
+        if (count <= 0)
+            return;
+        estimatedPartitionSize.add(bytes / count, count);
+        estimatedCellPerPartitionCount.add(cells / count, count);
+        totalRows += rows;
+        totalColumnsSet += cells;
     }
 
     public Map<MetadataType, MetadataComponent> finalizeMetadata(String partitioner, double bloomFilterFPChance, long repairedAt, TimeUUID pendingRepair, boolean isTransient, SerializationHeader header, ByteBuffer firstKey, ByteBuffer lastKey)

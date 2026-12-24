@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.compaction.writers;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
@@ -36,6 +37,7 @@ import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.CompactionTask;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.partitions.PartitionTrieSections;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
@@ -48,6 +50,8 @@ import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
+import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.cassandra.utils.concurrent.Transactional;
 
 /**
@@ -170,7 +174,7 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
      * same methods and with the current sstable writer reporting what it can at that point.
      * <p>
      * This requires sstable writers that can take partitions in this form, see
-     * {@link SSTableWriter#append(PartitionTrieSections, java.util.function.Predicate)}.
+     * {@link SSTableWriter#append(PartitionTrieSections, PartitionTrieSections.SectionEnd)}.
      */
     public void append(PartitionTrieSections partitions)
     {
@@ -183,7 +187,7 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
             deferSwitch = true;
             try
             {
-                sstableWriter.currentWriter().append(partitions, this::switchesWriterDeferred);
+                sstableWriter.currentWriter().append(partitions, sectionEnd);
             }
             finally
             {
@@ -198,6 +202,77 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
             }
         }
     }
+
+    /**
+     * Where the sections of partitions that are given as tries end: before the keys that the writer is switched for.
+     * The partitions that it cannot be switched for need not be shown to this, see {@link #maySwitchWriterAmong}.
+     */
+    private final PartitionTrieSections.SectionEnd sectionEnd = new PartitionTrieSections.SectionEnd()
+    {
+        @Override
+        public boolean endsBefore(DecoratedKey key)
+        {
+            return switchesWriterDeferred(key);
+        }
+
+        @Override
+        public boolean needsPartitionsUnder(byte[] keyPrefix, int length)
+        {
+            return maySwitchWriterAmong(keyPrefix, length);
+        }
+    };
+
+    /**
+     * Whether the writer may have to be switched for one of the keys whose byte-comparable form (in the version of
+     * the tries of partitions) begins with the first {@code length} bytes of {@code keyPrefix}. False only if
+     * {@link #maybeSwitchWriter} is certain to do nothing for all of them, whichever of them it is given and in
+     * whatever state the current sstable writer is.
+     */
+    protected boolean maySwitchWriterAmong(byte[] keyPrefix, int length)
+    {
+        // The first writer is yet to be made.
+        if (locationIndex < 0)
+            return true;
+        // The location changes for the tokens that are not before the current boundary.
+        if (diskBoundaries != null && !allKeysBefore(keyPrefix, length, diskBoundaries.get(locationIndex)))
+            return true;
+        return maySwitchWriterInCurrentLocationAmong(keyPrefix, length);
+    }
+
+    /**
+     * As {@link #maySwitchWriterAmong}, for the switches that {@link #shouldSwitchWriterInCurrentLocation} decides.
+     * True by default: a switch that depends on what has been written can come at any key.
+     */
+    protected boolean maySwitchWriterInCurrentLocationAmong(byte[] keyPrefix, int length)
+    {
+        return true;
+    }
+
+    /**
+     * Whether all keys whose byte-comparable form begins with the first {@code length} bytes of {@code keyPrefix}
+     * have tokens before the given one.
+     */
+    protected final boolean allKeysBefore(byte[] keyPrefix, int length, Token token)
+    {
+        if (token != boundToken)
+        {
+            // The form of a key begins with the separator of its first component, followed by the token.
+            byte[] tokenBytes = ByteSourceInverse.readBytes(token.asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION));
+            byte[] bytes = new byte[tokenBytes.length + 1];
+            bytes[0] = (byte) ByteSource.NEXT_COMPONENT;
+            System.arraycopy(tokenBytes, 0, bytes, 1, tokenBytes.length);
+            boundBytes = bytes;
+            boundToken = token;
+        }
+        // The forms of tokens are ordered as the tokens are, and none is a prefix of another. The keys are thus all
+        // before the token if the prefix differs from the token's form, and is smaller where the two first differ.
+        int common = Math.min(length, boundBytes.length);
+        return Arrays.compareUnsigned(keyPrefix, 0, common, boundBytes, 0, common) < 0;
+    }
+
+    /** The token that {@link #allKeysBefore} was last asked about, and the start of the form of the keys that have it. */
+    private Token boundToken;
+    private byte[] boundBytes;
 
     /**
      * Decides whether the writer is to be switched for the given key while the current sstable writer cannot be,

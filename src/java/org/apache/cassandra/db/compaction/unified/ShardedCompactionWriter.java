@@ -84,6 +84,15 @@ public class ShardedCompactionWriter extends CompactionAwareWriter
     }
 
     @Override
+    protected boolean maySwitchWriterInCurrentLocationAmong(byte[] keyPrefix, int length)
+    {
+        // The writer is switched for the tokens after the end of the current shard, which the last shard does not
+        // have.
+        Token shardEnd = boundaries.shardEnd();
+        return shardEnd != null && !allKeysBefore(keyPrefix, length, shardEnd);
+    }
+
+    @Override
     protected SSTableWriter sstableWriter(Directories.DataDirectory directory, Token nextKey)
     {
         if (nextKey != null)

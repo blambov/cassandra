@@ -28,7 +28,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
@@ -219,16 +218,21 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
 
     /**
      * Appends the next section of the given partitions, which are given as tries: the partitions from the next one
-     * (see {@link PartitionTrieSections#nextKey}) up to the first whose key {@code endsBefore} accepts, or all that
-     * remain. The predicate is asked when the walk of the section, which this call does, gets to the key; while it
+     * (see {@link PartitionTrieSections#nextKey}) up to the first that {@code end} says the section ends before, or
+     * all that remain. It is asked when the walk of the section, which this call does, gets to the key; while it
      * is asked, {@link #getFilePointer} is not 0 if any of the preceding partitions of the section has data.
      * <p>
      * Only the partitions that have data are written (see {@link PartitionTrieSections.Marker#hasData}).
      * <p>
+     * A writer can take partitions, or parts of them, in the form that their source stores them in where the
+     * partitions offer that (see {@link PartitionTrieSections#storedSources}). It is not asked about the keys of
+     * the partitions that it takes whole, for which {@code end} must have said that this is not needed
+     * ({@link PartitionTrieSections.SectionEnd#needsPartitionsUnder}).
+     * <p>
      * This is for the writers of the formats that say they can be written by a trie compaction
      * ({@link SSTableFormat#supportsTrieCompaction}); the others cannot take partitions in this form.
      */
-    public void append(PartitionTrieSections partitions, Predicate<DecoratedKey> endsBefore)
+    public void append(PartitionTrieSections partitions, PartitionTrieSections.SectionEnd end)
     {
         throw new UnsupportedOperationException("Partitions cannot be given as tries to the writers of the " +
                                                 descriptor.getFormat().name() + " sstable format");

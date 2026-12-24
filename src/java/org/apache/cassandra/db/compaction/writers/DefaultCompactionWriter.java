@@ -60,6 +60,12 @@ public class DefaultCompactionWriter extends CompactionAwareWriter
         return false;
     }
 
+    @Override
+    protected boolean maySwitchWriterInCurrentLocationAmong(byte[] keyPrefix, int length)
+    {
+        return false;
+    }
+
     @SuppressWarnings("resource")
     @Override
     protected SSTableWriter sstableWriter(Directories.DataDirectory directory, Token diskBoundary)

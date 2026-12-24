@@ -152,6 +152,15 @@ public class TrieFormat extends AbstractSSTableFormat<TrieTableReader, TrieTable
         return latestVersion;
     }
 
+    /// Identifies the form in which the data file of an sstable of the given version of this format, whose header
+    /// lists the given columns, stores its content: the bytes of a branch of one such file are the same branch in
+    /// another whose form is equal, which lets a writer copy them (see [TrieTableReader#partitionTrie]
+    /// and [org.apache.cassandra.db.partitions.PartitionTriePayloads#serializers(Object)]).
+    static Object storedForm(Version version, RegularAndStaticColumns columns)
+    {
+        return List.of(version.version, columns);
+    }
+
     @Override
     public Version getVersion(String version)
     {

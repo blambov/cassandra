@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.db.partitions;
 
+import java.util.Collection;
+import java.util.Collections;
 import java.util.function.Predicate;
 
 import org.apache.cassandra.db.BufferDecoratedKey;
@@ -26,6 +28,7 @@ import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.BasicDeletionAwareTrie;
 import org.apache.cassandra.db.tries.BasicTrieSections;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// One walk of a trie of partitions (of the form the trie of a trie memtable has, with the partitions under their
@@ -75,6 +78,25 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
         }
     }
 
+    /// Tells where a section ends, i.e. where its consumer goes on to something else, e.g. the next sstable.
+    public interface SectionEnd
+    {
+        /// Whether the section ends before the partition with the given key, which is then the first of the next
+        /// section. Asked about every partition after the section's first, when the walk reaches it.
+        boolean endsBefore(DecoratedKey key);
+
+        /// Whether the consumer has to be shown the partitions whose keys, in their byte-comparable form, begin
+        /// with the first `length` bytes of `keyPrefix` (which must not be changed or kept): because the section
+        /// can end before one of them, or because it has a use for their keys. If not, the sections can present
+        /// them in the form that they are stored in where their source has them in one
+        /// ([#presentsStored]), and what the consumer takes in that form is not walked: it gets no markers for
+        /// these partitions, and is not asked about them.
+        default boolean needsPartitionsUnder(byte[] keyPrefix, int length)
+        {
+            return true;
+        }
+    }
+
     private final IPartitioner partitioner;
     private final RegularAndStaticColumns columns;
     private final ByteComparable.Version byteComparableVersion;
@@ -82,6 +104,8 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     private Marker current;
     /// Whether any of the partitions that precede the current one in its section has data.
     private boolean precedingHaveData;
+    /// Whether anything of the section that is being walked was taken in the form that it is stored in.
+    private boolean storedTaken;
 
     /// @param trie the partitions
     /// @param columns the columns by whose positions the trie numbers its columns
@@ -113,6 +137,32 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     /// leave it out.
     protected abstract TrieTombstoneMarker mapMarker(TrieTombstoneMarker marker);
 
+    /// Whether the sections can present what the source has below a position in the form that it is stored in, if
+    /// the source has it in one: i.e. whether everything of it would be presented as it is if it were walked, with
+    /// [#mapLive] and [#mapMarker] changing nothing. What a consumer takes in that form is not walked, and none of
+    /// the methods above is called for it. False by default.
+    ///
+    /// @param insidePartition whether the position is at or below the root of a partition; if not, what is below
+    ///                        it is whole partitions, which are then not started or ended
+    protected boolean presentsStored(boolean insidePartition)
+    {
+        return false;
+    }
+
+    /// Called when the consumer has taken what is below the position of the walk, whose path is the first `length`
+    /// bytes of `path`, in the form that it is stored in.
+    protected void storedTaken(boolean insidePartition, byte[] path, int length)
+    {
+    }
+
+    /// The sstables whose content the sections can present in the form that it is stored in. What a writer takes
+    /// in that form does not pass through whatever it collects statistics with, which can go by the ones of these
+    /// sstables instead.
+    public Collection<SSTableReader> storedSources()
+    {
+        return Collections.emptyList();
+    }
+
     /// The columns by whose positions the tries of the sections number their columns.
     public RegularAndStaticColumns columns()
     {
@@ -130,8 +180,28 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     /// reaches it.
     public BasicDeletionAwareTrie<Object, TrieTombstoneMarker> nextSection(Predicate<DecoratedKey> endsBefore)
     {
+        return nextSection((SectionEnd) endsBefore::test);
+    }
+
+    /// The next section, which ends where the given object says, or with the source.
+    public BasicDeletionAwareTrie<Object, TrieTombstoneMarker> nextSection(SectionEnd end)
+    {
         precedingHaveData = false;
-        return next(marker -> endsBefore.test(((Marker) marker).key));
+        storedTaken = false;
+        return next(new BasicTrieSections.SectionEnd<Object>()
+        {
+            @Override
+            public boolean endsBefore(Object marker)
+            {
+                return end.endsBefore(((Marker) marker).key);
+            }
+
+            @Override
+            public boolean canEndUnder(byte[] path, int length)
+            {
+                return end.needsPartitionsUnder(path, length);
+            }
+        });
     }
 
     /// Whether the section that is being walked has a partition with data (see [Marker#hasData]) among what has
@@ -141,6 +211,13 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     {
         Marker marker = current;
         return precedingHaveData || marker != null && marker.hasData;
+    }
+
+    /// Whether anything of the section that is being walked was taken by its consumer in the form that it is stored
+    /// in (see [#presentsStored]), i.e. without being walked.
+    public boolean sectionHasStored()
+    {
+        return storedTaken;
     }
 
     /// Tells whether live content of a section has a meaning when nothing is below it in the live trie: false for
@@ -208,5 +285,26 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     protected final void onExhausted()
     {
         endCurrent();
+    }
+
+    @Override
+    protected final boolean canPresentStored(boolean insideBranch)
+    {
+        return presentsStored(insideBranch);
+    }
+
+    @Override
+    protected final void onStoredTaken(boolean insideBranch, byte[] path, int length)
+    {
+        storedTaken = true;
+        // Only what has a meaning on its own is stored.
+        if (insideBranch)
+            current.hasData = true;
+        else
+        {
+            endCurrent();
+            precedingHaveData = true;
+        }
+        storedTaken(insideBranch, path, length);
     }
 }

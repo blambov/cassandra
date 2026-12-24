@@ -21,11 +21,14 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.LongPredicate;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.AbstractCompactionController;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DecoratedKey;
@@ -81,6 +84,24 @@ import org.apache.cassandra.utils.Throwables;
 /// Nothing is made of the partitions, rows or cells on the way other than what the merge and the purge have to
 /// change: the content objects go from the readers of the sources to the writer as they are.
 ///
+/// ### What is copied
+///
+/// Where the merge has something that only one source has, and nothing has to be done to it, the result is that
+/// source's branch as it is. A source that is a trie sstable has it in the form that the result is written in, and
+/// the writer of the result can then copy the bytes in place of walking the branch (see "Copying stored branches" in
+/// `OnDiskTrie.md` and [PartitionTrieSource#partitionTrie(Range, boolean)]). This is done for the sources that have
+/// no tombstones and nothing that expires, so that nothing of them can be purged or changed by the purge, and that
+/// number their columns as the result does ([#canCopyBranches]). What is copied can be a part of a partition, e.g. a
+/// run of rows that the other sources have nothing among, or any number of whole partitions; the latter only if the
+/// writer has no use for their keys, i.e. if the table has no bloom filter, and if no writer switch can fall among
+/// them.
+///
+/// What is copied is not walked: it is not counted among the rows and partitions that the compaction reports, and
+/// its statistics in the result are made from the ones of its sstable (see
+/// [org.apache.cassandra.io.sstable.format.SSTableWriter#append(PartitionTrieSections, PartitionTrieSections.SectionEnd)]).
+/// The progress of the compaction, its rate limit and the requests to stop it are dealt with when a partition is
+/// started or ended; when partitions are copied whole, one is walked every now and then for this.
+///
 /// ### Columns
 ///
 /// A trie sstable keys the columns of its rows by their indexes among the columns of its header, and the result does
@@ -117,6 +138,9 @@ public class CompactionTrie implements AutoCloseable
 
     /// The sources that are tries.
     private final List<PartitionTrieSource> sources;
+    /// The ones of them whose branches the result can take in the form that they are stored in, see
+    /// [#canCopyBranches].
+    private final List<SSTableReader> storedSources;
     /// For each of them, the estimate of the data that precedes what is compacted of it.
     private final long[] dataBeforeStart;
     /// The total of what is compacted of them.
@@ -161,6 +185,7 @@ public class CompactionTrie implements AutoCloseable
         RegularAndStaticColumns columns = columns(sstables, metadata);
 
         this.sources = new ArrayList<>(sstables.size());
+        this.storedSources = new ArrayList<>(sstables.size());
         this.dataBeforeStart = new long[sstables.size()];
         this.scanners = new ArrayList<>();
         List<BasicDeletionAwareTrie<Object, TrieTombstoneMarker>> tries = new ArrayList<>(sstables.size());
@@ -182,9 +207,14 @@ public class CompactionTrie implements AutoCloseable
                     totalOfTries += Math.max(end - start, 0);
                     sources.add(source);
 
-                    DeletionAwareTrie<Object, TrieTombstoneMarker> trie = source.partitionTrie(tokenRange);
+                    boolean storedBranches = canCopyBranches(sstable, columns);
+                    DeletionAwareTrie<Object, TrieTombstoneMarker> trie = source.partitionTrie(tokenRange, storedBranches);
                     if (trie != null)
+                    {
                         tries.add(withColumnsOfResult(trie, sstable.header.columns(), columns));
+                        if (storedBranches)
+                            storedSources.add(sstable);
+                    }
                 }
                 else
                 {
@@ -211,6 +241,22 @@ public class CompactionTrie implements AutoCloseable
             merged = BasicDeletionAwareTrie.merge(tries, new LiveResolver(), DELETION_RESOLVER, CompactionTrie::applyDeletion);
 
         this.sections = new Sections(merged, metadata, columns);
+    }
+
+    /// Whether what only the given source has can go to the result in the form that the source stores it in, i.e.
+    /// without being walked, where the format of the two is one that can do this (see
+    /// [PartitionTrieSource#partitionTrie(Range, boolean)]). This takes a source
+    /// - that has no tombstones and nothing that expires: nothing of it can be purged or turn into a tombstone, so
+    ///   the walk would give all of it to the result as it is (see `Sections`);
+    /// - that numbers its columns as the result does, as the numbers are in the keys of the cells.
+    ///
+    /// What another source deletes, or has another version of, is not something that only this source has: the
+    /// merge presents as stored only the branches that no other source has anything in or over.
+    private static boolean canCopyBranches(SSTableReader sstable, RegularAndStaticColumns columns)
+    {
+        return CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.getBoolean()
+               && !sstable.mayHaveTombstones()
+               && sstable.header.columns().equals(columns);
     }
 
     /// The partitions of a source that is not a trie, for the view that presents them as one
@@ -544,6 +590,16 @@ public class CompactionTrie implements AutoCloseable
                                               && purgeEvaluator().test(timestamp);
         private final Function<DeletionTime, DeletionTime> deletionPurger = deletion -> purger.shouldPurge(deletion) ? null : deletion;
 
+        /// Counts the times that whole partitions could be presented as they are stored, to look at the clock only
+        /// once in a number of them.
+        private int storedPartitionsOffered;
+        /// Set when it is time for a partition to be walked, until one is.
+        private boolean walkNextPartition;
+        /// The number of times that something was taken as it is stored: with whole partitions in it, and as a part
+        /// of a partition.
+        private long storedPartitionsTaken;
+        private long storedInPartitionsTaken;
+
         Sections(BasicDeletionAwareTrie<Object, TrieTombstoneMarker> merged, TableMetadata metadata, RegularAndStaticColumns columns)
         {
             super(merged, metadata.partitioner, columns, TrieBackedPartition.BYTE_COMPARABLE_VERSION);
@@ -560,6 +616,7 @@ public class CompactionTrie implements AutoCloseable
         protected void partitionStarted(DecoratedKey key)
         {
             ++partitions;
+            walkNextPartition = false;
             currentKey = key;
             purgeEvaluator = null;
             ignoreGcGraceSeconds = controller.realm.shouldIgnoreGcGraceForKey(key);
@@ -579,6 +636,40 @@ public class CompactionTrie implements AutoCloseable
             if (!hasData && type == OperationType.COMPACTION)
                 controller.realm.invalidateCachedPartition(key);
             listener.partitionDone(key, hasData);
+        }
+
+        @Override
+        protected boolean presentsStored(boolean insidePartition)
+        {
+            if (storedSources.isEmpty())
+                return false;
+            if (insidePartition)
+                return true;
+
+            // The progress of the compaction, the limit on its rate and the requests to stop it are all dealt with
+            // when a partition starts or ends, which the ones that are taken as they are stored do not. When none
+            // has for a while, the next one is walked.
+            if (walkNextPartition)
+                return false;
+            if ((++storedPartitionsOffered & 31) != 0 || Clock.Global.nanoTime() - lastProgressUpdateNanos <= NANOS_TO_UPDATE_PROGRESS)
+                return true;
+            walkNextPartition = true;
+            return false;
+        }
+
+        @Override
+        protected void storedTaken(boolean insidePartition, byte[] path, int length)
+        {
+            if (insidePartition)
+                ++storedInPartitionsTaken;
+            else
+                ++storedPartitionsTaken;
+        }
+
+        @Override
+        public Collection<SSTableReader> storedSources()
+        {
+            return storedSources;
         }
 
         @Override
@@ -609,5 +700,15 @@ public class CompactionTrie implements AutoCloseable
     void complete()
     {
         bytesRead = totalBytes;
+        STORED_TAKEN_WITH_PARTITIONS.addAndGet(sections.storedPartitionsTaken);
+        STORED_TAKEN_IN_PARTITIONS.addAndGet(sections.storedInPartitionsTaken);
     }
+
+    /// The number of times that the compactions of this node have copied something in the form that a source stores
+    /// it in, in place of walking it: with whole partitions in it, and as a part of a partition (see
+    /// [#canCopyBranches]).
+    @VisibleForTesting
+    public static final AtomicLong STORED_TAKEN_WITH_PARTITIONS = new AtomicLong();
+    @VisibleForTesting
+    public static final AtomicLong STORED_TAKEN_IN_PARTITIONS = new AtomicLong();
 }

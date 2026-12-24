@@ -25,7 +25,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -33,6 +32,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ExecutorFactory;
+import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
@@ -48,6 +48,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdateTrieView;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneBoundaryMarker;
@@ -59,9 +60,14 @@ import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
+import org.apache.cassandra.db.tries.DeletionAwareTrie;
+import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskNodeWriter;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
+import org.apache.cassandra.db.tries.TrieTailsIterator;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
@@ -81,6 +87,7 @@ import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Clock;
@@ -89,6 +96,7 @@ import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.concurrent.Transactional;
 
 import static com.google.common.base.Preconditions.checkNotNull;
@@ -178,6 +186,10 @@ public class TrieTableWriter extends SSTableWriter
 {
     private static final Logger logger = LoggerFactory.getLogger(TrieTableWriter.class);
 
+    /// The node writer that lays out the trie of the data file. The spans that it records let a compaction take what
+    /// only one of its sources has in the form that the source has it in, however much it is.
+    static final OnDiskNodeWriter.Type NODE_WRITER = OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS;
+
     private final SequentialWriter dataWriter;
     private final FilterWriter filterWriter;
     private final TrieWriting trieWriting;
@@ -196,6 +208,11 @@ public class TrieTableWriter extends SSTableWriter
     private RuntimeException broken;
     /// The partitions of a compaction of which a section is being written, null at any other time.
     private PartitionTrieSections sectionsBeingWritten;
+    /// Whether partitions were written before the first one whose key was collected, or after the last one, in the
+    /// form that their source stores them in, i.e. without their keys. [#first] or [#last] is then not known until it
+    /// is read from the data file ([#readUnknownKeys]).
+    private boolean firstKeyUnknown;
+    private boolean lastKeyUnknown;
 
     public TrieTableWriter(Builder builder, LifecycleNewTracker lifecycleNewTracker, SSTable.Owner owner)
     {
@@ -495,7 +512,7 @@ public class TrieTableWriter extends SSTableWriter
                                                 new ContentCollector(serializers.live(), stop),
                                                 new DeletionCollector(serializers.deletions()),
                                                 dataWriter,
-                                                OnDiskNodeWriter.Type.PAGE_AWARE);
+                                                NODE_WRITER);
         }
         catch (StoppedException e)
         {
@@ -523,7 +540,7 @@ public class TrieTableWriter extends SSTableWriter
                                             serializers.live(),
                                             serializers.deletions(),
                                             dataWriter,
-                                            OnDiskNodeWriter.Type.PAGE_AWARE,
+                                            NODE_WRITER,
                                             TrieBackedRow::shouldPreserveContentWithoutChildren);
         partitions.close();
         if (partitions.stopped)
@@ -679,10 +696,29 @@ public class TrieTableWriter extends SSTableWriter
         /// The cells of the row that is being written. A complex column counts as many columns as it has cells.
         private int cellsInRow;
 
+        /// The number of partitions that the walk is in, i.e. whose markers it has reached and not left: 1 or 0.
+        private int partitionsReached;
+        /// The rows and cells that a byte of a stored branch stands for, which is what the sstables that such
+        /// branches are taken from have on average.
+        private final double storedRowsPerByte;
+        private final double storedCellsPerByte;
+        /// The rows and cells that the branches taken for the partition that is being written are counted as.
+        private double storedRows;
+        private double storedCells;
+        /// The total size of the branches that were taken with whole partitions in them.
+        long storedPartitionsSize;
+
         ContentCollector(OnDiskTrieWriter.DataSerializer<Object> serializer, BooleanSupplier stop)
+        {
+            this(serializer, stop, 0, 0);
+        }
+
+        ContentCollector(OnDiskTrieWriter.DataSerializer<Object> serializer, BooleanSupplier stop, double storedRowsPerByte, double storedCellsPerByte)
         {
             this.serializer = serializer;
             this.stop = stop;
+            this.storedRowsPerByte = storedRowsPerByte;
+            this.storedCellsPerByte = storedCellsPerByte;
         }
 
         // The serializer follows the walk of the trie, and must be told all that this is.
@@ -696,13 +732,58 @@ public class TrieTableWriter extends SSTableWriter
         @Override
         public void reached(Object content)
         {
+            if (TrieBackedPartition.isPartitionBoundary(content))
+                ++partitionsReached;
             serializer.reached(content);
         }
 
         @Override
         public void dropped(Object content)
         {
+            if (TrieBackedPartition.isPartitionBoundary(content))
+                --partitionsReached;
             serializer.dropped(content);
+        }
+
+        // What is taken in the form that its source stores it in is not serialized here. Its times are within the
+        // ones of its source, and it is counted by its size (see collectStored).
+
+        @Override
+        public Object storedFormat()
+        {
+            return serializer.storedFormat();
+        }
+
+        @Override
+        public boolean hasContext(long[] context, int offset)
+        {
+            return serializer.hasContext(context, offset);
+        }
+
+        @Override
+        public Object contextContent(long[] context, int offset)
+        {
+            return serializer.contextContent(context, offset);
+        }
+
+        @Override
+        public void storedBranchTaken(long length)
+        {
+            if (partitionsReached > 0)
+            {
+                partitionSize += length;
+                storedRows += length * storedRowsPerByte;
+                storedCells += length * storedCellsPerByte;
+            }
+            else
+            {
+                storedPartitionsSize += length;
+                // Whole partitions, whose keys are not seen.
+                if (first == null)
+                    firstKeyUnknown = true;
+                lastKeyUnknown = true;
+            }
+            serializer.storedBranchTaken(length);
         }
 
         @Override
@@ -730,9 +811,16 @@ public class TrieTableWriter extends SSTableWriter
                 if (stop.getAsBoolean())
                     throw new StoppedException();
 
+                --partitionsReached;
                 if (content instanceof PartitionTrieSections.Marker)
                     partitionSize += collectKey(((PartitionTrieSections.Marker) content).key());
 
+                if (storedRows > 0)
+                {
+                    metadataCollector.addUncollected(Math.round(storedRows), Math.round(storedCells));
+                    storedRows = 0;
+                    storedCells = 0;
+                }
                 metadataCollector.addPartitionSizeInBytes(partitionSize);
                 metadataCollector.addCellPerPartitionCount();
                 partitionSize = 0;
@@ -750,9 +838,10 @@ public class TrieTableWriter extends SSTableWriter
 
             metadataCollector.addKey(key.getKey());
             filterWriter.bf.add(key);
-            if (first == null)
+            if (first == null && !firstKeyUnknown)
                 first = key;
             last = key;
+            lastKeyUnknown = false;
             lastWrittenKey = key;
             ++partitionsAppended;
             return key.getKey().remaining();
@@ -826,7 +915,7 @@ public class TrieTableWriter extends SSTableWriter
     ///
     /// The markers that are left with nothing below them are not written (see [PartitionTrieSections]).
     @Override
-    public void append(PartitionTrieSections partitions, Predicate<DecoratedKey> endsBefore)
+    public void append(PartitionTrieSections partitions, PartitionTrieSections.SectionEnd end)
     {
         checkUsable();
         checkState(currentKey == null, "Partition %s has not been ended", currentKey);
@@ -836,17 +925,42 @@ public class TrieTableWriter extends SSTableWriter
             throw new IllegalArgumentException("The partitions number their columns by " + partitions.columns() +
                                                ", and " + descriptor + " by " + header.columns());
 
+        // The share of the rows and cells of the sstables whose branches can be taken as they are stored that a
+        // branch of them is counted as.
+        Collection<SSTableReader> storedSources = partitions.storedSources();
+        long storedSourcesSize = 0;
+        long storedSourcesRows = 0;
+        long storedSourcesCells = 0;
+        for (SSTableReader source : storedSources)
+        {
+            storedSourcesSize += source.uncompressedLength();
+            storedSourcesRows += source.getSSTableMetadata().totalRows;
+            storedSourcesCells += source.getSSTableMetadata().totalColumnsSet;
+        }
+        double rowsPerByte = storedSourcesSize > 0 ? (double) storedSourcesRows / storedSourcesSize : 0;
+        double cellsPerByte = storedSourcesSize > 0 ? (double) storedSourcesCells / storedSourcesSize : 0;
+
+        // A filter is made of the keys of all partitions, which the ones that are taken whole do not give.
+        boolean needsKeys = filterWriter.bf != FilterFactory.AlwaysPresent;
+        PartitionTrieSections.SectionEnd sectionEnd = !needsKeys ? end : end::endsBefore;
+
         sectionsBeingWritten = partitions;
+        ContentCollector collector;
         try
         {
-            PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers();
-            OnDiskDeletionAwareTrieWriter.write(partitions.nextSection(endsBefore),
-                                                new ContentCollector(serializers.live(), () -> false),
+            PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers(TrieFormat.storedForm(descriptor.version, header.columns()));
+            collector = new ContentCollector(serializers.live(), () -> false, rowsPerByte, cellsPerByte);
+            OnDiskDeletionAwareTrieWriter.write(partitions.nextSection(sectionEnd),
+                                                collector,
                                                 new DeletionCollector(serializers.deletions()),
                                                 dataWriter,
-                                                OnDiskNodeWriter.Type.PAGE_AWARE,
+                                                NODE_WRITER,
                                                 PartitionTrieSections::shouldPreserveLiveWithoutChildren,
                                                 PartitionTrieSections::shouldPreserveDeletionWithoutChildren);
+            if (partitions.sectionHasStored())
+                collectStored(storedSources, storedSourcesSize, collector.storedPartitionsSize, rowsPerByte, cellsPerByte);
+            if (firstKeyUnknown || lastKeyUnknown)
+                readUnknownKeys();
         }
         catch (IOException e)
         {
@@ -871,6 +985,107 @@ public class TrieTableWriter extends SSTableWriter
         trieWriting.wholeTrieWritten(first != null);
     }
 
+    /// Gives the collector of the statistics what stands for the content that was taken in the form that its source
+    /// stores it in, which the collector was not given: the bounds of the times of the sstables that it can come
+    /// from, whatever of them was taken, and for the partitions that were taken whole, whose size was
+    /// `storedPartitionsSize` in all, the keys of these sstables and the share of their partitions, rows and cells
+    /// that this size is of theirs. (The rows and cells that were taken as parts of partitions are counted with
+    /// their partitions.)
+    ///
+    /// The number of keys can thus be overestimated, by no more than these sstables have, and the other counts are
+    /// only as good as the content of these sstables is uniform.
+    private void collectStored(Collection<SSTableReader> sources, long sourcesSize, long storedPartitionsSize, double rowsPerByte, double cellsPerByte)
+    {
+        long sourcesKeys = 0;
+        for (SSTableReader source : sources)
+        {
+            metadataCollector.updateBounds(source.getSSTableMetadata());
+            sourcesKeys += source.estimatedKeys();
+        }
+        if (storedPartitionsSize <= 0 || sourcesSize <= 0)
+            return;
+
+        long partitions = Math.max(1, Math.round((double) sourcesKeys * storedPartitionsSize / sourcesSize));
+        metadataCollector.addUncollectedPartitions(partitions,
+                                                   storedPartitionsSize,
+                                                   Math.round(storedPartitionsSize * rowsPerByte),
+                                                   Math.round(storedPartitionsSize * cellsPerByte));
+        partitionsAppended += partitions;
+        for (SSTableReader source : sources)
+        {
+            try
+            {
+                CompactionMetadata metadata = source.getCompactionMetadata().orElse(null);
+                if (metadata != null)
+                    metadataCollector.mergeCardinality(metadata.cardinalityEstimator);
+            }
+            catch (IOException e)
+            {
+                logger.warn("Could not read the key estimator of {}, the keys of {} will be underestimated", source, descriptor, e);
+            }
+        }
+    }
+
+    /// Reads the first and the last key from the data file where they are not known, which is the case when the
+    /// partitions at that end were taken in the form that their source stores them in. The trie must be complete.
+    private void readUnknownKeys()
+    {
+        // The root is the last thing written, and nothing can be read before it is in the file.
+        dataWriter.sync();
+        FileHandle.Builder builder = new FileHandle.Builder(descriptor.fileFor(Components.DATA)).bufferSize(PageAware.PAGE_SIZE);
+        dataWriter.updateFileHandle(builder);
+        try (FileHandle file = builder.complete())
+        {
+            DeserializationHelper helper = new DeserializationHelper(metadata(),
+                                                                     descriptor.version.correspondingMessagingVersion(),
+                                                                     DeserializationHelper.Flag.LOCAL);
+            DeletionAwareTrie<Object, TrieTombstoneMarker> trie =
+                OnDiskDeletionAwareTrie.open(file.rebuffererFactory(),
+                                             PartitionTriePayloads.liveDeserializer(helper, metadata().isCounter()),
+                                             PartitionTriePayloads.deletionDeserializer(),
+                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                             NODE_WRITER.childOrder(Direction.FORWARD),
+                                             file.dataLength());
+            if (firstKeyUnknown)
+            {
+                first = endKey(trie, Direction.FORWARD);
+                firstKeyUnknown = false;
+            }
+            if (lastKeyUnknown)
+            {
+                last = endKey(trie, Direction.REVERSE);
+                lastWrittenKey = last;
+                lastKeyUnknown = false;
+            }
+        }
+    }
+
+    /// The key of the partition that a walk of the given trie in the given direction finds first.
+    private DecoratedKey endKey(DeletionAwareTrie<Object, TrieTombstoneMarker> trie, Direction direction)
+    {
+        IPartitioner partitioner = getPartitioner();
+        var keys = new TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<Object, TrieTombstoneMarker, DecoratedKey>(trie, direction, TrieBackedPartition.IS_PARTITION_BOUNDARY)
+        {
+            @Override
+            protected DecoratedKey mapContent(Object content, DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie, byte[] bytes, int byteLength)
+            {
+                return BufferDecoratedKey.fromByteComparable(ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, bytes, 0, byteLength),
+                                                             TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                             partitioner);
+            }
+        };
+        try
+        {
+            if (!keys.hasNext())
+                throw new IllegalStateException("No partition in the trie of " + descriptor);
+            return keys.next();
+        }
+        finally
+        {
+            keys.close();
+        }
+    }
+
     // Positions
 
     @Override
@@ -882,7 +1097,7 @@ public class TrieTableWriter extends SSTableWriter
 
         // Nodes are written when they fill a page, so nothing may have reached the file yet. The users of this take
         // 0 to mean that nothing has been appended, and drop such a writer without completing it.
-        boolean nothingAppended = first == null && currentKey == null && broken == null;
+        boolean nothingAppended = first == null && !firstKeyUnknown && currentKey == null && broken == null;
         if (nothingAppended)
         {
             // The partitions of a section become known to this writer when the walk has left them, which is after
@@ -1033,7 +1248,7 @@ public class TrieTableWriter extends SSTableWriter
                                                     serializers.live(),
                                                     serializers.deletions(),
                                                     dataWriter,
-                                                    OnDiskNodeWriter.Type.PAGE_AWARE,
+                                                    NODE_WRITER,
                                                     TrieBackedRow::shouldPreserveContentWithoutChildren);
             }
             catch (Throwable t)

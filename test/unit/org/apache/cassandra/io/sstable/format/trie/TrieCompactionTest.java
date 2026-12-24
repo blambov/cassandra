@@ -45,6 +45,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.CompactionTasks;
+import org.apache.cassandra.db.compaction.CompactionTrie;
 import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.compaction.TableOperationObserver;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -65,6 +66,7 @@ import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -102,6 +104,7 @@ public class TrieCompactionTest extends CQLTester
     {
         DatabaseDescriptor.setSelectedSSTableFormat(selectedBefore);
         CassandraRelevantProperties.ALLOW_TRIE_COMPACTION.setBoolean(true);
+        CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(true);
     }
 
     private static final String COLUMNS = "(pk int, ck int, s int static, v text, w int, m map<int, text>, PRIMARY KEY (pk, ck))";
@@ -702,6 +705,179 @@ public class TrieCompactionTest extends CQLTester
         result.assertCompactedByTries(true);
         assertRowsEqual(rows, result.rows);
         assertNotEquals(inputs, liveSSTables());
+    }
+
+    /// The number of times that the compactions so far have copied something as it is stored: with whole
+    /// partitions in it, and as a part of a partition.
+    private static long[] copied()
+    {
+        return new long[]{ CompactionTrie.STORED_TAKEN_WITH_PARTITIONS.get(), CompactionTrie.STORED_TAKEN_IN_PARTITIONS.get() };
+    }
+
+    /// Compacts all sstables of the table three times from the same state: with tries that copy what they can in
+    /// the form that it is stored in, with tries that walk everything, and with iterators. The three must make the
+    /// same of them. Returns the result of the first, the number of times that it copied whole partitions and parts
+    /// of partitions, and the result of the last.
+    private Object[] compactCopying() throws Throwable
+    {
+        for (SSTableReader sstable : liveSSTables())
+            assertFalse(sstable.mayHaveTombstones());
+        snapshotInputs();
+        Object[][] rowsBefore = allRows();
+
+        long[] before = copied();
+        CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(true);
+        Result copying = compact(true, sstable -> true, true);
+        long[] after = copied();
+        copying.assertCompactedByTries(true);
+        assertRowsEqual(rowsBefore, copying.rows);
+        // what is copied can be copied again
+        List<SSTableReader> results = liveSSTables();
+        if (results.size() == 1)
+        {
+            Result again = compact(true, sstable -> true, true);
+            assertEquals(copying.contents, again.contents);
+            assertRowsEqual(rowsBefore, again.rows);
+        }
+
+        restoreInputs();
+        long[] beforeWalking = copied();
+        CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(false);
+        Result walking = compact(true, sstable -> true, true);
+        walking.assertCompactedByTries(true);
+        assertArrayEquals(beforeWalking, copied());
+
+        restoreInputs();
+        Result fromIterators = compact(false, sstable -> true, true);
+        fromIterators.assertCompactedByTries(false);
+
+        assertEquals(fromIterators.contents, walking.contents);
+        assertEquals(fromIterators.statistics, walking.statistics);
+        assertEquals(fromIterators.contents, copying.contents);
+        assertRowsEqual(rowsBefore, fromIterators.rows);
+        return new Object[]{ copying, new long[]{ after[0] - before[0], after[1] - before[1] }, fromIterators };
+    }
+
+    /// Sstables without deletions or expiring data whose partitions have many rows: a compaction copies the runs of
+    /// rows that only one of them has as they are stored, whether they are a part of a partition that the others
+    /// also have rows of, where what is copied was written against another context than the result gives, or a
+    /// partition that no other sstable has, which is longer than what is stored in one piece.
+    @Test
+    public void testCopiedPartsOfPartitions() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie'");
+        disableCompaction();
+        for (int sstable = 0; sstable < 4; ++sstable)
+        {
+            long timestamp = 10_000L * (sstable + 1);
+            // partitions that all sstables have a run of rows of, one after the other
+            for (int pk = 0; pk < 6; ++pk)
+                for (int ck = sstable * 400; ck < sstable * 400 + 400; ++ck)
+                    execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, ck, "v" + ck, ck, timestamp + ck % 7);
+            // a partition that only this one has
+            for (int ck = 0; ck < 2500; ++ck)
+                execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", 100 + sstable, ck, "only" + ck, ck, timestamp + ck % 3);
+            // a partition whose rows they all have, in versions of which the last is to be left
+            for (int ck = 0; ck < 100; ++ck)
+                execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", 200, ck, "version" + sstable, sstable, timestamp);
+            // rows with a column each, and a static row
+            for (int ck = 0; ck < 50; ++ck)
+                execute("UPDATE %s USING TIMESTAMP ? SET w = ? WHERE pk = ? AND ck = ?", timestamp, ck, 300, sstable * 50 + ck);
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?) USING TIMESTAMP ?", 300 + sstable, sstable, timestamp);
+            flush();
+        }
+        assertEquals(4, liveSSTables().size());
+
+        Object[] results = compactCopying();
+        Result copying = (Result) results[0];
+        long[] copied = (long[]) results[1];
+        Result fromIterators = (Result) results[2];
+        assertEquals(1, copying.contents.size());
+        // The table has a bloom filter, for which the partitions are walked.
+        assertEquals(0, copied[0]);
+        assertThat(copied[1]).isGreaterThan(100);
+        // The keys are collected, and the times of what is copied are within the ones of its sstable.
+        assertEquals(fromIterators.statistics, copying.statistics);
+        assertThat(execute("SELECT v, writetime(v) FROM %s WHERE pk = 200 AND ck = 7").one().getString("v")).isEqualTo("version3");
+        assertThat(execute("SELECT count(*) FROM %s WHERE pk = 102 AND ck >= 1000 AND ck < 2000").one().getLong("count")).isEqualTo(1000);
+    }
+
+    /// Without a bloom filter nothing needs the keys of the partitions, and what only one sstable has is copied
+    /// with whole partitions in it. The first and the last key of the result are then read from what was written,
+    /// and its statistics are bounds and estimates made from the ones of the sstables.
+    @Test
+    public void testCopiedPartitions() throws Throwable
+    {
+        testCopiedPartitions("");
+    }
+
+    /// As above, with the result divided among sstables at the boundaries of the shards of the compaction strategy:
+    /// nothing that one of them falls into is copied.
+    @Test
+    public void testCopiedPartitionsSplitByShards() throws Throwable
+    {
+        testCopiedPartitions(" AND compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '4', " +
+                             "'min_sstable_size': '0B', 'sstable_growth': '0', 'parallelize_output_shards': 'false'}");
+    }
+
+    private void testCopiedPartitions(String options) throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie' AND bloom_filter_fp_chance = 1" + options);
+        disableCompaction();
+        ColumnFamilyStore cfs = cfs();
+        // The first two sstables have the partitions of the lower tokens between them, their keys mixed, and the
+        // other two a half of the rest each, i.e. ranges of tokens of their own.
+        int partitions = 12000;
+        List<Integer> byToken = new ArrayList<>();
+        for (int pk = 0; pk < partitions; ++pk)
+            byToken.add(pk);
+        byToken.sort(Comparator.comparing(pk -> cfs.getPartitioner().decorateKey(Int32Type.instance.decompose(pk))));
+        for (int sstable = 0; sstable < 4; ++sstable)
+        {
+            for (int i = 0; i < partitions; ++i)
+            {
+                int source = i < partitions / 2 ? i % 2 : 2 + (i - partitions / 2) / (partitions / 4);
+                if (Math.min(source, 3) != sstable)
+                    continue;
+                int pk = byToken.get(i);
+                execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, 1, "v" + pk, pk, 10_000L * (sstable + 1) + pk % 5);
+                if (pk % 10 == 0)
+                    execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?) USING TIMESTAMP ?", pk, 2, "second", 10_000L * (sstable + 1));
+            }
+            flush();
+        }
+        assertEquals(4, liveSSTables().size());
+
+        Object[] results = compactCopying();
+        Result copying = (Result) results[0];
+        long[] copied = (long[]) results[1];
+        Result fromIterators = (Result) results[2];
+        assertThat(copied[0]).isGreaterThan(100);
+
+        // The same partitions in the same sstables, which thus begin and end with the same keys.
+        assertEquals(fromIterators.contents.size(), copying.contents.size());
+        if (!options.isEmpty())
+            assertThat(copying.contents.size()).isGreaterThan(1);
+        for (int i = 0; i < copying.statistics.size(); ++i)
+        {
+            String exact = fromIterators.statistics.get(i);
+            String estimated = copying.statistics.get(i);
+            assertEquals(exact.substring(exact.indexOf(" partitions from ")), estimated.substring(estimated.indexOf(" partitions from ")));
+        }
+    }
+
+    /// Nothing is copied from sstables that have deletions or data that expires.
+    @Test
+    public void testNothingCopiedFromSSTablesWithDeletions() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie' AND bloom_filter_fp_chance = 1");
+        disableCompaction();
+        populate();
+        for (SSTableReader sstable : liveSSTables())
+            assertTrue(sstable.mayHaveTombstones());
+        long[] before = copied();
+        compactBothWays(sstable -> true, true);
+        assertArrayEquals(before, copied());
     }
 
     private static Collection<File> dataFiles(ColumnFamilyStore cfs)

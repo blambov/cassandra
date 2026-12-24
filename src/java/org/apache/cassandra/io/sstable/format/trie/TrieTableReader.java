@@ -50,7 +50,6 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
-import org.apache.cassandra.db.tries.OnDiskNodeWriter;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
@@ -114,6 +113,9 @@ public class TrieTableReader extends SSTableReaderWithFilter implements Partitio
     /// The content of the data file. Null if the reader is opened without a serialization header, as offline tools
     /// can do, in which case the content cannot be read.
     private final DeletionAwareTrie<Object, TrieTombstoneMarker> trie;
+    /// The same content, as a trie that offers its branches in the form that the data file has them in (see
+    /// [#partitionTrie(Range, boolean)]).
+    private final DeletionAwareTrie<Object, TrieTombstoneMarker> trieWithStoredBranches;
 
     public TrieTableReader(Builder builder, SSTable.Owner owner)
     {
@@ -132,11 +134,21 @@ public class TrieTableReader extends SSTableReaderWithFilter implements Partitio
                                                      PartitionTriePayloads.liveDeserializer(helper, metadata().isCounter()),
                                                      PartitionTriePayloads.deletionDeserializer(),
                                                      BYTE_COMPARABLE_VERSION,
-                                                     OnDiskNodeWriter.Type.PAGE_AWARE.childOrder(Direction.FORWARD),
+                                                     TrieTableWriter.NODE_WRITER.childOrder(Direction.FORWARD),
                                                      dfile.dataLength());
+            Object storedForm = TrieFormat.storedForm(descriptor.version, header.columns());
+            this.trieWithStoredBranches = OnDiskDeletionAwareTrie.open(source,
+                                                                       PartitionTriePayloads.liveDeserializer(helper, metadata().isCounter(), storedForm),
+                                                                       PartitionTriePayloads.deletionDeserializer(),
+                                                                       BYTE_COMPARABLE_VERSION,
+                                                                       TrieTableWriter.NODE_WRITER.childOrder(Direction.FORWARD),
+                                                                       dfile.dataLength());
         }
         else
+        {
             this.trie = null;
+            this.trieWithStoredBranches = null;
+        }
         this.approximateBloomFilterMemorySize = isBloomFilterLoaded() ? filter.offHeapSize() : computeExpectedBloomFilterMemorySize();
     }
 
@@ -308,6 +320,12 @@ public class TrieTableReader extends SSTableReaderWithFilter implements Partitio
     /// right one can be the minimum to stand for no bound. Null if there can be none. Applies a moved start.
     private DeletionAwareTrie<Object, TrieTombstoneMarker> subtrie(AbstractBounds<PartitionPosition> bounds)
     {
+        return subtrie(trie(), bounds);
+    }
+
+    private DeletionAwareTrie<Object, TrieTombstoneMarker> subtrie(DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                                                                   AbstractBounds<PartitionPosition> bounds)
+    {
         PartitionPosition left = bounds.left;
         boolean inclusiveLeft = bounds.inclusiveLeft();
         if (filterFirst() && left.compareTo(getFirst()) < 0)
@@ -323,8 +341,11 @@ public class TrieTableReader extends SSTableReaderWithFilter implements Partitio
                 return null;
         }
 
-        return trie().subtrie(left.isMinimum() ? null : left.asComparableBound(inclusiveLeft),
-                              right.isMinimum() ? null : right.asComparableBound(!bounds.inclusiveRight()));
+        // All of the trie needs no view of it.
+        if (left.isMinimum() && right.isMinimum())
+            return trie;
+        return trie.subtrie(left.isMinimum() ? null : left.asComparableBound(inclusiveLeft),
+                            right.isMinimum() ? null : right.asComparableBound(!bounds.inclusiveRight()));
     }
 
     /// The partitions in the given range of tokens as a trie, for the operations that work with tries. Applies a
@@ -332,14 +353,24 @@ public class TrieTableReader extends SSTableReaderWithFilter implements Partitio
     @Override
     public DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie(Range<Token> range)
     {
+        return partitionTrie(range, false);
+    }
+
+    @Override
+    public DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie(Range<Token> range, boolean storedBranches)
+    {
+        DeletionAwareTrie<Object, TrieTombstoneMarker> source = trie();
+        if (storedBranches)
+            source = trieWithStoredBranches;
+
         if (range == null)
         {
             PartitionPosition minimum = getPartitioner().getMinimumToken().minKeyBound();
-            return subtrie(new Bounds<>(minimum, minimum));
+            return subtrie(source, new Bounds<>(minimum, minimum));
         }
 
         assert !range.isTrulyWrapAround() : "Wrapping range " + range;
-        return subtrie(Range.makeRowRange(range));
+        return subtrie(source, Range.makeRowRange(range));
     }
 
     @Override
