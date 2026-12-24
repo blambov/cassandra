@@ -16,6 +16,11 @@
 
 package org.apache.cassandra.test.microbench.instance;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
@@ -24,9 +29,13 @@ import java.util.concurrent.TimeUnit;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
@@ -59,8 +68,8 @@ import org.openjdk.jmh.annotations.Warmup;
 ///
 /// One operation is one major compaction, done by one thread ([ColumnFamilyStore#forceMajorCompaction(int)] with a
 /// parallelism of 1). An iteration is one operation; after it the table is emptied and given the sstables it had
-/// before, from hard links to a snapshot of them, so the files stay in the page cache of the operating system while
-/// the node opens them anew.
+/// before, from hard links to a snapshot of them, and the files are read once to bring them back into the page cache
+/// of the operating system, so that every compaction opens them anew and finds them there.
 @BenchmarkMode(Mode.SingleShotTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 @Warmup(iterations = 3)
@@ -106,6 +115,31 @@ public class MajorCompactionBench extends SimpleTableWriter
     @Param({"true"})
     boolean tries = true;
 
+    /// Whether each partition is written to one sstable only: the sstables then have the same number of partitions,
+    /// in the order of their numbers, in place of a share of the rows of every partition. This makes no difference
+    /// when a partition has one row.
+    @Param({"false"})
+    boolean separatePartitions = false;
+
+    /// Whether each sstable has a range of tokens of its own: the partitions are then written in the order of their
+    /// tokens, each to one sstable, as with `separatePartitions`. This is what the sstables of a level or of the
+    /// shards of a compaction strategy are to each other.
+    @Param({"false"})
+    boolean separateRanges = false;
+
+    /// The keys of the partitions in the order of their tokens, if `separateRanges` is set.
+    private long[] partitionsByToken;
+
+    /// The `bloom_filter_fp_chance` of the table, if it is to be other than the default one. With 1 the sstables
+    /// have no bloom filter.
+    @Param({"-1"})
+    double bloomFilterFpChance = -1;
+
+    /// Whether a compaction that is done with tries may copy what only one of its sources has in the form that the
+    /// source stores it in, which it does by default.
+    @Param({"true"})
+    boolean copyBranches = true;
+
     private long rows;
     private List<File> inputFiles;
     private boolean reported;
@@ -119,9 +153,27 @@ public class MajorCompactionBench extends SimpleTableWriter
         super.commonSetup();
         CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION.setBoolean(cursors);
         CassandraRelevantProperties.ALLOW_TRIE_COMPACTION.setBoolean(tries);
+        CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(copyBranches);
+        if (bloomFilterFpChance >= 0)
+            execute("ALTER TABLE " + table + " WITH bloom_filter_fp_chance = " + bloomFilterFpChance);
         DatabaseDescriptor.setCompactionThroughputMebibytesPerSec(0);
         // Emptying the table writes to the system tables every time; keep their compactions out of the measurements.
         Keyspace.system().forEach(system -> system.getColumnFamilyStores().forEach(ColumnFamilyStore::disableAutoCompaction));
+
+        if (separateRanges)
+        {
+            IPartitioner partitioner = cfs.getPartitioner();
+            Long[] keys = new Long[partitions];
+            for (int i = 0; i < partitions; ++i)
+                keys[i] = (long) i;
+            DecoratedKey[] decorated = new DecoratedKey[partitions];
+            for (int i = 0; i < partitions; ++i)
+                decorated[i] = partitioner.decorateKey(LongType.instance.decompose((long) i));
+            Arrays.sort(keys, Comparator.comparing(key -> decorated[key.intValue()]));
+            partitionsByToken = new long[partitions];
+            for (int i = 0; i < partitions; ++i)
+                partitionsByToken[i] = keys[i];
+        }
 
         int rowsPerSSTable = count / sstables;
         long step = Math.round(rowsPerSSTable * (1 - overlap));
@@ -173,7 +225,7 @@ public class MajorCompactionBench extends SimpleTableWriter
         for (long n = 0; n < toDelete; ++n)
         {
             long i = start + n * count / toDelete;
-            execute(statement, i % partitions, i);
+            execute(statement, partitionOf(i), i);
         }
     }
 
@@ -195,10 +247,18 @@ public class MajorCompactionBench extends SimpleTableWriter
         System.err.format("Components: %s%n", componentSizes());
     }
 
+    /// The partition that the row with the given number is in.
+    private long partitionOf(long i)
+    {
+        if (separateRanges)
+            return partitionsByToken[(int) (i / rowsPerPartition)];
+        return separatePartitions ? i / rowsPerPartition : i % partitions;
+    }
+
     @Override
     public Object[] writeArguments(long i)
     {
-        return new Object[] { i % partitions, i, i };
+        return new Object[] { partitionOf(i), i, i };
     }
 
     @Benchmark
@@ -209,7 +269,7 @@ public class MajorCompactionBench extends SimpleTableWriter
 
     /// Puts the sstables that the compaction started with in the place of its result.
     @TearDown(Level.Invocation)
-    public void restoreSSTables()
+    public void restoreSSTables() throws IOException
     {
         if (cfs.getLiveSSTables().size() >= sstables && sstables > 1)
             throw new IllegalStateException("Nothing was compacted: the table has " + cfs.getLiveSSTables().size() + " sstables");
@@ -236,6 +296,23 @@ public class MajorCompactionBench extends SimpleTableWriter
 
         if (cfs.getLiveSSTables().size() != sstables)
             throw new IllegalStateException("Restored " + cfs.getLiveSSTables().size() + " sstables of " + sstables);
+        readInputs();
+    }
+
+    /// Reads the files of the sstables that are to be compacted, for every compaction to find them in the page cache
+    /// of the operating system: a node drops the files of the sstables that it has compacted from that cache, and
+    /// the ones that are restored are the same files.
+    private void readInputs() throws IOException
+    {
+        byte[] buffer = new byte[1 << 20];
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+            for (Component component : sstable.components())
+                try (InputStream in = Files.newInputStream(sstable.descriptor.fileFor(component).toPath()))
+                {
+                    while (in.read(buffer) >= 0)
+                    {
+                    }
+                }
     }
 
     @Override
@@ -246,10 +323,13 @@ public class MajorCompactionBench extends SimpleTableWriter
     @Override
     String extraInfo()
     {
-        return String.format(" sstables %d%s overlap %s deleted %s cursors %s tries %s%s",
+        return String.format(" sstables %d%s overlap %s deleted %s cursors %s tries %s%s%s%s%s",
                              sstables,
                              otherFormat.isEmpty() ? "" : ", every second one " + otherFormat,
                              overlap, deleted, cursors, tries,
-                             resultFormat.isEmpty() ? "" : " into " + resultFormat);
+                             resultFormat.isEmpty() ? "" : " into " + resultFormat,
+                             separateRanges ? " separate ranges of tokens" : separatePartitions ? " separate partitions" : "",
+                             bloomFilterFpChance >= 0 ? " bloom filter fp chance " + bloomFilterFpChance : "",
+                             copyBranches ? "" : " no copying of branches");
     }
 }

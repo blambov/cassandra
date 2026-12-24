@@ -63,7 +63,12 @@ public class TrieDataFileBreakdown
     private static final int POINTERS = 2;
     private static final int BITMAPS = 3;
     private static final int RELAYS = 4;
-    private static final String[] PATH_PARTS = { "transitions", "node codes", "pointers", "bitmaps", "relays" };
+    private static final int SPANS = 5;
+    private static final String[] PATH_PARTS = { "transitions", "node codes", "pointers", "bitmaps", "relays", "spans" };
+
+    // The node that gives the span of the children of a node which were written away from it.
+    private static final int SPAN_CODE = 0xF1;
+    private static final int SPAN_BYTES = 6;
 
     // What a node with a payload holds.
     private static final int PARTITION = 0;
@@ -73,7 +78,9 @@ public class TrieDataFileBreakdown
     private static final int DELETION_MARKER = 4;
     /// A node of the live branch that has a deletion branch and no content.
     private static final int NO_CONTENT = 5;
-    private static final String[] KINDS = { "partition marker", "row marker", "complex column marker", "cell", "deletion markers", "nodes with only a deletion branch" };
+    /// A payload that only gives a context to what is below it, where a branch was copied from another sstable.
+    private static final int CONTEXT = 6;
+    private static final String[] KINDS = { "partition marker", "row marker", "complex column marker", "cell", "deletion markers", "nodes with only a deletion branch", "context of copied branch" };
 
     // What the bytes of a node with a payload are.
     private static final int CODE = 0;
@@ -211,7 +218,12 @@ public class TrieDataFileBreakdown
 
         int position = start + 1;
         int flags = buffer.get(start);
-        switch (flags & PartitionTriePayloads.KIND_MASK)
+        if ((flags & (PartitionTriePayloads.KIND_MASK | PartitionTriePayloads.STATE_MASK)) == PartitionTriePayloads.CONTEXT_ONLY)
+        {
+            kind = CONTEXT;
+            levelBelow = level;
+        }
+        else switch (flags & PartitionTriePayloads.KIND_MASK)
         {
             case PartitionTriePayloads.KIND_PARTITION:
                 kind = PARTITION;
@@ -332,6 +344,15 @@ public class TrieDataFileBreakdown
                         push(start - delta, level);
                 }
             }
+            else if (code == SPAN_CODE)
+            {
+                // Span, 11110001: the distance to the start of the span of the children, before the node that
+                // lists them.
+                int start = position - 1 - SPAN_BYTES;
+                cover(start, position);
+                paths[level][SPANS] += 1 + SPAN_BYTES;
+                push(start, level);
+            }
             else if (type == 30)
             {
                 // Generic content, 11110dap: descent-side content and what is in the ascent-side slot, each before
@@ -410,6 +431,7 @@ public class TrieDataFileBreakdown
         total += line(out, LEVELS[CELL_PATH], PATH_PARTS, paths[CELL_PATH], rows);
         total += line(out, KINDS[CELL], CONTENT_PARTS, contents[CELL], rows);
         total += line(out, KINDS[NO_CONTENT], CONTENT_PARTS, contents[NO_CONTENT], rows);
+        total += line(out, KINDS[CONTEXT], CONTENT_PARTS, contents[CONTEXT], rows);
         total += line(out, LEVELS[DELETION], PATH_PARTS, paths[DELETION], rows);
         total += line(out, KINDS[DELETION_MARKER], CONTENT_PARTS, contents[DELETION_MARKER], rows);
         if (nonZeroPadding > 0)
