@@ -63,10 +63,18 @@ of the trie format as rows too, through iterators, instead of merging their trie
 time and spread evenly among them, so that the compaction has deletions to apply to the data of other sstables: of
 single-row partitions these are partitions that one sstable has a row of and the next one a deletion, and wider
 partitions get a deletion branch in every sstable but the first. `otherFormat=F` writes every second sstable in the
-format `F`, and `resultFormat=F` makes the compaction write `F`, i.e. convert what it compacts. An
-iteration is one compaction. After it the table is emptied and given the sstables it had, from
-hard links to a snapshot, so they stay in the page cache of the operating system. A trial prints the sizes of what it
-compacts and of the result.
+format `F`, and `resultFormat=F` makes the compaction write `F`, i.e. convert what it compacts. With
+`separatePartitions=true` every partition is written to one sstable only, so that the sstables have different
+partitions of `rowsPerPartition` rows each in place of a run of the rows of every partition (this changes nothing
+for single-row partitions), and with `separateRanges=true` the partitions are also written in the order of their
+tokens, so that every sstable has a range of tokens of its own, as the sstables of a level or of the shards of a
+compaction strategy do. `bloomFilterFpChance=1` gives the table no bloom filter, and `copyBranches=false` stops
+a compaction that is done with tries from copying what only one of its sources has as that source stores it, which
+it does by default. An iteration is one compaction. After it the table is emptied and given the sstables it had,
+from hard links to a snapshot, and their files are read once: a node drops the files of the sstables that it has
+compacted from the page cache of the operating system, and these are the same files, so without this every
+compaction would read its sources from the disk. (The entries before 2026-12-24 were measured without it.) A trial
+prints the sizes of what it compacts and of the result, and the data file breakdown of a result of the trie format.
 
 Besides the JMH results, every trial prints to its standard error the time the writes took (`... done in`), the size of
 the memtable, the time of the flush (`Flushed in`), the number and total size of the sstables, and the size of each of
@@ -136,6 +144,34 @@ ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p cou
 ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p sstableFormat=trie -p otherFormat=bti -p tries=true,false -jvmArgsAppend '$TRIAL_JVM'"
 ```
 
+What copying does, in the shapes of sstables with different rows, with the data files mapped, which takes about an
+hour in all (`separateRanges` is run on its own for the partitions of 1,000 rows, where it makes
+`separatePartitions` mean nothing):
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1 -p bloomFilterFpChance=-1,1 -p separateRanges=false,true -p copyBranches=true,false -p sstableFormat=trie -wi 3 -i 5 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1000 -p separatePartitions=false,true -p copyBranches=true,false -p sstableFormat=trie -wi 3 -i 5 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1000 -p separateRanges=true -p copyBranches=true,false -p sstableFormat=trie -wi 3 -i 5 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1 -p bloomFilterFpChance=-1,1 -p separateRanges=false,true -p sstableFormat=bti -wi 3 -i 5 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1000 -p separatePartitions=false,true -p sstableFormat=bti -wi 3 -i 5 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
+```
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1000 -p separateRanges=true -p sstableFormat=bti -wi 3 -i 5 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
+```
+
 What the options are for:
 
 - `-jvmArgsAppend` gives its options to the JVM of each trial. The `microbench` target runs with a heap of 1 GB, which
@@ -163,6 +199,144 @@ compared closer than about 20%. To see what a change does, measure the code befo
 trials, and compare entries by their ratios to `bti`, which come from the same run, rather than by their times.
 
 ## Results
+
+### 2026-12-24: compaction that copies what one source has, and a bloom filter of tokens
+
+The format as of "Copy whole partitions in compactions of trie sstables that have a filter". What changed since the
+entry below:
+
+- A writer of on-disk tries can take a branch of a stored trie as the bytes that it is, in place of walking it: a
+  branch that was written as one piece of a page, or the children of a node that were laid out away from it, whose
+  span the writer of trie sstables now records in a node of 7 bytes ("Let the writers of on-disk tries copy what a
+  cursor has in stored form", and "Copying stored branches" in `OnDiskTrie.md`).
+- A compaction of trie sstables takes in this way what only one of its sources has, from the sources that have no
+  tombstones and nothing that expires: parts of partitions, and whole partitions where no switch to another result
+  sstable can fall among them ("Copy what only one source has in compactions of trie sstables"). What is copied
+  was encoded against the payloads that its source had above it; where the result has others there, a payload
+  that only gives that context is put above the copy.
+- The bloom filter of a trie sstable is one of the tokens of its partitions and no longer of their keys, where the
+  tokens are longs, so that the tokens of the partitions that are copied whole can be read from the paths that lead
+  to them ("Make the bloom filter of trie sstables one of tokens"). Its bits for a token are all in one block of
+  512 bits, and it is sized for 0.6 times the chance of a false positive that the table asks for, to make up for
+  what the blocks cost (`TokenFilter`).
+- The benchmark reads its inputs back into the page cache before every compaction (see "What is measured"). The
+  entries below were measured with sources that were read from the disk, and their times of all formats are higher
+  for it.
+
+Setup as in the entries below, with JMH called directly and `-wi 3 -i 5`. The data files are memory-mapped
+(`disk_access_mode: mmap`) unless said otherwise. All times are ms per compaction of four sstables of 1,000,000 rows
+each into one.
+
+#### Compaction of sstables with different rows
+
+"Walking" is the same code with `copyBranches=false`, measured before the filter was changed (with the filter of
+tokens the first line was 9003 ± 2108). The lines without a filter have `bloomFilterFpChance=1`.
+
+| partitions × rows | each sstable has | filter | trie, copying | trie, walking | bti, cursors | bti / trie, copying |
+|---|---|---|---|---|---|---|
+| 4,000,000 × 1 | partitions of all tokens | yes | 2109 ± 527 | 10291 ± 405 | 7668 ± 2211 | 3.6 |
+| 4,000,000 × 1 | partitions of all tokens | no | 1725 ± 317 | 9444 ± 433 | 7033 ± 5518 | 4.1 |
+| 4,000,000 × 1 | a range of tokens (`separateRanges`) | yes | 863 ± 83 | 9247 ± 1897 | 6625 ± 630 | 7.7 |
+| 4,000,000 × 1 | a range of tokens | no | 323 ± 81 | 9587 ± 287 | | |
+| 4,000 × 1,000 | a run of the rows of every partition | yes | 421 ± 12 | 4723 ± 391 | 3138 ± 1269 | 7.5 |
+| 4,000 × 1,000 | partitions of all tokens (`separatePartitions`) | yes | 200 ± 48 | 5378 ± 205 | 3264 ± 576 | 16 |
+| 4,000 × 1,000 | a range of tokens | yes | 130 ± 16 | 5682 ± 2896 | 2705 ± 393 | 21 |
+
+The third line is a trial of eight iterations (820 to 954). Another trial of it had three iterations of 0.9 s
+followed by two of 1.8 and 2.0 s (1317 ± 2105), and the first line had such trials too while the filter was being
+changed (2030 to 5020 in one). What makes an iteration take twice as long was not found; the log of the compiler
+shows nothing deoptimized during the measured iterations of the trial of eight.
+
+With the filter of keys that the format had before, the partitions of the first and the third line were walked to
+their keys and only what is below a key was copied: 7261 ± 5425 and 5091 ± 803.
+
+Without mapping the data files (`mmap_index_only`, the default of the tests), where the cursors of a trie read through
+the chunk cache and the compaction of `bti` reads its sources without it:
+
+| partitions × rows | each sstable has | filter | trie, copying | bti, cursors | bti / trie |
+|---|---|---|---|---|---|
+| 4,000,000 × 1 | partitions of all tokens | yes | 3843 ± 5090 (2551 to 5546) | 7079 ± 1294 | 1.8 |
+| 4,000,000 × 1 | partitions of all tokens | no | 1812 ± 252 | 6600 ± 1767 | 3.6 |
+| 4,000,000 × 1 | a range of tokens | yes | 1558 ± 286 | 6923 ± 1458 | 4.4 |
+| 4,000 × 1,000 | a run of the rows of every partition | yes | 611 ± 88 | 3253 ± 705 | 5.3 |
+| 4,000 × 1,000 | partitions of all tokens | yes | 249 ± 38 | 3045 ± 885 | 12 |
+| 4,000 × 1,000 | a range of tokens | yes | 236 ± 17 | 3338 ± 1455 | 14 |
+
+(The last three lines and the second were measured before the filter was changed.)
+
+#### Compaction of sstables with the same rows
+
+Nothing is copied here: every position has all four sources.
+
+| partitions × rows of the table | trie | bti, cursors | bti / trie |
+|---|---|---|---|
+| 1,000,000 × 1 | 5781 ± 822 | 3691 ± 1462 | 0.64 |
+| 4,000 × 250 | 2298 ± 735 | 1528 ± 226 | 0.66 |
+
+#### The size of what is written
+
+The results of the trials above, in bytes, copying and walking: 268,430,106 for both (single-row partitions of all
+tokens), 268,909,338 and 268,454,682 (ranges of tokens), 105,720,054 and 104,357,602 (runs of rows), 88,430,830 and
+88,427,519 (partitions of 1,000 rows of all tokens), 88,294,534 and 88,229,090 (ranges of tokens). A copy is thus at
+most 1.3% larger than what a walk writes. The span nodes take 0.014 to 0.028 bytes per row, and the payloads that give
+a context to what is copied 0.088 bytes per row where runs of rows are copied into partitions that other sstables
+also have rows of.
+
+#### The filter
+
+The share of 4,000,000 tokens that a filter of 4,000,000 others passes, and what it takes, next to a bloom filter of
+the other formats for the same chance:
+
+| chance asked for | passed | bits per partition | of the other formats | hashes | of the other formats |
+|---|---|---|---|---|---|
+| 0.1 | 0.058 | 6 | 5 | 4 | 3 |
+| 0.01 | 0.0065 | 11 | 10 | 6 | 5 |
+| 0.001 | 0.0009 | 16 | 15 | 8 | 7 |
+
+The filter component of the 4,000,000 single-row partitions is 5,536,672 bytes, where the filter of keys was
+5,112,032.
+
+#### Where the time goes
+
+From CPU and wall-clock profiles of the compaction thread (async-profiler, 1 ms):
+
+- Ranges of tokens of partitions of 1,000 rows, 130 ms: reading 88 MB from the mapped sources, their checksum, the
+  writes and the sync of the file. Nothing in it is per partition or per row.
+- Ranges of tokens of single-row partitions with a filter, 863 ms: about 320 ms of the same for 268 MB (the line
+  without a filter), and the rest for the tokens: the walk of the paths of what is copied down to the end of the
+  token, the filter and the estimator of the number of keys, about 135 ns per partition in all. Adding a token to a
+  bloom filter of the other formats' kind took 175 ns here, of 1.1 s for the whole compaction: every bit is a place
+  in memory that is not in the cache, because the copying moves all the data through it between two additions. With
+  the bits of a token in one block it took 120 ns, and with the blocks of 256 tokens read before any is written
+  about 30 ns.
+- Single-row partitions of all tokens, 1.7 s without a filter: the tokens of the four sstables interleave, so every
+  partition is a piece of its own of about 50 bytes, and takes 0.35 µs: 40% of it for the writer to complete and
+  lay out the nodes above the pieces, 28% to take a piece (the scan that finds where it begins, and the copy), 21%
+  to skip it in the merge and in the cursor of its source.
+- Runs of rows, 421 ms: a run is 250 consecutive clusterings, and the rows hang off nodes of 256 consecutive ones, so
+  three quarters of the rows are below a node that two sstables have rows of, and are copied one row at a time, at
+  83 ns per row. Runs that do not end in the middle of such a node at every boundary would have less of this.
+- With the filter of keys (5.3 s in the profiled trial of the first line): 20% to put the keys together, hash them
+  and add them to the filter and to the estimator of keys, and most of the rest to walk and write the paths of all
+  partitions.
+
+#### Observations
+
+- Where whole partitions or ranges of tokens are copied, a compaction takes what moving the bytes takes: 16 to 21
+  times less than the compaction of `bti` with cursors for partitions of 1,000 rows, and 7.7 times less for
+  single-row partitions in ranges of tokens, where giving the filter and the estimator the tokens is now most of the
+  time (without a filter it is 20 times less than `bti` takes with one).
+- Where the sstables have single-row partitions of all tokens there is a piece to copy for every partition, and the
+  compaction takes 3.6 to 4.1 times less than that of `bti`; where they have runs of rows that end in the middle of
+  the nodes of the trie, 7.5 times less.
+- Where they have the same rows nothing is copied, and the compaction takes 1.5 times as long as that of `bti`, as
+  before.
+- Without mapping the data file the same compactions take up to 1.8 times as long: the cursors read every page
+  through the chunk cache.
+- Not done: sources with tombstones or data that expires are walked whole; a run of children of one node that come
+  from one source is copied child by child; what is copied is not counted in the numbers of rows and partitions
+  that a compaction reports, and its rows and cells in the statistics of the result are estimates (the times are
+  bounds, and the partitions are counted where the filter is one of tokens).
 
 ### 2026-12-23: payloads encoded against the payloads above them
 
