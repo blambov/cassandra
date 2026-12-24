@@ -553,6 +553,73 @@ public class OnDiskStoredBranchTest
         assertTrue("Taken as stored: " + stored, stored > 1000);
     }
 
+    /// The paths of a given length below a position of a cursor are the ones that a walk finds there, whatever the
+    /// position, with or without deletion branches in the trie, and the cursor is left where it was.
+    @Test
+    public void testPathsBelow() throws TrieSpaceExhaustedException
+    {
+        long checked = 0;
+        for (int i = 0; i < ITERATIONS; ++i)
+        {
+            Random rand = new Random(5000 + i);
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand);
+            if (rand.nextBoolean())
+            {
+                var mutator = trie.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+                ByteComparable branch = ByteComparable.preencoded(VERSION, new byte[]{ 1, 0 });
+                mutator.apply(DeletionAwareTrie.deletionBranch(ByteComparable.cut(branch, 1),
+                                                               VERSION,
+                                                               RangeTrie.branch(ByteComparable.skipFirst(branch, 1), VERSION, new DeletionMarker(branch, 5, 5))));
+            }
+            int page = PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)];
+            OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, FORMAT);
+
+            // The paths of all positions of the trie, in the order of a walk.
+            List<byte[]> paths = new ArrayList<>();
+            byte[] path = new byte[128];
+            try (DeletionAwareCursor<LivePoint, DeletionMarker> cursor = source.cursor(Direction.FORWARD))
+            {
+                for (long position = cursor.encodedPosition(); !Cursor.isExhausted(position); position = cursor.advance())
+                {
+                    int depth = Cursor.depth(position);
+                    if (depth > 0)
+                        path[depth - 1] = (byte) Cursor.incomingTransition(position);
+                    paths.add(Arrays.copyOf(path, depth));
+                }
+            }
+
+            byte[] below = new byte[128];
+            List<byte[]> found = new ArrayList<>();
+            try (DeletionAwareCursor<LivePoint, DeletionMarker> cursor = source.cursor(Direction.FORWARD))
+            {
+                OnDiskCursor<?> stored = (OnDiskCursor<?>) cursor;
+                int index = 0;
+                for (long position = cursor.encodedPosition(); !Cursor.isExhausted(position); position = cursor.advance(), ++index)
+                {
+                    if (rand.nextInt(4) != 0)
+                        continue;
+                    byte[] at = paths.get(index);
+                    int levels = rand.nextInt(5);
+                    List<byte[]> expected = new ArrayList<>();
+                    for (byte[] other : paths)
+                        if (other.length == at.length + levels && Arrays.equals(Arrays.copyOf(other, at.length), at))
+                            expected.add(other);
+
+                    System.arraycopy(at, 0, below, 0, at.length);
+                    found.clear();
+                    stored.forEachPathBelow(levels, below, at.length, (bytes, length) -> found.add(Arrays.copyOf(bytes, length)));
+                    assertEquals("Paths " + levels + " below " + Arrays.toString(at), expected.size(), found.size());
+                    for (int p = 0; p < expected.size(); ++p)
+                        assertTrue("Paths " + levels + " below " + Arrays.toString(at), Arrays.equals(expected.get(p), found.get(p)));
+                    assertEquals(position, cursor.encodedPosition());
+                    checked += found.size();
+                }
+                assertEquals(paths.size(), index);
+            }
+        }
+        assertTrue("Paths found: " + checked, checked > 10000);
+    }
+
     /// Nothing is taken from a trie that is stored in another form, or by a writer that says none; a writer that
     /// does not record spans takes pieces only, and one whose nodes list their children in another order nothing.
     @Test

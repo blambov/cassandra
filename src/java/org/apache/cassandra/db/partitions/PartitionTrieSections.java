@@ -27,6 +27,7 @@ import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.BasicDeletionAwareTrie;
 import org.apache.cassandra.db.tries.BasicTrieSections;
+import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -95,6 +96,14 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
         {
             return true;
         }
+
+        /// Called when the consumer has taken partitions in the form that they are stored in, namely all that
+        /// have a key that begins with the first `length` bytes of `keyPrefix` (which must not be changed or
+        /// kept). `stored` is the cursor that has them below its position: it must not be moved, and can give
+        /// more of their keys (see [OnDiskCursor#forEachPathBelow]).
+        default void partitionsTaken(byte[] keyPrefix, int length, OnDiskCursor<?> stored)
+        {
+        }
     }
 
     private final IPartitioner partitioner;
@@ -106,6 +115,8 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     private boolean precedingHaveData;
     /// Whether anything of the section that is being walked was taken in the form that it is stored in.
     private boolean storedTaken;
+    /// What ends the section that is being walked.
+    private SectionEnd sectionEnd;
 
     /// @param trie the partitions
     /// @param columns the columns by whose positions the trie numbers its columns
@@ -188,6 +199,7 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     {
         precedingHaveData = false;
         storedTaken = false;
+        sectionEnd = end;
         return next(new BasicTrieSections.SectionEnd<Object>()
         {
             @Override
@@ -294,7 +306,7 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     }
 
     @Override
-    protected final void onStoredTaken(boolean insideBranch, byte[] path, int length)
+    protected final void onStoredTaken(boolean insideBranch, byte[] path, int length, OnDiskCursor<?> stored)
     {
         storedTaken = true;
         // Only what has a meaning on its own is stored.
@@ -304,6 +316,7 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
         {
             endCurrent();
             precedingHaveData = true;
+            sectionEnd.partitionsTaken(path, length, stored);
         }
         storedTaken(insideBranch, path, length);
     }

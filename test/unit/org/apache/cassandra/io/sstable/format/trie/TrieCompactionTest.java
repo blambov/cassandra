@@ -844,10 +844,10 @@ public class TrieCompactionTest extends CQLTester
         long[] copied = (long[]) results[1];
         Result fromIterators = (Result) results[2];
         assertEquals(1, copying.contents.size());
-        // The table has a bloom filter, for which the partitions are walked.
-        assertEquals(0, copied[0]);
+        // Some of the partitions that only one sstable has are copied whole, the others in parts.
+        assertThat(copied[0]).isBetween(1L, 8L);
         assertThat(copied[1]).isGreaterThan(100);
-        // The keys are collected, and the times of what is copied are within the ones of its sstable.
+        // The partitions are counted, and the times of what is copied are within the ones of its sstable.
         assertEquals(fromIterators.statistics, copying.statistics);
         assertThat(execute("SELECT v, writetime(v) FROM %s WHERE pk = 200 AND ck = 7").one().getString("v")).isEqualTo("version3");
         assertThat(execute("SELECT count(*) FROM %s WHERE pk = 102 AND ck >= 1000 AND ck < 2000").one().getLong("count")).isEqualTo(1000);
@@ -862,12 +862,27 @@ public class TrieCompactionTest extends CQLTester
         testCopiedPartitions(" AND bloom_filter_fp_chance = 1");
     }
 
+    /// With a bloom filter, which this format makes of the tokens of the partitions, the same is copied, and the
+    /// filter is given the tokens that lead to what is copied: it has every partition of the result, whose
+    /// partitions are counted by them.
+    @Test
+    public void testCopiedPartitionsWithFilter() throws Throwable
+    {
+        testCopiedPartitions("");
+    }
+
     /// As above, with the result divided among sstables at the boundaries of the shards of the compaction strategy:
     /// nothing that one of them falls into is copied.
     @Test
     public void testCopiedPartitionsSplitByShards() throws Throwable
     {
         testCopiedPartitions(" AND bloom_filter_fp_chance = 1" + SHARDED);
+    }
+
+    @Test
+    public void testCopiedPartitionsWithFilterSplitByShards() throws Throwable
+    {
+        testCopiedPartitions(SHARDED);
     }
 
     private static final String SHARDED = " AND compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '4', " +

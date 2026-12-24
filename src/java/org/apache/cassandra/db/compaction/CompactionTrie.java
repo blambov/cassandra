@@ -93,8 +93,8 @@ import org.apache.cassandra.utils.Throwables;
 /// no tombstones and nothing that expires, so that nothing of them can be purged or changed by the purge, and that
 /// number their columns as the result does ([#canCopyBranches]). What is copied can be a part of a partition, e.g. a
 /// run of rows that the other sources have nothing among, or any number of whole partitions; the latter only if the
-/// writer has no use for their keys, i.e. if the table has no bloom filter, and if no writer switch can fall among
-/// them.
+/// writer has no use for their keys, and if no writer switch can fall among them. A writer of trie sstables needs
+/// their keys for a bloom filter of keys, and not for the one of tokens that it makes where the tokens are longs.
 ///
 /// What is copied is not walked: it is not counted among the rows and partitions that the compaction reports, and
 /// its statistics in the result are made from the ones of its sstable (see

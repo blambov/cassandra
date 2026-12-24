@@ -145,8 +145,9 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
 
     /// Called when the consumer has taken what is below the current position of the walk in the form that it is
     /// stored in, in place of walking it. The path of the position is the first `length` bytes of `path`, which
-    /// must not be changed or kept.
-    protected void onStoredTaken(boolean insideBranch, byte[] path, int length)
+    /// must not be changed or kept, and `stored` is the cursor that has what was taken below its position, which
+    /// must not be moved.
+    protected void onStoredTaken(boolean insideBranch, byte[] path, int length, OnDiskCursor<?> stored)
     {
     }
 
@@ -305,6 +306,8 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
         /// How much of the path to the first branch has been descended; `startDepth` once the source is followed.
         private int descended;
         private long sectionPosition;
+        /// What [#storedBranch] gave at the current position, if it gave something.
+        private OnDiskCursor<?> offeredStored;
         boolean taken;
         boolean done;
 
@@ -385,14 +388,16 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
             // What is not inside a branch has the roots of branches, which the section may have to end before.
             if (!insideBranch && end.canEndUnder(path, Cursor.depth(position)))
                 return null;
-            return source.storedBranch();
+            return offeredStored = source.storedBranch();
         }
 
         @Override
         public long skipBranch()
         {
-            assert followingSource() && !done;
-            onStoredTaken(branchDepth >= 0, path, Cursor.depth(position));
+            // The consumer skips what it was given by storedBranch at this position.
+            assert followingSource() && !done && offeredStored != null;
+            onStoredTaken(branchDepth >= 0, path, Cursor.depth(position), offeredStored);
+            offeredStored = null;
             sectionPosition = movedInSection(source.skipBranch(), end);
             done = Cursor.isExhausted(sectionPosition);
             return sectionPosition;

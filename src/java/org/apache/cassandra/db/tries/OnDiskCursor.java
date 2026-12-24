@@ -728,6 +728,65 @@ public class OnDiskCursor<T> implements Cursor<T>
         return contextOffset(contextBelowPosition());
     }
 
+    /// Receives the paths that [#forEachPathBelow] finds.
+    public interface PathReceiver
+    {
+        /// @param path   the bytes of the path, which must not be changed or kept
+        /// @param length the length of the path
+        void accept(byte[] path, int length);
+    }
+
+    /// A cursor over what is below the position that [#forEachPathBelow] was last called at, kept between the calls
+    /// because they are made for every branch that is taken, which can be as little as one key.
+    private OnDiskCursor<T> pathWalker;
+
+    /// Gives the receiver, in the order of a forward walk, every path of `levels` transitions that the trie has
+    /// below the current position. A path is given as the bytes of `path` up to `offset + levels`, of which the
+    /// first `offset` are left as they are: the caller can have the path of the current position there. What is
+    /// below these paths is not walked.
+    ///
+    /// This is for the consumers of a stored branch (see [#storedBranch]) that need to know the beginnings of the
+    /// keys in it, which they do not see when they take the branch as it is stored. The cursor does not move.
+    public void forEachPathBelow(int levels, byte[] path, int offset, PathReceiver receiver)
+    {
+        if (levels <= 0)
+        {
+            receiver.accept(path, offset);
+            return;
+        }
+
+        OnDiskCursor<T> walker = pathWalker;
+        if (walker == null)
+            walker = pathWalker = new OnDiskCursor<>(this, Direction.FORWARD);
+        else
+            walker.restartAsTailOf(this);
+
+        long position = walker.advance();
+        while (!Cursor.isExhausted(position))
+        {
+            int depth = Cursor.depth(position);
+            path[offset + depth - 1] = (byte) Cursor.incomingTransition(position);
+            if (depth < levels)
+                position = walker.advance();
+            else
+            {
+                receiver.accept(path, offset + levels);
+                position = walker.skipBranch();
+            }
+        }
+    }
+
+    /// Moves this cursor, which was made as a forward tail of a cursor over the same trie, to where `source` is
+    /// now, as a new tail of it would be.
+    private void restartAsTailOf(OnDiskCursor<T> source)
+    {
+        stackLength = 0;
+        contextTop = 0;
+        if (contexts != null)
+            setBaseContext(source.contexts, source.contextOffset(source.contextAbovePosition()));
+        descendInto(Cursor.rootPosition(Direction.FORWARD), source.currentFullNodePostCodePos, source.currentFullNodeCode);
+    }
+
     /// The position of the alternate branch the current node carries in its ascent-side content slot, or [#NO_CHILD]
     /// if it has none. Only meaningful when [#contentStyle] is `ALTERNATE_BRANCH`.
     long alternateBranch()
@@ -1086,6 +1145,12 @@ public class OnDiskCursor<T> implements Cursor<T>
             toRelease = copyRebufferer;
             copyRebufferer = null;
             toRelease.closeReader();
+        }
+        if (pathWalker != null)
+        {
+            OnDiskCursor<T> walker = pathWalker;
+            pathWalker = null;
+            walker.close();
         }
     }
 

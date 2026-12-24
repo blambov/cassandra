@@ -62,6 +62,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskNodeWriter;
@@ -350,8 +351,9 @@ public class TrieTableWriter extends SSTableWriter
     }
 
     /// Gives the key of a partition to the filter and to the estimator of the number of keys. Where the filter is
-    /// one of tokens, both are given the token: a writer may know no more than that of a partition, and the
-    /// estimator must be given the same for a partition by every sstable that has it.
+    /// one of tokens, both are given the token, which is all that is known of the partitions that are taken in the
+    /// form that they are stored in ([#addStoredToken]), and the estimator must be given the same for a partition
+    /// by every sstable that has it.
     private void addKey(DecoratedKey key)
     {
         if (filterWriter.tokens != null)
@@ -923,6 +925,12 @@ public class TrieTableWriter extends SSTableWriter
     /// the content. The clusterings are not collected, and the sstable is recorded as covering all of them.
     ///
     /// The markers that are left with nothing below them are not written (see [PartitionTrieSections]).
+    ///
+    /// What the sections present in the form that it is stored in is taken in that form (see
+    /// [OnDiskDeletionAwareTrieWriter]), and does not pass through the collectors: see [#collectStored] for what
+    /// the statistics are given in its place. Whole partitions are only taken if the sstable has no filter of
+    /// their keys to make: none at all, or one of their tokens ([TokenFilter]), which are read from the paths of
+    /// what is taken.
     @Override
     public void append(PartitionTrieSections partitions, PartitionTrieSections.SectionEnd end)
     {
@@ -949,9 +957,36 @@ public class TrieTableWriter extends SSTableWriter
         double rowsPerByte = storedSourcesSize > 0 ? (double) storedSourcesRows / storedSourcesSize : 0;
         double cellsPerByte = storedSourcesSize > 0 ? (double) storedSourcesCells / storedSourcesSize : 0;
 
-        // A filter is made of the keys of all partitions, which the ones that are taken whole do not give.
-        boolean needsKeys = filterWriter.bf != FilterFactory.AlwaysPresent;
-        PartitionTrieSections.SectionEnd sectionEnd = !needsKeys ? end : end::endsBefore;
+        // A filter of keys is made of the keys of all partitions, which the ones that are taken whole do not give.
+        // One of tokens is given theirs from the paths of what is taken.
+        PartitionTrieSections.SectionEnd sectionEnd;
+        if (filterWriter.bf == FilterFactory.AlwaysPresent)
+            sectionEnd = end;
+        else if (filterWriter.tokens == null)
+            sectionEnd = end::endsBefore;
+        else
+            sectionEnd = new PartitionTrieSections.SectionEnd()
+            {
+                @Override
+                public boolean endsBefore(DecoratedKey key)
+                {
+                    return end.endsBefore(key);
+                }
+
+                @Override
+                public boolean needsPartitionsUnder(byte[] keyPrefix, int length)
+                {
+                    return end.needsPartitionsUnder(keyPrefix, length);
+                }
+
+                @Override
+                public void partitionsTaken(byte[] keyPrefix, int length, OnDiskCursor<?> stored)
+                {
+                    end.partitionsTaken(keyPrefix, length, stored);
+                    addTokensOfStored(keyPrefix, length, stored);
+                }
+            };
+        storedTokens = 0;
 
         sectionsBeingWritten = partitions;
         ContentCollector collector;
@@ -967,7 +1002,7 @@ public class TrieTableWriter extends SSTableWriter
                                                 PartitionTrieSections::shouldPreserveLiveWithoutChildren,
                                                 PartitionTrieSections::shouldPreserveDeletionWithoutChildren);
             if (partitions.sectionHasStored())
-                collectStored(storedSources, storedSourcesSize, collector.storedPartitionsSize, rowsPerByte, cellsPerByte);
+                collectStored(storedSources, storedSourcesSize, collector.storedPartitionsSize, storedTokens, rowsPerByte, cellsPerByte);
             if (firstKeyUnknown || lastKeyUnknown)
                 readUnknownKeys();
         }
@@ -994,16 +1029,52 @@ public class TrieTableWriter extends SSTableWriter
         trieWriting.wholeTrieWritten(first != null);
     }
 
+    /// Gives the filter the tokens of the partitions that were taken in the form that their source stores them in:
+    /// the ones whose keys begin with the first `length` bytes of `keyPrefix`, which `stored` has below its
+    /// position.
+    private void addTokensOfStored(byte[] keyPrefix, int length, OnDiskCursor<?> stored)
+    {
+        if (length >= TokenFilter.TOKEN_END)
+        {
+            // Partitions of one token, or a part of them.
+            addStoredToken(keyPrefix, length);
+            return;
+        }
+
+        System.arraycopy(keyPrefix, 0, storedTokenPath, 0, length);
+        stored.forEachPathBelow(TokenFilter.TOKEN_END - length, storedTokenPath, length, storedTokenReceiver);
+    }
+
+    private void addStoredToken(byte[] path, int length)
+    {
+        long token = TokenFilter.token(path);
+        filterWriter.tokens.addToken(token);
+        metadataCollector.addKeyHash(TokenFilter.estimatorHash(token));
+        ++storedTokens;
+    }
+
+    /// The beginning of the path of a partition that was taken in the form that it is stored in, up to the end of
+    /// its token.
+    private final byte[] storedTokenPath = new byte[TokenFilter.TOKEN_END];
+    /// The number of tokens that the filter was given for the partitions that were taken in the form that they are
+    /// stored in, in the sections that are being written. This is the number of these partitions, unless some of
+    /// them share a token.
+    private long storedTokens;
+    private final OnDiskCursor.PathReceiver storedTokenReceiver = this::addStoredToken;
+
     /// Gives the collector of the statistics what stands for the content that was taken in the form that its source
     /// stores it in, which the collector was not given: the bounds of the times of the sstables that it can come
     /// from, whatever of them was taken, and for the partitions that were taken whole, whose size was
-    /// `storedPartitionsSize` in all, the keys of these sstables and the share of their partitions, rows and cells
-    /// that this size is of theirs. (The rows and cells that were taken as parts of partitions are counted with
-    /// their partitions.)
+    /// `storedPartitionsSize` in all, the share of the rows and cells of these sstables that this size is of
+    /// theirs. The partitions are counted by their tokens if the filter was given them (`storedPartitionTokens`,
+    /// see [#addStoredToken]). If not, they are the same share of the ones of these sstables, and the estimator of
+    /// the number of keys is given all keys of these sstables. (The rows and cells that were taken as parts of
+    /// partitions are counted with their partitions.)
     ///
-    /// The number of keys can thus be overestimated, by no more than these sstables have, and the other counts are
-    /// only as good as the content of these sstables is uniform.
-    private void collectStored(Collection<SSTableReader> sources, long sourcesSize, long storedPartitionsSize, double rowsPerByte, double cellsPerByte)
+    /// Without a filter of tokens the number of keys can thus be overestimated, by no more than these sstables
+    /// have, and the other counts are only as good as the content of these sstables is uniform.
+    private void collectStored(Collection<SSTableReader> sources, long sourcesSize, long storedPartitionsSize, long storedPartitionTokens,
+                               double rowsPerByte, double cellsPerByte)
     {
         long sourcesKeys = 0;
         for (SSTableReader source : sources)
@@ -1014,12 +1085,17 @@ public class TrieTableWriter extends SSTableWriter
         if (storedPartitionsSize <= 0 || sourcesSize <= 0)
             return;
 
-        long partitions = Math.max(1, Math.round((double) sourcesKeys * storedPartitionsSize / sourcesSize));
+        long partitions = storedPartitionTokens > 0
+                          ? storedPartitionTokens
+                          : Math.max(1, Math.round((double) sourcesKeys * storedPartitionsSize / sourcesSize));
         metadataCollector.addUncollectedPartitions(partitions,
                                                    storedPartitionsSize,
                                                    Math.round(storedPartitionsSize * rowsPerByte),
                                                    Math.round(storedPartitionsSize * cellsPerByte));
         partitionsAppended += partitions;
+        if (storedPartitionTokens > 0)
+            return;
+
         for (SSTableReader source : sources)
         {
             try

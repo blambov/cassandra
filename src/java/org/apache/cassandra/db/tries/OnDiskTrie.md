@@ -681,6 +681,10 @@ against the context that its source had at that point. The serializer is asked w
 written gives the same one there (`hasContext`), and can provide content that makes it so (`contextContent`), which
 the writer places at the root of what it copies if the position has no content; otherwise the branch is walked.
 
+A consumer that needs the beginnings of the keys of a branch that it takes, e.g. to give them to a filter, gets them
+from the cursor that has the branch (`OnDiskCursor.forEachPathBelow`), which walks its paths to a given depth and
+nothing below them.
+
 ## Range and deletion-aware tries
 
 Range tries, deletion branches among them, are always written ordered: a boundary that is presented before a node's
