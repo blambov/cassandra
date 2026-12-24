@@ -297,12 +297,27 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         // Collect deletion info from the trie.
         DeletionTime partitionLevelDeletion = partitionLevelDeletion();
         MutableDeletionInfo.Builder builder = MutableDeletionInfo.builder(partitionLevelDeletion, metadata.comparator, false);
+        // The deletion branch also has the deletions of the rows and of their complex columns. The root of a row that
+        // has any is marked on both sides of the row's branch (see TrieBackedRow#isRowRootMarker); these two markers
+        // and the ones between them switch between the deletion that covers the row and the row's own, at positions
+        // that cannot bound a range tombstone. A range tombstone that covers the row continues after it, thus they
+        // are all skipped, as the unfiltered iterator does when it presents the row's branch as a row.
+        boolean inRow = false;
         for (Map.Entry<ByteComparable.Preencoded, TrieTombstoneMarker> entry : trie.deletionBranchAtRoot().entrySet())
         {
+            if (TrieBackedRow.isRowRootMarker(entry.getValue()))
+            {
+                inRow = !inRow;
+                continue;
+            }
+            if (inRow)
+                continue;
+
             RangeTombstoneMarker marker = entry.getValue().toRangeTombstoneMarker(entry.getKey(), BYTE_COMPARABLE_VERSION, metadata.comparator);
             if (marker != null)
                 builder.add(marker);
         }
+        assert !inRow : "Row without a row level marker after its branch";
         return builder.build();
     }
 
