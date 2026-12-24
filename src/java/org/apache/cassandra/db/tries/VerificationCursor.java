@@ -154,6 +154,12 @@ interface VerificationCursor
         }
 
         @Override
+        public OnDiskCursor<?> storedBranch()
+        {
+            return source.storedBranch();
+        }
+
+        @Override
         public long skipTo(long encodedSkipPosition)
         {
             verifySkipRequest(encodedSkipPosition);

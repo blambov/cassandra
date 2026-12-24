@@ -1,0 +1,591 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.db.tries;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
+
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+
+import static org.apache.cassandra.db.tries.TrieUtil.VERSION;
+import static org.apache.cassandra.db.tries.TrieUtil.assertTriesEqual;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+
+/// A writer of on-disk tries takes what a cursor has in stored form as it is stored, in place of walking it (see
+/// [BasicCursor#storedBranch]): a branch that is stored in one piece is copied as that piece, and the children of a
+/// node that were laid out away from it are copied as the span that they are in, if the trie was written with spans
+/// ([OnDiskNodeWriter.Type#PAGE_AWARE_WITH_SPANS]). What is written this way must read as what the walk would have
+/// written, wherever the cursor is in the source (inside chains, at nodes with content, under relays), whatever is
+/// taken (which the tests count), and however often what was copied is copied again.
+public class OnDiskStoredBranchTest
+{
+    private static final int ITERATIONS = 60;
+
+    /// The pages of the sources and of the results. The small ones have most nodes laid out, and thus most of the
+    /// trie in spans; the large one keeps whole tries in one piece.
+    private static final int[] PAGE_SIZES = { 64, 256, 4096 };
+
+    @BeforeClass
+    public static void setUp()
+    {
+        // The on-disk readers pull in BufferPools, whose static initializer needs configuration.
+        DatabaseDescriptor.toolInitialization();
+    }
+
+    /// The serialized form of live points, which can be told what form to say that it is, and counts what its
+    /// writer takes as stored.
+    private static class Live extends OnDiskDeletionAwareTrieTest.LiveSerDe
+    {
+        private final Object format;
+        int serialized;
+        int pieces;
+        int spans;
+        long storedBytes;
+        /// The longest of what is taken as one piece.
+        private final int maxPiece;
+
+        Live(Object format, int maxPiece)
+        {
+            this.format = format;
+            this.maxPiece = maxPiece;
+        }
+
+        @Override
+        public void serialize(DataOutputPlus out, LivePoint value) throws IOException
+        {
+            ++serialized;
+            super.serialize(out, value);
+        }
+
+        @Override
+        public Object storedFormat()
+        {
+            return format;
+        }
+
+        @Override
+        public void storedBranchTaken(long length)
+        {
+            storedBytes += length;
+            if (length > maxPiece)
+                ++spans;
+            else
+                ++pieces;
+        }
+    }
+
+    private static final String FORMAT = "test";
+
+    /// A trie with the given number of keys of the given length over an alphabet of the given size, some of which
+    /// are prefixes of others if `prefixes` is set.
+    private static InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> randomTrie(Random rand, int count, int length, int alphabet, boolean prefixes)
+    {
+        InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = InMemoryDeletionAwareTrie.shortLived(VERSION);
+        var mutator = trie.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+        try
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                byte[] bytes = new byte[prefixes ? 1 + rand.nextInt(length) : length];
+                for (int b = 0; b < bytes.length; ++b)
+                    bytes[b] = (byte) rand.nextInt(alphabet);
+                ByteComparable key = ByteComparable.preencoded(VERSION, bytes);
+                mutator.apply(DeletionAwareTrie.singleton(key, VERSION, new LivePoint(key, 1 + rand.nextInt(1000))));
+            }
+        }
+        catch (TrieSpaceExhaustedException e)
+        {
+            throw new AssertionError(e);
+        }
+        return trie;
+    }
+
+    /// A trie of one of several shapes: long keys with few branches (chains), many children per node (dense and
+    /// bitmap nodes), short keys with content at inner nodes.
+    private static InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> randomTrie(Random rand)
+    {
+        switch (rand.nextInt(5))
+        {
+            case 0:
+                return randomTrie(rand, 1 + rand.nextInt(300), 12, 2 + rand.nextInt(3), false);
+            case 1:
+                return randomTrie(rand, 1 + rand.nextInt(2000), 3, 256, false);
+            case 2:
+                return randomTrie(rand, 1 + rand.nextInt(1500), 2, 256, false);
+            case 3:
+                return randomTrie(rand, 1 + rand.nextInt(600), 5, 2 + rand.nextInt(30), true);
+            default:
+                return randomTrie(rand, 1 + rand.nextInt(60), 70, 2, false);
+        }
+    }
+
+    private static DataOutputBuffer output(int pageSize)
+    {
+        return pageSize > 0 ? new TrieUtil.PagedDataOutputBuffer(pageSize, (byte) 0) : new DataOutputBuffer();
+    }
+
+    private static OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> open(ByteBuffer buffer, long root, Object format, OnDiskCursor.ChildOrder childOrder)
+    {
+        return OnDiskDeletionAwareTrie.open(buffer, new Live(format, 0), OnDiskDeletionAwareTrieTest.MARKER, VERSION, childOrder, root);
+    }
+
+    /// Writes the trie from its full cursor with a writer of the given type, as a flush does, and opens the result
+    /// as a trie whose content is stored in the given form.
+    private static OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> write(DeletionAwareTrie<LivePoint, DeletionMarker> trie,
+                                                                         OnDiskNodeWriter.Type type,
+                                                                         int pageSize,
+                                                                         Object format)
+    {
+        return write(trie, type, pageSize, new Live(format, pageSize));
+    }
+
+    private static OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> write(DeletionAwareTrie<LivePoint, DeletionMarker> trie,
+                                                                         OnDiskNodeWriter.Type type,
+                                                                         int pageSize,
+                                                                         Live live)
+    {
+        try (DataOutputBuffer out = output(pageSize))
+        {
+            long root = OnDiskDeletionAwareTrieWriter.write(trie, live, OnDiskDeletionAwareTrieTest.MARKER, out, type);
+            return open(out.asNewBuffer(), root, live.storedFormat(), type.childOrder(Direction.REVERSE));
+        }
+        catch (IOException e)
+        {
+            throw new AssertionError(e);
+        }
+    }
+
+    /// Writes the trie from its basic cursor, which is the walk that takes stored branches, and opens the result.
+    private static OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> copy(BasicDeletionAwareTrie<LivePoint, DeletionMarker> trie,
+                                                                        OnDiskNodeWriter.Type type,
+                                                                        int pageSize,
+                                                                        Live live)
+    {
+        try (DataOutputBuffer out = output(pageSize))
+        {
+            long root = OnDiskDeletionAwareTrieWriter.write(trie, live, OnDiskDeletionAwareTrieTest.MARKER, out, type);
+            return open(out.asNewBuffer(), root, live.storedFormat(), type.childOrder(Direction.FORWARD));
+        }
+        catch (IOException e)
+        {
+            throw new AssertionError(e);
+        }
+    }
+
+    /// A trie is copied whole, and the copy is copied again.
+    @Test
+    public void testCopy()
+    {
+        long pieces = 0;
+        long spans = 0;
+        long serialized = 0;
+        long serializedAgain = 0;
+        long points = 0;
+        for (int i = 0; i < ITERATIONS; ++i)
+        {
+            Random rand = new Random(i);
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> expected = randomTrie(rand);
+            for (int sourcePage : PAGE_SIZES)
+            {
+                Live written = new Live(FORMAT, sourcePage);
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(expected, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, sourcePage, written);
+                assertTriesEqual(expected, source);
+                for (int page : PAGE_SIZES)
+                {
+                    Live live = new Live(FORMAT, page);
+                    OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> copy = copy(source, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, live);
+                    assertTriesEqual(expected, copy);
+                    pieces += live.pieces;
+                    spans += live.spans;
+                    serialized += live.serialized;
+                    points += written.serialized;
+
+                    Live again = new Live(FORMAT, page);
+                    assertTriesEqual(expected, copy(copy, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, again));
+                    serializedAgain += again.serialized;
+                }
+            }
+        }
+        assertTrue("Pieces taken: " + pieces, pieces > 100);
+        assertTrue("Spans taken: " + spans, spans > 100);
+        // What is walked is the content of the nodes that have their children elsewhere, and the branches of the
+        // ones whose children could not be recorded as a span.
+        assertTrue("Serialized " + serialized + " of " + points, serialized < points / 5);
+        assertTrue("Serialized " + serializedAgain + " of " + points + " when copied again", serializedAgain < points / 5);
+    }
+
+    /// A merge takes what only one of its sources has, and walks the rest.
+    @Test
+    public void testMerge()
+    {
+        long stored = 0;
+        for (int i = 0; i < ITERATIONS; ++i)
+        {
+            Random rand = new Random(1000 + i);
+            int count = 2 + rand.nextInt(3);
+            List<DeletionAwareTrie<LivePoint, DeletionMarker>> inMemory = new ArrayList<>();
+            for (int s = 0; s < count; ++s)
+                inMemory.add(randomTrie(rand));
+            DeletionAwareTrie<LivePoint, DeletionMarker> expected = DeletionAwareTrie.merge(inMemory,
+                                                                                            LivePoint::combineCollection,
+                                                                                            DeletionMarker::combineCollection,
+                                                                                            DeletionMarker::applyTo,
+                                                                                            false);
+            for (int page : PAGE_SIZES)
+            {
+                List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources = new ArrayList<>();
+                for (int s = 0; s < count; ++s)
+                {
+                    // One of the sources is not stored, or is stored in another form.
+                    if (s == 1 && rand.nextBoolean())
+                        sources.add(inMemory.get(s));
+                    else
+                        sources.add(write(inMemory.get(s), OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)],
+                                          s == 2 ? "other" : FORMAT));
+                }
+                Live live = new Live(FORMAT, page);
+                BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(sources,
+                                                                                                         LivePoint::combineCollection,
+                                                                                                         DeletionMarker::combineCollection,
+                                                                                                         DeletionMarker::applyTo);
+                assertTriesEqual(expected, copy(merged, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, live));
+                stored += live.pieces + live.spans;
+            }
+        }
+        assertTrue("Taken as stored: " + stored, stored > 1000);
+    }
+
+    /// A part of a trie takes the branches that are inside it.
+    @Test
+    public void testSubtrie()
+    {
+        long stored = 0;
+        for (int i = 0; i < ITERATIONS; ++i)
+        {
+            Random rand = new Random(2000 + i);
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand);
+            for (int page : PAGE_SIZES)
+            {
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, FORMAT);
+                for (int r = 0; r < 4; ++r)
+                {
+                    ByteComparable left = rand.nextInt(4) == 0 ? null : bound(rand);
+                    ByteComparable right = rand.nextInt(4) == 0 ? null : bound(rand);
+                    if (left != null && right != null && ByteComparable.compare(left, right, VERSION) > 0)
+                    {
+                        ByteComparable t = left;
+                        left = right;
+                        right = t;
+                    }
+                    // A view walks the paths of its bounds, also where they lead to nothing, which a writer leaves
+                    // out: what is copied is compared with what is written of the same view by walking it.
+                    DeletionAwareTrie<LivePoint, DeletionMarker> expected = copy(trie.subtrie(left, right), OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, new Live(null, page));
+                    Live live = new Live(FORMAT, page);
+                    assertTriesEqual(expected, copy(source.subtrie(left, right), OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, live));
+                    stored += live.pieces + live.spans;
+                }
+            }
+        }
+        assertTrue("Taken as stored: " + stored, stored > 1000);
+    }
+
+    private static ByteComparable bound(Random rand)
+    {
+        byte[] bytes = new byte[1 + rand.nextInt(3)];
+        for (int b = 0; b < bytes.length; ++b)
+            bytes[b] = (byte) (rand.nextBoolean() ? rand.nextInt(4) : rand.nextInt(256));
+        return ByteComparable.preencoded(VERSION, bytes);
+    }
+
+    // Content that is written against the content above it
+
+    /// A live point that is only the context for what is below it, see [ContextLive#contextContent].
+    private static class ContextPoint extends LivePoint
+    {
+        final int count;
+
+        ContextPoint(int timestamp, int count)
+        {
+            super(ByteComparable.EMPTY, timestamp);
+            this.count = count;
+        }
+    }
+
+    /// Live points written as the difference of their timestamp from the one of the closest point above them, with
+    /// the number of points above them, which the reader checks against what its context has.
+    private static class ContextLive extends Live
+    {
+        private static final int ROOT_TIMESTAMP = 500;
+
+        /// The points that the walk has reached and not left, i.e. the ones above its position.
+        private final List<LivePoint> above = new ArrayList<>();
+        /// The number of points that each of them gives to what is below it as its number of points above.
+        private final List<Integer> counts = new ArrayList<>();
+        int contexts;
+
+        ContextLive(Object format, int maxPiece)
+        {
+            super(format, maxPiece);
+        }
+
+        private int timestampAbove()
+        {
+            return above.isEmpty() ? ROOT_TIMESTAMP : above.get(above.size() - 1).timestamp;
+        }
+
+        private int countAbove()
+        {
+            return counts.isEmpty() ? 0 : counts.get(counts.size() - 1);
+        }
+
+        @Override
+        public void reached(LivePoint point)
+        {
+            int count = point instanceof ContextPoint ? ((ContextPoint) point).count : countAbove() + 1;
+            above.add(point);
+            counts.add(count);
+        }
+
+        @Override
+        public void dropped(LivePoint point)
+        {
+            throw new AssertionError("Dropped " + point);
+        }
+
+        @Override
+        public void serialize(DataOutputPlus out, LivePoint point) throws IOException
+        {
+            assertTrue(point == above.remove(above.size() - 1));
+            counts.remove(counts.size() - 1);
+            out.writeByte(point instanceof ContextPoint ? 1 : 0);
+            out.writeVInt32(point.timestamp - timestampAbove());
+            if (point instanceof ContextPoint)
+            {
+                ++contexts;
+                out.writeInt(((ContextPoint) point).count);
+                return;
+            }
+            out.writeInt(countAbove());
+            ++serialized;
+            byte[] position = OnDiskDeletionAwareTrieTest.positionBytes(point.position);
+            out.writeInt(position.length);
+            out.write(position);
+        }
+
+        @Override
+        public boolean hasContext(long[] context, int offset)
+        {
+            return context[offset] == timestampAbove() && context[offset + 1] == countAbove();
+        }
+
+        @Override
+        public LivePoint contextContent(long[] context, int offset)
+        {
+            return new ContextPoint((int) context[offset], (int) context[offset + 1]);
+        }
+
+        // reading
+
+        @Override
+        public int contextSize()
+        {
+            return 2;
+        }
+
+        @Override
+        public void rootContext(long[] context, int offset)
+        {
+            context[offset] = ROOT_TIMESTAMP;
+            context[offset + 1] = 0;
+        }
+
+        @Override
+        public LivePoint deserialize(DataInputPlus in, int length)
+        {
+            throw new AssertionError("Content read without its context");
+        }
+
+        @Override
+        public LivePoint deserialize(DataInputPlus in, int length, long[] context, int offset) throws IOException
+        {
+            boolean isContext = in.readByte() == 1;
+            int timestamp = (int) context[offset] + in.readVInt32();
+            int count = in.readInt();
+            context[offset] = timestamp;
+            if (isContext)
+            {
+                context[offset + 1] = count;
+                return null;
+            }
+            assertEquals("Points above", context[offset + 1], count);
+            ++context[offset + 1];
+            byte[] position = new byte[in.readInt()];
+            in.readFully(position);
+            return new LivePoint(ByteComparable.preencoded(VERSION, position), timestamp);
+        }
+    }
+
+    private static OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> writeWithContext(BasicDeletionAwareTrie<LivePoint, DeletionMarker> trie, int pageSize, ContextLive live)
+    {
+        try (DataOutputBuffer out = output(pageSize))
+        {
+            long root = OnDiskDeletionAwareTrieWriter.write(trie, live, OnDiskDeletionAwareTrieTest.MARKER, out, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS);
+            assertTrue(live.above.isEmpty());
+            return OnDiskDeletionAwareTrie.open(out.asNewBuffer(), new ContextLive(live.storedFormat(), 0), OnDiskDeletionAwareTrieTest.MARKER, VERSION,
+                                                OnDiskCursor.ChildOrder.FIRST_CLOSEST, root);
+        }
+        catch (IOException e)
+        {
+            throw new AssertionError(e);
+        }
+    }
+
+    /// What is taken was written against the context that its source had above it. Where the trie that is written
+    /// has another one there, which is the case below a point that another source has, or has another version of,
+    /// the writer places content that gives the context of the source, or walks the branch if it cannot.
+    @Test
+    public void testContext()
+    {
+        long stored = 0;
+        long contexts = 0;
+        for (int i = 0; i < ITERATIONS; ++i)
+        {
+            Random rand = new Random(3000 + i);
+            int count = 2 + rand.nextInt(3);
+            List<DeletionAwareTrie<LivePoint, DeletionMarker>> inMemory = new ArrayList<>();
+            for (int s = 0; s < count; ++s)
+                inMemory.add(randomTrie(rand, 1 + rand.nextInt(800), 4, 2 + rand.nextInt(12), true));
+            DeletionAwareTrie<LivePoint, DeletionMarker> expected = DeletionAwareTrie.merge(inMemory,
+                                                                                            LivePoint::combineCollection,
+                                                                                            DeletionMarker::combineCollection,
+                                                                                            DeletionMarker::applyTo,
+                                                                                            false);
+            for (int page : PAGE_SIZES)
+            {
+                List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources = new ArrayList<>();
+                for (DeletionAwareTrie<LivePoint, DeletionMarker> source : inMemory)
+                    sources.add(writeWithContext(source, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)], new ContextLive(FORMAT, page)));
+                for (int s = 0; s < count; ++s)
+                    assertTriesEqual(inMemory.get(s), (DeletionAwareTrie<LivePoint, DeletionMarker>) sources.get(s));
+
+                ContextLive live = new ContextLive(FORMAT, page);
+                BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(sources,
+                                                                                                         LivePoint::combineCollection,
+                                                                                                         DeletionMarker::combineCollection,
+                                                                                                         DeletionMarker::applyTo);
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> result = writeWithContext(merged, page, live);
+                assertTriesEqual(expected, result);
+                stored += live.pieces + live.spans;
+                contexts += live.contexts;
+
+                // and what has such content is copied like anything else
+                ContextLive again = new ContextLive(FORMAT, page);
+                assertTriesEqual(expected, writeWithContext(result, page, again));
+            }
+        }
+        assertTrue("Taken as stored: " + stored, stored > 1000);
+        assertTrue("Contexts placed: " + contexts, contexts > 100);
+    }
+
+    /// Tries with deletions: a branch that has a deletion branch in it is not taken in one piece, and what is below
+    /// the root of a deletion branch is walked together with the deletions.
+    @Test
+    public void testDeletions() throws TrieSpaceExhaustedException
+    {
+        long stored = 0;
+        for (int i = 0; i < ITERATIONS; ++i)
+        {
+            Random rand = new Random(4000 + i);
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand, 1 + rand.nextInt(1500), 4, 2 + rand.nextInt(40), true);
+            var mutator = trie.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+            for (int d = rand.nextInt(4); d > 0; --d)
+            {
+                byte[] bytes = new byte[2 + rand.nextInt(2)];
+                for (int b = 0; b < bytes.length; ++b)
+                    bytes[b] = (byte) rand.nextInt(4);
+                ByteComparable branch = ByteComparable.preencoded(VERSION, bytes);
+                int rootLength = rand.nextInt(bytes.length + 1);
+                int timestamp = 1 + rand.nextInt(1000);
+                mutator.apply(DeletionAwareTrie.deletionBranch(ByteComparable.cut(branch, rootLength),
+                                                               VERSION,
+                                                               RangeTrie.branch(ByteComparable.skipFirst(branch, rootLength), VERSION, new DeletionMarker(branch, timestamp, timestamp))));
+            }
+
+            for (int page : PAGE_SIZES)
+            {
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, FORMAT);
+                assertTriesEqual(trie, source);
+                Live live = new Live(FORMAT, page);
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> copy = copy(source, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, live);
+                // The walk that takes branches presents the deletions together with the live content, and does not
+                // write what leads to nothing, thus the two are compared as what a walk of each writes.
+                assertTriesEqual(copy(source, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, new Live(null, page)), copy);
+                assertTriesEqual(copy, copy(copy, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, new Live(FORMAT, page)));
+                stored += live.pieces + live.spans;
+            }
+        }
+        assertTrue("Taken as stored: " + stored, stored > 1000);
+    }
+
+    /// Nothing is taken from a trie that is stored in another form, or by a writer that says none; a writer that
+    /// does not record spans takes pieces only, and one whose nodes list their children in another order nothing.
+    @Test
+    public void testWhatIsNotTaken()
+    {
+        Random rand = new Random(1);
+        InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand, 3000, 3, 256, false);
+        OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, 256, FORMAT);
+
+        Live other = new Live("other", 256);
+        assertTriesEqual(trie, copy(source, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, 256, other));
+        assertEquals(0, other.pieces + other.spans);
+        assertEquals(3000, other.serialized, 100);
+
+        Live none = new Live(null, 256);
+        assertTriesEqual(trie, copy(source, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, 256, none));
+        assertEquals(0, none.pieces + none.spans);
+
+        Live noSpans = new Live(FORMAT, 256);
+        assertTriesEqual(trie, copy(source, OnDiskNodeWriter.Type.PAGE_AWARE, 256, noSpans));
+        assertEquals(0, noSpans.spans);
+        assertTrue("Pieces " + noSpans.pieces, noSpans.pieces > 100);
+        assertEquals(0, noSpans.serialized);
+
+        // The immediate writer lists the children of a node in the other order when it is fed from a forward walk.
+        Live immediate = new Live(FORMAT, 1 << 16);
+        assertTriesEqual(trie, copy(source, OnDiskNodeWriter.Type.IMMEDIATE, 0, immediate));
+        assertEquals(0, immediate.pieces + immediate.spans);
+
+        // A source that it wrote is in one piece.
+        OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> written = copy(source, OnDiskNodeWriter.Type.IMMEDIATE, 0, new Live(FORMAT, 1 << 16));
+        Live fromImmediate = new Live(FORMAT, 1 << 16);
+        assertTriesEqual(trie, copy(written, OnDiskNodeWriter.Type.IMMEDIATE, 0, fromImmediate));
+        assertEquals(Arrays.asList(1, 0, 0), Arrays.asList(fromImmediate.pieces, fromImmediate.spans, fromImmediate.serialized));
+    }
+}

@@ -546,6 +546,22 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
         {
             return state == State.AT_C2 || state == State.AT_BOTH ? c2.content() : null;
         }
+
+        @Override
+        public OnDiskCursor<?> storedBranch()
+        {
+            // The deletion branches below the position are part of what the source has there. Under the root of
+            // one, the deletions are presented with the live data, and nothing below is as the source has it.
+            return state == State.C1_ONLY ? c1.storedBranch() : null;
+        }
+
+        @Override
+        public long skipBranch()
+        {
+            if (state != State.C1_ONLY)
+                throw new UnsupportedOperationException();
+            return inC1Only(c1.skipBranch());
+        }
     }
 
     class Empty<T, D extends RangeState<D>>

@@ -49,6 +49,12 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     OnDiskNodeWriter.Node<T>[] nodesOnPath = new OnDiskNodeWriter.Node[32];
     int lastNodeOnPath = -1;
 
+    /// The forms of the tries that stored branches have been offered from, and whether each is the one that the
+    /// serializer writes, see [#hasFormatOf].
+    private final Object[] knownFormats = new Object[16];
+    private final boolean[] knownFormatsEqual = new boolean[16];
+    private int knownFormatCount;
+
     /// True if the walk has completed and the trie was not empty. An empty trie writes nothing and has no root.
     boolean hasRoot = false;
     /// The position of the root of the trie whose walk has completed, 0 if there is none or it is not known yet. The
@@ -182,6 +188,104 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     void endInterleavedBranch()
     {
         nodeWriter.endInterleavedBranch();
+    }
+
+    /// Takes everything below the position of the given cursor of a stored trie as what is below the position that
+    /// the walk is at, in its stored form, if that form is one that can be written as it is: the content must be
+    /// stored in the form that the serializer writes, the branch must be in one piece, or the children of the
+    /// position in one span, that the node writer can take, and the readers of the result must have the context
+    /// that the branch was written with when they reach it, for which content may be added at the position (see
+    /// [OnDiskTrieWriter.DataSerializer#hasContext]).
+    ///
+    /// Returns false if the branch is not taken, in which case it has to be walked. If it is taken, the walk must
+    /// not be given anything below the position. All content of the position must have been given beforehand.
+    boolean takeStoredBranch(OnDiskCursor<?> source) throws IOException
+    {
+        OnDiskTrieWriter.DataSerializer<T> serializer = nodeWriter.serializer;
+        if (!hasFormatOf(source))
+            return false;
+
+        // A node with a span has its children elsewhere, and is not in one piece with them.
+        boolean span = source.storedSpanStart() >= 0;
+        long start = -1;
+        int count = 0;
+        if (span)
+        {
+            if (!nodeWriter.takesStoredSpans(source.childOrder))
+                return false;
+            if (storedPositions == null)
+            {
+                storedPositions = new long[256];
+                storedTransitions = new byte[256];
+            }
+            count = source.storedSpanChildren(storedPositions, storedTransitions);
+            if (count <= 0)
+                return false;
+        }
+        else
+        {
+            int maxLength = nodeWriter.maxStoredBranchLength(source.childOrder);
+            if (maxLength <= 0)
+                return false;
+            start = source.storedBranchStart(maxLength);
+            if (start < 0)
+                return false;
+        }
+
+        if (source.contexts != null)
+        {
+            int context = source.storedBranchContext();
+            if (!serializer.hasContext(source.contexts, context))
+            {
+                if (hasContentAtCurrentPosition())
+                    return false;
+                T contextContent = serializer.contextContent(source.contexts, context);
+                if (contextContent == null)
+                    return false;
+                descentContent(contextContent);
+            }
+        }
+
+        if (span)
+            serializer.storedBranchTaken(nodeWriter.attachStoredSpan(nodeAtCurrentPosition(), source, storedPositions, storedTransitions, count));
+        else
+        {
+            nodeWriter.attachStoredBranch(nodeAtCurrentPosition(), source, start);
+            serializer.storedBranchTaken(source.storedBranchLength(start));
+        }
+        return true;
+    }
+
+    /// Where the children of a node whose span is taken are listed.
+    private long[] storedPositions;
+    private byte[] storedTransitions;
+
+    /// Whether the content of the trie that the given cursor reads is stored in the form that the serializer
+    /// writes. The objects that the tries give for their form are compared once: a walk takes branches from the
+    /// same few tries over and over.
+    private boolean hasFormatOf(OnDiskCursor<?> source)
+    {
+        Object sourceFormat = source.storedFormat;
+        for (int i = 0; i < knownFormatCount; ++i)
+            if (knownFormats[i] == sourceFormat)
+                return knownFormatsEqual[i];
+
+        Object format = nodeWriter.serializer.storedFormat();
+        boolean equal = format != null && source.contentStyle == contentStyle && format.equals(sourceFormat);
+        if (knownFormatCount < knownFormats.length)
+        {
+            knownFormats[knownFormatCount] = sourceFormat;
+            knownFormatsEqual[knownFormatCount++] = equal;
+        }
+        return equal;
+    }
+
+    private boolean hasContentAtCurrentPosition()
+    {
+        if (lastNodeOnPath < 0)
+            return false;
+        OnDiskNodeWriter.Node<T> lastNode = nodesOnPath[lastNodeOnPath];
+        return lastNode.depth == keyPos && (lastNode.descentContent != null || lastNode.ascentContent != null);
     }
 
     private OnDiskNodeWriter.Node<T> nodeAtCurrentPosition()

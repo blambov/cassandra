@@ -115,6 +115,24 @@ public abstract class OnDiskNodeWriter<T>
             {
                 return OnDiskCursor.ChildOrder.FIRST_CLOSEST;
             }
+        },
+
+        /// As [#PAGE_AWARE], recording where the children of the nodes that could not be kept together with them
+        /// are (see "Spans" in [OnDiskNodeWriterPageAware]). This lets a writer of this type take such nodes from a
+        /// trie that was written by one in a single piece, however large they are.
+        PAGE_AWARE_WITH_SPANS
+        {
+            @Override
+            public <T> OnDiskNodeWriter<T> create(DataOutputPlus out, OnDiskTrieWriter.DataSerializer<T> serializer)
+            {
+                return new OnDiskNodeWriterPageAware<>(out, serializer, true, true, null);
+            }
+
+            @Override
+            public OnDiskCursor.ChildOrder childOrder(Direction walkDirection)
+            {
+                return OnDiskCursor.ChildOrder.FIRST_CLOSEST;
+            }
         };
 
         /// Create a node writer of this type for a trie with the given type of content.
@@ -143,6 +161,34 @@ public abstract class OnDiskNodeWriter<T>
 
     /// Whether the given node of the trie writer's path has been given an alternate branch since it was last empty.
     abstract boolean hasBranch(Node<T> node);
+
+    /// The length of the longest stored branch that this writer takes (see [#attachStoredBranch]), 0 if it cannot
+    /// take the ones of tries whose nodes list their children in the given order.
+    abstract int maxStoredBranchLength(OnDiskCursor.ChildOrder childOrder);
+
+    /// Make everything below the position of the given cursor of a stored trie the children of `node`, a node on the
+    /// trie writer's path that has no children, by copying its stored form, which begins at `start` (see
+    /// [OnDiskCursor#storedBranchStart]) and is no longer than [#maxStoredBranchLength]. No child will be attached
+    /// to the node. The content and the alternate branch of the node are the ones that it is given, like for any
+    /// other node.
+    abstract void attachStoredBranch(Node<T> node, OnDiskCursor<?> source, long start) throws IOException;
+
+    /// Whether this writer takes stored spans (see [#attachStoredSpan]) of tries whose nodes list their children in
+    /// the given order.
+    boolean takesStoredSpans(OnDiskCursor.ChildOrder childOrder)
+    {
+        return false;
+    }
+
+    /// Make the children of the position of the given cursor of a stored trie, which has a span
+    /// ([OnDiskCursor#storedSpanStart]), the children of `node`, a node on the trie writer's path that has no
+    /// children, by copying the span to the output as it is and listing the children where the copy has them.
+    /// `positions` and `transitions` give the `count` children as [OnDiskCursor#storedSpanChildren] lists them. No
+    /// child will be attached to the node. Returns the length of the span.
+    long attachStoredSpan(Node<T> node, OnDiskCursor<?> source, long[] positions, byte[] transitions, int count) throws IOException
+    {
+        throw new UnsupportedOperationException();
+    }
 
     /// The walk has left `node`, which thus has all the content, children and alternate branch it is going to have;
     /// at least one of the three is present. The node is reached from its parent by the transition that

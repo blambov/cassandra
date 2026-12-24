@@ -604,6 +604,17 @@ enum OnDiskReadNodeType
         @Override
         public void load(OnDiskCursor<?> state)
         {
+            if (state.nodeCode == OnDiskWriteNodeType.SPAN_BITS)
+            {
+                // A span node, which can follow a payload: note the span and go on to the node that it precedes.
+                long spanNodeStart = state.postCodePos - OnDiskWriteNodeType.SPAN_BYTES;
+                long delta = spanNodeStart > 0 ? state.readSizedInt(state.postCodePos, OnDiskWriteNodeType.SPAN_BYTES) : 0;
+                if (delta <= 0 || delta > spanNodeStart)
+                    throw OnDiskCursor.corrupt("span node before position " + (state.postCodePos + 1) + " with distance " + delta);
+                state.spanStart = spanNodeStart - delta;
+                state.descendPostSpan(spanNodeStart);
+                return;
+            }
             if (state.currentFullNodePostCodePos != state.postCodePos)
                 throw OnDiskCursor.corrupt("chained prefix nodes at " + state.currentFullNodePostCodePos);
             long currentPos = state.postCodePos;
@@ -734,6 +745,9 @@ enum OnDiskReadNodeType
             boolean hasChild = (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_CHILD) != 0;
             if (!hasChild)
                 return OnDiskCursor.NO_CHILD;
+            // A span node is followed by the node that it is for.
+            if (nodeCode == OnDiskWriteNodeType.SPAN_BITS)
+                return postCodePos - OnDiskWriteNodeType.SPAN_BYTES;
             boolean hasAscent = (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0;
             boolean hasDescent = (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) != 0;
             long pos = postCodePos;
@@ -844,22 +858,6 @@ enum OnDiskReadNodeType
             state.descendPostRelay(relayTarget(state, state.postCodePos, state.nodeCode));
         }
 
-        /// The position of the node that the relay whose code `nodeCode` is just before `postCodePos + 1` stands for. A
-        /// relay gives it as the distance from its own start to that node, in `bbb + 1` bytes.
-        long relayTarget(OnDiskCursor<?> state, long postCodePos, int nodeCode)
-        {
-            int bytes = (nodeCode & 0b111) + 1;
-            // The bytes being read can be corrupt (see readContentLength); do not let a bad pointer turn into an
-            // arbitrary position to seek to. An eight-byte delta can read back negative.
-            if (postCodePos < bytes)
-                throw OnDiskCursor.corrupt("relay at position " + (postCodePos + 1) + " has no room for its pointer");
-            long delta = state.readSizedInt(postCodePos, bytes);
-            long target = postCodePos - bytes - delta;
-            if (delta < 0 || target <= 0)
-                throw OnDiskCursor.corrupt("relay at position " + (postCodePos + 1) + " points outside the data");
-            return target;
-        }
-
         @Override
         public long advance(OnDiskCursor<?> state)
         {
@@ -883,6 +881,7 @@ enum OnDiskReadNodeType
         {
             return relayTarget(state, postCodePos, nodeCode);
         }
+
     };
 
     // prefix with no content and no child is used for backtrack entry to return ascent-side content
@@ -951,6 +950,295 @@ enum OnDiskReadNodeType
     /// the one the cursor is positioned on, thus it must only use the passed node and never `state`'s own
     /// `nodeCode`/`postCodePos`.
     public abstract long getFirstChild(OnDiskCursor<?> state, Direction direction, int nodeCode, long postCodePos);
+
+    /// What [#branchStart] returns for a branch that is not stored in one piece.
+    static final int NOT_ONE_PIECE = -1;
+    /// What [#branchStart] returns for a branch that would begin before the limit it was given, if it is one piece.
+    static final int BEFORE_LIMIT = -2;
+
+    /// The index in `bytes` where the stored form of the branch rooted at the given node begins, if all of the branch
+    /// is stored in one piece that ends with the node: i.e. if every node of the branch is directly preceded by its
+    /// children, each child ending where the ones that follow it in the node's list begin. Such a piece refers to
+    /// nothing outside itself, as all pointers are distances to children, and is thus the same branch wherever its
+    /// bytes are placed.
+    ///
+    /// The node is given by its code and by the index that the code is (or, for a position inside a chain node,
+    /// would be) at; the bytes of the node are the ones before that index.
+    ///
+    /// Returns [#NOT_ONE_PIECE] if the branch is not stored like this, which is the case if a node writer placed some
+    /// of it elsewhere (see [OnDiskNodeWriterPageAware]); also if it is more than `depthLeft` branching nodes deep,
+    /// and if any of its nodes has something in its ascent-side slot, i.e. an alternate branch, which is a trie of
+    /// another kind that this does not follow. Returns [#BEFORE_LIMIT] if what is before the index `limit`, which is
+    /// not read, would be needed to tell.
+    ///
+    /// This reads the nodes as the methods of the types above do, without a cursor and from an array: it is run for
+    /// every branch that a writer may take as it is stored, and visits all nodes of the branch.
+    static int branchStart(byte[] bytes, int nodeCode, int postCode, int limit, int depthLeft)
+    {
+        while (true)
+        {
+            int next;
+            switch (nodeCode >> 3)
+            {
+                case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
+                {
+                    // A leaf: the code is the length of the content, which is all there is to it.
+                    int start = postCode - nodeCode;
+                    return start >= limit ? start : BEFORE_LIMIT;
+                }
+                case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15:
+                    // A chain: the transitions, directly preceded by the node that they lead to.
+                    next = postCode - (nodeCode & 63) - 1;
+                    break;
+                case 30:
+                {
+                    // Content, directly preceded by the node that lists the children if there are any. One without
+                    // content is a span node, whose children are elsewhere.
+                    if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0 || nodeCode == OnDiskWriteNodeType.SPAN_BITS)
+                        return NOT_ONE_PIECE;
+                    next = postCode;
+                    if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) != 0)
+                    {
+                        next = skipContent(bytes, next, limit);
+                        if (next < 0)
+                            return next;
+                    }
+                    if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_CHILD) == 0)
+                        return next;
+                    break;
+                }
+                case 31:
+                    // What a relay leads to is stored elsewhere.
+                    return NOT_ONE_PIECE;
+                default:
+                    return branchStartOfChildren(bytes, nodeCode, postCode, limit, depthLeft);
+            }
+
+            // On to the node that ends at `next`, which has at least its code.
+            if (next <= limit)
+                return BEFORE_LIMIT;
+            postCode = next - 1;
+            nodeCode = bytes[postCode] & 0xFF;
+        }
+    }
+
+    /// [#branchStart] for a sparse, dense or bitmap node.
+    private static int branchStartOfChildren(byte[] bytes, int nodeCode, int postCode, int limit, int depthLeft)
+    {
+        if (depthLeft <= 0)
+            return NOT_ONE_PIECE;
+
+        // The children are listed starting with the one closest to the node, which is the one written last. Each
+        // must end where what is known of the branch begins, which for the first one is where the node does.
+        int start;
+        switch (nodeCode >> 3)
+        {
+            case 28:
+            {
+                // bitmap
+                int bytesPerPointer = (nodeCode & 0b111) + 1;
+                if (postCode - 32 < limit)
+                    return BEFORE_LIMIT;
+                int length = 0;
+                for (int i = postCode - 32; i < postCode; ++i)
+                    length += Integer.bitCount(bytes[i] & 0xFF);
+                if (length == 0)
+                    return NOT_ONE_PIECE;
+                int pointersEnd = postCode - 32;
+                start = pointersEnd - (length - 1) * bytesPerPointer;
+                if (start < limit)
+                    return BEFORE_LIMIT;
+                int base = start;
+                for (int i = 0; i < length && start >= 0; ++i)
+                {
+                    long delta = i == 0 ? 0 : sizedInt(bytes, pointersEnd - (i - 1) * bytesPerPointer, bytesPerPointer);
+                    start = base - delta == start ? branchStartAt(bytes, start, limit, depthLeft) : NOT_ONE_PIECE;
+                }
+                return start;
+            }
+            case 29:
+            {
+                // dense
+                int bytesPerPointer = (nodeCode & 0b111) + 1;
+                start = postCode - 256 * bytesPerPointer;
+                if (start < limit)
+                    return BEFORE_LIMIT;
+                int base = start;
+                long notPresent = bytesPerPointer == 8 ? -1L : (1L << bytesPerPointer * 8) - 1;
+                for (int i = 0; i < 256 && start >= 0; ++i)
+                {
+                    long delta = sizedInt(bytes, postCode - i * bytesPerPointer, bytesPerPointer);
+                    if (delta == notPresent)
+                        continue;
+                    start = base - delta == start ? branchStartAt(bytes, start, limit, depthLeft) : NOT_ONE_PIECE;
+                }
+                return start;
+            }
+            default:
+            {
+                // sparse
+                int length = ((nodeCode >> 2) & 0b11111) + 2;
+                int bytesPerPointer = (nodeCode & 0b11) + 1;
+                int pointersEnd = postCode - length;
+                start = pointersEnd - (length - 1) * bytesPerPointer;
+                if (start < limit)
+                    return BEFORE_LIMIT;
+                int base = start;
+                for (int i = 0; i < length && start >= 0; ++i)
+                {
+                    long delta = i == 0 ? 0 : sizedInt(bytes, pointersEnd - (i - 1) * bytesPerPointer, bytesPerPointer);
+                    start = base - delta == start ? branchStartAt(bytes, start, limit, depthLeft) : NOT_ONE_PIECE;
+                }
+                return start;
+            }
+        }
+    }
+
+    /// [#branchStart] for the node that ends at the given index.
+    private static int branchStartAt(byte[] bytes, int nodeEnd, int limit, int depthLeft)
+    {
+        // A node is at least its code.
+        if (nodeEnd <= limit)
+            return BEFORE_LIMIT;
+        return branchStart(bytes, bytes[nodeEnd - 1] & 0xFF, nodeEnd - 1, limit, depthLeft - 1);
+    }
+
+    /// The index where the content item that ends at `end` with its length begins, [#BEFORE_LIMIT] if that is
+    /// before `limit`.
+    private static int skipContent(byte[] bytes, int end, int limit)
+    {
+        if (end <= limit)
+            return BEFORE_LIMIT;
+        // The length is a vint that is stored reversed, with the byte that has its size last.
+        int vintLength = 1 + Integer.numberOfLeadingZeros(~(bytes[end - 1] << 24));
+        if (end - vintLength < limit)
+            return BEFORE_LIMIT;
+        long length = vintLength == 9 ? sizedInt(bytes, end - 1, 8)
+                                      : sizedInt(bytes, end, vintLength) & ((1L << vintLength * 7) - 1);
+        if (length < 0)
+            return NOT_ONE_PIECE;
+        long start = end - vintLength - length;
+        return start >= limit ? (int) start : BEFORE_LIMIT;
+    }
+
+    /// The unsigned integer that the `count` bytes before the index `end` hold, as [OnDiskCursor#readSizedInt] reads
+    /// it.
+    private static long sizedInt(byte[] bytes, int end, int count)
+    {
+        long value = 0;
+        while (count-- > 0)
+            value = (value << 8) | (bytes[--end] & 0xFF);
+        return value;
+    }
+
+    /// The position of the node that the relay whose code `nodeCode` is just before `postCodePos + 1` stands for. A
+    /// relay gives it as the distance from its own start to that node, in `bbb + 1` bytes.
+    static long relayTarget(OnDiskCursor<?> state, long postCodePos, int nodeCode)
+    {
+        int bytes = (nodeCode & 0b111) + 1;
+        // The bytes being read can be corrupt (see readContentLength); do not let a bad pointer turn into an
+        // arbitrary position to seek to. An eight-byte delta can read back negative.
+        if (postCodePos < bytes)
+            throw OnDiskCursor.corrupt("relay at position " + (postCodePos + 1) + " has no room for its pointer");
+        long delta = state.readSizedInt(postCodePos, bytes);
+        long target = postCodePos - bytes - delta;
+        if (delta < 0 || target <= 0)
+            throw OnDiskCursor.corrupt("relay at position " + (postCodePos + 1) + " points outside the data");
+        return target;
+    }
+
+    /// Lists the children of the node described by `nodeCode` and `postCodePos`, which must be one that lists
+    /// children by their first transitions: gives their transitions and positions, in the order that the node lists
+    /// them in, i.e. starting with the one closest to it, and returns their number. A relay in the place of the
+    /// closest child is followed. Returns -1 for a node that does not list children like this, which the others
+    /// are: a leaf, and a chain of more than one transition, whose child is the rest of the chain.
+    static int listChildren(OnDiskCursor<?> state, int nodeCode, long postCodePos, long[] positions, byte[] transitions)
+    {
+        int count;
+        long base;
+        switch (nodeCode >> 3)
+        {
+            case 8:
+                // a chain of one transition
+                if (nodeCode != OnDiskWriteNodeType.CHAIN_BITS)
+                    return -1;
+                count = 1;
+                base = postCodePos - 1;
+                transitions[0] = (byte) state.readByteBefore(postCodePos);
+                break;
+            case 28:
+            {
+                // bitmap
+                int bytes = (nodeCode & 0b111) + 1;
+                count = 0;
+                for (int i = 0; i < 32; ++i)
+                {
+                    int bits = state.readByteBefore(postCodePos - i);
+                    for (int bit = 0; bit < 8; ++bit)
+                        if ((bits & (1 << bit)) != 0)
+                            transitions[count++] = (byte) (i * 8 + bit);
+                }
+                if (count == 0)
+                    return -1;
+                if (state.childOrder != OnDiskCursor.ChildOrder.FIRST_CLOSEST)
+                    reverse(transitions, count);
+                base = postCodePos - 32 - (long) (count - 1) * bytes;
+                for (int i = 1; i < count; ++i)
+                    positions[i] = base - state.readSizedInt(postCodePos - 32 - (long) (i - 1) * bytes, bytes);
+                break;
+            }
+            case 29:
+            {
+                // dense, which has a pointer for the closest child too
+                int bytes = (nodeCode & 0b111) + 1;
+                long notPresent = bytes == 8 ? -1L : (1L << bytes * 8) - 1;
+                base = postCodePos - 256L * bytes;
+                count = 0;
+                for (int i = 0; i < 256; ++i)
+                {
+                    long delta = state.readSizedInt(postCodePos - (long) i * bytes, bytes);
+                    if (delta == notPresent)
+                        continue;
+                    transitions[count] = (byte) (state.childOrder == OnDiskCursor.ChildOrder.FIRST_CLOSEST ? i : 255 - i);
+                    positions[count++] = base - delta;
+                }
+                return count > 0 ? count : -1;
+            }
+            case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
+            case 9: case 10: case 11: case 12: case 13: case 14: case 15:
+            case 30: case 31:
+                return -1;
+            default:
+            {
+                // sparse
+                count = ((nodeCode >> 2) & 0b11111) + 2;
+                int bytes = (nodeCode & 0b11) + 1;
+                base = postCodePos - count - (long) (count - 1) * bytes;
+                for (int i = 0; i < count; ++i)
+                    transitions[i] = (byte) state.readByteBefore(postCodePos - i);
+                for (int i = 1; i < count; ++i)
+                    positions[i] = base - state.readSizedInt(postCodePos - count - (long) (i - 1) * bytes, bytes);
+                break;
+            }
+        }
+
+        // The closest child, or a relay to it, ends where the node begins.
+        if (base <= 0)
+            throw OnDiskCursor.corrupt("node without its closest child before position " + (postCodePos + 1));
+        int closestCode = state.readByteBefore(base);
+        positions[0] = selectNodeImpl(closestCode) == RELAY ? relayTarget(state, base - 1, closestCode) : base;
+        return count;
+    }
+
+    private static void reverse(byte[] bytes, int count)
+    {
+        for (int i = 0, j = count - 1; i < j; ++i, --j)
+        {
+            byte b = bytes[i];
+            bytes[i] = bytes[j];
+            bytes[j] = b;
+        }
+    }
 
     /// Called to present leaf content on the return path. Because the leaf has no children, we can normally simply
     /// adjust its encoded position. However, if the root is a leaf we must present the forward root position separately,

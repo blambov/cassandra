@@ -321,6 +321,14 @@ abstract class OnDiskWriteNodeType
     static final int MAX_SPARSE_BYTES = 4;
     static final int SHIFT_SPARSE_LENGTH = 2;
 
+    /// The code of the span node: a prefix node with a child and no content, which the writers of content do not
+    /// write. See [#writeSpan].
+    static final int SPAN_BITS = PREFIX_BITS | 0b00000001;
+    /// The number of bytes that a span node gives the distance to the start of its span in.
+    static final int SPAN_BYTES = 6;
+    /// The size of a span node.
+    static final int SPAN_SIZE = SPAN_BYTES + 1;
+
     static final int PREFIX_HAS_CHILD = 0b00000001;
     static final int PREFIX_HAS_ASCENT_CONTENT = 0b00000010;
     static final int PREFIX_HAS_DESCENT_CONTENT = 0b00000100;
@@ -424,6 +432,22 @@ abstract class OnDiskWriteNodeType
         }
         else
             out.writeByte(LEAF_BITS | (int) descentDataSize);
+    }
+
+    /// Write a span node for a node whose children were all written before it, away from it, where `spanStart` is the
+    /// position of the first byte of the span that they are in: everything between that position and the end of the
+    /// last of the children is theirs, i.e. belongs to the branch of one of them, and nothing of their branches is
+    /// anywhere else. The span node is written directly after the node that lists the children (or the relay to an
+    /// only child), before the payload, and gives the start of the span as the distance from its own.
+    ///
+    /// This is what lets all that is below a node be copied in one piece and its node be made anew to refer to the
+    /// copy, see [OnDiskCursor#storedSpanStart].
+    static void writeSpan(DataOutputPlus out, long spanStart) throws IOException
+    {
+        long delta = out.position() - spanStart;
+        assert delta > 0 && OnDiskBaseTrieWriter.bytesFor(delta) <= SPAN_BYTES : "Span start " + spanStart + " for a node at " + out.position();
+        OnDiskBaseTrieWriter.writeReversedSized(out, delta, SPAN_BYTES);
+        out.writeByte(SPAN_BITS);
     }
 
     /// Choose the node type for the given number of children, and the given maximum distance to a child, when

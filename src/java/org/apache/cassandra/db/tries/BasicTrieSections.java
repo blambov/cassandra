@@ -53,6 +53,16 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
         /// Whether the section that is being walked ends before the branch whose root has the given (mapped) content,
         /// which is null if the mapping has left it out. If it does, that branch is the first of the next section.
         boolean endsBefore(T boundary);
+
+        /// Whether the consumer has to be asked about the branches whose paths begin with the first `length` bytes
+        /// of `path` (which must not be changed or kept), i.e. whether the section can end before one of them. If
+        /// not, the sections can present that part of the source in the form that it is stored in, where it is
+        /// stored (see [BasicCursor#storedBranch]): the consumer is then not asked about the branches in it, and
+        /// does not see their roots unless it walks what it is offered.
+        default boolean canEndUnder(byte[] path, int length)
+        {
+            return true;
+        }
     }
 
     private final BasicDeletionAwareTrie<T, D> trie;
@@ -65,6 +75,8 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
     /// The mapped content and deletion of the position of the source.
     private T content;
     private D deletion;
+    /// The depth of the root of the branch that the source is in, -1 if it is not in one.
+    private int branchDepth = -1;
     /// Whether the source is at the root of a branch that no section has presented yet.
     private boolean atNextBoundary;
     /// The section that was taken last.
@@ -116,6 +128,25 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
 
     /// Called when the walk has reached the end of the source.
     protected void onExhausted()
+    {
+    }
+
+    /// Whether the sections can present what the source has below a position in the form that it is stored in, if
+    /// the source has it in one (see [BasicCursor#storedBranch]). If they do and the consumer takes the stored form,
+    /// what is below the position is not walked and thus not mapped, so this can only be true if the mapping would
+    /// return it all as it is.
+    ///
+    /// @param insideBranch whether the position is at or below the root of a branch; if not, what is below it has
+    ///                     whole branches, whose roots are then not given to [#mapBoundary]
+    protected boolean canPresentStored(boolean insideBranch)
+    {
+        return false;
+    }
+
+    /// Called when the consumer has taken what is below the current position of the walk in the form that it is
+    /// stored in, in place of walking it. The path of the position is the first `length` bytes of `path`, which
+    /// must not be changed or kept.
+    protected void onStoredTaken(boolean insideBranch, byte[] path, int length)
     {
     }
 
@@ -202,6 +233,7 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
 
     private void atBoundary(T sourceContent, D sourceDeletion)
     {
+        branchDepth = Cursor.depth(position);
         content = mapBoundary(sourceContent, path, Cursor.depth(position));
         deletion = sourceDeletion != null ? mapDeletion(sourceDeletion) : null;
     }
@@ -220,17 +252,26 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
         }
         else
             next = source.advance();
+        return movedInSection(next, end);
+    }
 
+    /// Brings the path and the mapped content up to the position that the source has moved to inside a section, and
+    /// returns the new position for the section, see [#advanceInSection].
+    private long movedInSection(long next, SectionEnd<? super T> end)
+    {
         position = next;
         if (Cursor.isExhausted(next))
         {
             content = null;
             deletion = null;
+            branchDepth = -1;
             onExhausted();
             return next;
         }
 
         int depth = Cursor.depth(next);
+        if (depth <= branchDepth)
+            branchDepth = -1;
         if (depth > 0)
             setPathByte(depth - 1, Cursor.incomingTransition(next));
 
@@ -331,6 +372,30 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
             ++descended;
             return sectionPosition = followingSource() ? startPosition
                                                        : Cursor.encode(descended, path[descended - 1] & 0xFF, Cursor.direction(startPosition));
+        }
+
+        @Override
+        public OnDiskCursor<?> storedBranch()
+        {
+            if (!followingSource() || done)
+                return null;
+            boolean insideBranch = branchDepth >= 0;
+            if (!canPresentStored(insideBranch))
+                return null;
+            // What is not inside a branch has the roots of branches, which the section may have to end before.
+            if (!insideBranch && end.canEndUnder(path, Cursor.depth(position)))
+                return null;
+            return source.storedBranch();
+        }
+
+        @Override
+        public long skipBranch()
+        {
+            assert followingSource() && !done;
+            onStoredTaken(branchDepth >= 0, path, Cursor.depth(position));
+            sectionPosition = movedInSection(source.skipBranch(), end);
+            done = Cursor.isExhausted(sectionPosition);
+            return sectionPosition;
         }
 
         @Override

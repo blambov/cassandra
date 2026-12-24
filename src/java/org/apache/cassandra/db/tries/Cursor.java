@@ -369,6 +369,12 @@ interface Cursor<T> extends BasicCursor<T>
     ///         `compare(returnedSkipPosition, encodedSkipPosition) >= 0`.
     long skipTo(long encodedSkipPosition);
 
+    @Override
+    default long skipBranch()
+    {
+        return skipTo(positionForSkippingBranch(encodedPosition()));
+    }
+
     /// A version of [#skipTo] which checks if the requested position is ahead of the cursor's current position and only
     /// advances if it is. This can only be used if the [#skipTo] instruction is issued from a position that is behind
     /// this cursor's (i.e. if the [#skipTo] request is to descend, it is assumed to descend from a position _before_

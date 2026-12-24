@@ -210,6 +210,13 @@ implements Cursor<T>
         {
             return set.precedingIncluded();
         }
+
+        @Override
+        public OnDiskCursor<?> storedBranch()
+        {
+            // When the set is ahead it has no position below the current one, all of whose branch is thus inside it.
+            return state == State.SET_AHEAD ? source.storedBranch() : null;
+        }
     }
 
     /// A variation of the intersection cursor that only returns content when it falls strictly inside the boundaries

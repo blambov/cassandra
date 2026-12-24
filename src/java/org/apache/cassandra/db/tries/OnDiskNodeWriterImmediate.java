@@ -60,6 +60,11 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
 
     private OnDiskCursor.ChildOrder childOrder = OnDiskCursor.ChildOrder.FIRST_CLOSEST;
 
+    /// The length of the longest stored branch that is taken, which bounds the work of finding where one begins.
+    private static final int MAX_STORED_BRANCH_LENGTH = 1 << 16;
+    /// Where a stored branch is copied on its way to the output.
+    private byte[] storedBranch;
+
     public OnDiskNodeWriterImmediate(DataOutputPlus out, OnDiskTrieWriter.DataSerializer<T> serializer)
     {
         super(out, serializer);
@@ -79,6 +84,9 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
         long[] childPositions = NO_POSITIONS;
         byte[] childTransitions = NO_TRANSITIONS;
         int childCount = 0;
+        /// True if the children of the node were written as a stored branch, which ends with the node that lists
+        /// them (see [#attachStoredBranch]).
+        boolean storedChildren = false;
         /// The position of the root of the node's alternate branch, 0 if it has none.
         long alternateBranch = 0;
 
@@ -98,6 +106,7 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
         void reset()
         {
             childCount = 0;
+            storedChildren = false;
             descentContent = null;
             ascentContent = null;
             alternateBranch = 0;
@@ -130,7 +139,28 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
     @Override
     boolean hasChildren(Node<T> node)
     {
-        return ((PathNode<T>) node).childCount > 0;
+        PathNode<T> pathNode = (PathNode<T>) node;
+        return pathNode.childCount > 0 || pathNode.storedChildren;
+    }
+
+    @Override
+    int maxStoredBranchLength(OnDiskCursor.ChildOrder childOrder)
+    {
+        return childOrder == this.childOrder ? MAX_STORED_BRANCH_LENGTH : 0;
+    }
+
+    @Override
+    void attachStoredBranch(Node<T> node, OnDiskCursor<?> source, long start) throws IOException
+    {
+        PathNode<T> pathNode = (PathNode<T>) node;
+        assert pathNode.childCount == 0 && !pathNode.storedChildren;
+        int length = source.storedBranchLength(start);
+        if (storedBranch == null || storedBranch.length < length)
+            storedBranch = new byte[Math.max(length, 256)];
+        source.copyStoredBranch(start, storedBranch, 0);
+        // The branch ends with the node that lists the children, which is where the node's own bytes begin.
+        target.write(storedBranch, 0, length);
+        pathNode.storedChildren = true;
     }
 
     @Override
@@ -148,11 +178,11 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
         if (chainStart <= heldBelowDepth)
             releaseHeld(node);
 
-        boolean hasChildren = node.childCount > 0;
+        boolean hasChildren = node.childCount > 0 || node.storedChildren;
         boolean hasPayload = node.descentContent != null || node.ascentContent != null || node.alternateBranch > 0;
         assert hasChildren || hasPayload;
 
-        if (hasChildren)
+        if (node.childCount > 0)
             writeChildren(node);
 
         if (hasPayload)

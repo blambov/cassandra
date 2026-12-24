@@ -45,7 +45,7 @@ import org.apache.cassandra.io.util.SequentialWriter;
 /// reports.
 public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
 {
-    public interface DataSerializer<T>
+    public interface DataSerializer<T> extends OnDiskContentForm
     {
         /// Writes `value` to `out`. The writer takes the content's length from how far `out` moved.
         ///
@@ -89,6 +89,33 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
         /// readers of the branch take the context for its content (see [OnDiskCursor.DataDeserializer#contextSize]),
         /// and what a serializer of the branch that shares state with the serializer of the other trie must go by.
         default void started()
+        {
+        }
+
+        /// Called before a stored branch is taken for a position, when all content at or above the position has
+        /// been [#reached], if the content of the branch was written with a context: the values of `context` from
+        /// `offset` are the context that the branch was written with, i.e. the one its reader had below the
+        /// position. Returns whether the readers of the trie that is being written will have the same context
+        /// there, which is what the branch needs to be read as it was. The serializer can bring this about with
+        /// what it is still to write of the content above; if it cannot, the branch is taken only if
+        /// [#contextContent] gives content that does.
+        default boolean hasContext(long[] context, int offset)
+        {
+            return false;
+        }
+
+        /// Content that gives the given context to what is below it and is nothing else, i.e. for which the
+        /// deserializer changes the context and returns null. The writer places it at a position that has no content
+        /// when the branch that it takes for the position needs it (see [#hasContext]), and gives it to [#reached]
+        /// and [#serialize] like any other content. Null, the default, if there is no such content.
+        default T contextContent(long[] context, int offset)
+        {
+            return null;
+        }
+
+        /// Tells the serializer that a stored branch of the given length was taken for the position that the walk
+        /// is at, i.e. that content which it is not given is written below that position.
+        default void storedBranchTaken(long length)
         {
         }
     }

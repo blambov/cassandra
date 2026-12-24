@@ -94,6 +94,31 @@ interface BasicCursor<T> extends Closeable
         return advance();
     }
 
+    /// If everything below the current position is a branch of a stored trie that this cursor presents as it is,
+    /// returns the cursor of that trie, which is positioned on the root of the branch. Otherwise, i.e. if this is not
+    /// a view of stored tries, or if what it presents below the position differs in any way from what is stored
+    /// there (in its paths, in its content, in what applies to that content), returns null, which is the default.
+    ///
+    /// This is an optional optimization for consumers that write the trie in the form that it is stored in, e.g. a
+    /// compaction: they can copy the stored form of the branch (see [OnDiskCursor#storedBranchStart]) instead of
+    /// walking it, and move on with [#skipBranch]. What the cursor presents at the current position itself, e.g. its
+    /// content, is not part of the branch. The returned cursor is only to be used to read the branch, and must not
+    /// be moved.
+    default OnDiskCursor<?> storedBranch()
+    {
+        return null;
+    }
+
+    /// Advance past everything below the current position, i.e. to the position that [#advance] would reach from
+    /// the last position of the branch. Only supported by the cursors that can return a [#storedBranch], and by all
+    /// full cursors.
+    ///
+    /// @return encoded position after the advance (see [#encodedPosition()]).
+    default long skipBranch()
+    {
+        throw new UnsupportedOperationException();
+    }
+
     /// Advance all the way to the next node with non-null content.
     ///
     /// It is an error to call this after the trie has already been exhausted (i.e. when `depth() == -1`);

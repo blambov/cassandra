@@ -370,6 +370,22 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
     }
 
     @Override
+    public OnDiskCursor<?> storedBranch()
+    {
+        // The other sources are at later positions if they are not at this one, and then have nothing below it.
+        return branchHasMultipleSources() ? null : head.storedBranch();
+    }
+
+    @Override
+    public long skipBranch()
+    {
+        if (branchHasMultipleSources())
+            throw new UnsupportedOperationException();
+        contentCollected = false;
+        return maybeSwapHead(head.skipBranch());
+    }
+
+    @Override
     public long encodedPosition()
     {
         return currentPosition;
@@ -522,6 +538,19 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
             }
 
             @Override
+            public OnDiskCursor<?> storedBranch()
+            {
+                return cursor.storedBranch();
+            }
+
+            @Override
+            public long skipBranch()
+            {
+                boundaryFetched = false;
+                return position = cursor.skipBranch();
+            }
+
+            @Override
             public void close()
             {
                 cursor.close();
@@ -586,6 +615,21 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
         {
             leavePosition();
             return super.advanceMultiple(receiver);
+        }
+
+        @Override
+        public OnDiskCursor<?> storedBranch()
+        {
+            // A deletion of another source that covers the position applies to what its branch has. One of the same
+            // source does not, but what it becomes after the branch is only known by walking it.
+            return coveringCount == 0 && (currentPosition & Cursor.MAY_HAVE_DELETION_BIT) == 0 ? super.storedBranch() : null;
+        }
+
+        @Override
+        public long skipBranch()
+        {
+            leavePosition();
+            return super.skipBranch();
         }
 
         /// The boundaries at the position that the walk is leaving determine the deletions that cover what follows.

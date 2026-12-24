@@ -24,9 +24,11 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.io.util.RebufferingInputStream;
+import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
@@ -173,6 +175,9 @@ public class OnDiskCursor<T> implements Cursor<T>
         this.childIndexDirection = childOrder.indexDirection(direction);
         this.contextSize = deserializer.contextSize();
         this.flatContext = contentStyle == ContentStyle.RANGE;
+        this.storedFormat = contentStyle == ContentStyle.UNORDERED || contentStyle == ContentStyle.ALTERNATE_BRANCH
+                            ? deserializer.storedFormat()
+                            : null;
         if (contextSize > 0)
         {
             // An ordered trie presents the content of a node after its branch when it is walked in reverse, which
@@ -244,7 +249,7 @@ public class OnDiskCursor<T> implements Cursor<T>
         }
     }
 
-    public interface DataDeserializer<T>
+    public interface DataDeserializer<T> extends OnDiskContentForm
     {
         T deserialize(DataInputPlus rdr, int length) throws IOException;
 
@@ -309,6 +314,9 @@ public class OnDiskCursor<T> implements Cursor<T>
     ///
     /// Null once the cursor has been closed, which is what makes [#close] idempotent.
     Rebufferer rebufferer;
+    /// Another one, taken when the first stored span is copied (see [#copyStored]), which reads the file in sequence
+    /// and is not to disturb what the walk holds of it. Given back on [#close].
+    private Rebufferer copyRebufferer;
     final ByteComparable.Version byteComparableVersion;
     final ContentStyle contentStyle;
     final boolean swapContentSides;
@@ -340,6 +348,10 @@ public class OnDiskCursor<T> implements Cursor<T>
     final int contextSize;
     /// Whether all content is read with the context of the cursor's root, which is the case in range tries.
     final boolean flatContext;
+    /// The form in which the content is stored, if the stored branches of the trie can be copied (see
+    /// [OnDiskContentForm#storedFormat]). Null if not, which is always the case for the styles in which a position
+    /// has content after its branch.
+    final Object storedFormat;
     /// The contexts given by the content on the path to the current position, null if there is no context. Each
     /// entry is the depth of the node that gave the context followed by its [#contextSize] values (see
     /// [#contextOffset]). The first one is the context that applies at the root of the cursor, with the depth -1,
@@ -370,6 +382,10 @@ public class OnDiskCursor<T> implements Cursor<T>
     long currentFullNodePostCodePos;   // for tails
     int currentFullNodeCode;
 
+    /// Where the span of the children of the node that the cursor is positioned on starts, if the node has a span
+    /// node (see [OnDiskWriteNodeType#writeSpan]); -1 if not.
+    long spanStart = -1;
+
     long descendInto(long encodedPosition, long nodePos)
     {
         return descendInto(encodedPosition, nodePos - 1, readByteBefore(nodePos));
@@ -379,6 +395,7 @@ public class OnDiskCursor<T> implements Cursor<T>
     {
         this.currentFullNodePostCodePos = postCodePos;
         this.currentFullNodeCode = nodeCode;
+        this.spanStart = -1;
         this.content = null;
         // Both flags are set by the node implementation below; until they are, this node is known to have neither
         // content nor a deletion branch.
@@ -424,6 +441,26 @@ public class OnDiskCursor<T> implements Cursor<T>
     void descendPostPrefixToEmpty()
     {
         this.currentImpl = OnDiskReadNodeType.LEAF;
+    }
+
+    /// Moves on from a span node to the node that it precedes, which ends at `nodePos`. Like a relay, a span node
+    /// that is where the full node starts is not what describes the node.
+    void descendPostSpan(long nodePos)
+    {
+        boolean adjustFullPos = postCodePos == currentFullNodePostCodePos;
+
+        this.nodeCode = readByteBefore(nodePos);
+        this.postCodePos = nodePos - 1;
+        if (nodeCode == OnDiskWriteNodeType.SPAN_BITS)
+            throw corrupt("span node after span node at " + nodePos);
+
+        if (adjustFullPos)
+        {
+            currentFullNodePostCodePos = postCodePos;
+            currentFullNodeCode = nodeCode;
+        }
+        this.currentImpl = OnDiskReadNodeType.selectNodeImpl(nodeCode);
+        this.currentImpl.load(this); // may modify currentEncodedPosition
     }
 
     public T content()
@@ -539,6 +576,156 @@ public class OnDiskCursor<T> implements Cursor<T>
     public Cursor<T> tailCursor(Direction direction)
     {
         return new OnDiskCursor<>(this, direction);
+    }
+
+    // Stored branches
+
+    /// The number of levels of nodes that a stored branch is followed for when it is checked.
+    private static final int MAX_STORED_BRANCH_DEPTH = 256;
+
+    @Override
+    public OnDiskCursor<?> storedBranch()
+    {
+        return storedFormat != null && currentImpl != OnDiskReadNodeType.LEAF && !Cursor.isExhausted(currentEncodedPosition)
+               ? this
+               : null;
+    }
+
+    @Override
+    public long skipBranch()
+    {
+        // No entry is made for the children of a node until the walk descends into one of them.
+        return ascend();
+    }
+
+    /// The position where the stored form of everything below the current position begins, if that is one piece of
+    /// at most `maxLength` bytes that depends on nothing but the context below the position (see
+    /// [OnDiskReadNodeType#branchStart]); -1 if not. The piece is the node that lists the children of the position,
+    /// with everything below it, without the content at the position: see [#storedBranchLength] and
+    /// [#copyStoredBranch]. Only to be called when [#storedBranch] gives this cursor.
+    ///
+    /// A piece is only found if all of it is in the buffer that has its end, which is the case for what a node
+    /// writer has placed as a whole: [OnDiskNodeWriterPageAware] does not let it cross pages.
+    long storedBranchStart(int maxLength)
+    {
+        // The bytes of the node are the ones before its code, which is not in the file for a position inside a
+        // chain node.
+        seekTo(postCodePos);
+        int postCode = (int) (postCodePos - currentBufferOffset);
+        int lowest = Math.max(postCode + 1 - maxLength, 0);
+
+        // The nodes are read from an array, which is much faster than from the buffer: its own if it has one, or
+        // else one that is given the end of what precedes the node, and more of it if the branch turns out to
+        // begin before that.
+        if (currentBuffer.hasArray())
+        {
+            storedBytes = currentBuffer.array();
+            storedBytesBase = currentBuffer.arrayOffset();
+            int start = OnDiskReadNodeType.branchStart(storedBytes, nodeCode, storedBytesBase + postCode, storedBytesBase + lowest, MAX_STORED_BRANCH_DEPTH);
+            return start >= 0 ? currentBufferOffset + start - storedBytesBase : -1;
+        }
+
+        int window = Math.max(postCode - STORED_BRANCH_WINDOW, lowest);
+        while (true)
+        {
+            int length = postCode - window;
+            if (storedScratch.length < length)
+                storedScratch = new byte[Math.max(length, storedScratch.length * 2)];
+            FastByteOperations.copy(currentBuffer, window, storedScratch, 0, length);
+            storedBytes = storedScratch;
+            storedBytesBase = -window;
+            int start = OnDiskReadNodeType.branchStart(storedScratch, nodeCode, length, 0, MAX_STORED_BRANCH_DEPTH);
+            if (start >= 0)
+                return currentBufferOffset + window + start;
+            if (start == OnDiskReadNodeType.NOT_ONE_PIECE || window == lowest)
+                return -1;
+            window = Math.max(postCode - 4 * length, lowest);
+        }
+    }
+
+    /// What [#storedBranchStart] reads at first of what precedes a node, if it has to copy it.
+    private static final int STORED_BRANCH_WINDOW = 512;
+    /// The array that [#storedBranchStart] last read nodes from, and the index in it of the byte at the start of
+    /// the buffer that it was called for, from which [#copyStoredBranch] takes what was found.
+    private byte[] storedBytes;
+    private int storedBytesBase;
+    private byte[] storedScratch = new byte[0];
+
+    /// The length of the stored form of the branch below the current position, where `start` is what
+    /// [#storedBranchStart] gave.
+    int storedBranchLength(long start)
+    {
+        return (int) (postCodePos + 1 - start);
+    }
+
+    /// Copies the stored form of the branch below the current position, where `start` is what [#storedBranchStart]
+    /// has just given, to `target` from `offset`. What is copied is a node that a pointer, or a node that expects one
+    /// directly before it, can lead to.
+    void copyStoredBranch(long start, byte[] target, int offset)
+    {
+        int length = (int) (postCodePos - start);
+        System.arraycopy(storedBytes, (int) (start - currentBufferOffset) + storedBytesBase, target, offset, length);
+        // The code of the node, which is not in the file if the position is inside a chain node.
+        target[offset + length] = (byte) nodeCode;
+    }
+
+    /// Where the span of the children of the current position starts, if the node at the position has one: the
+    /// children were then all written before the node and away from it, and everything from this position to the
+    /// end of the last of them (see [#storedSpanChildren]) is their branches and nothing else. A writer can thus copy
+    /// that range as it is and make a node that lists the children where the copy has them, which is how it takes
+    /// what is too large to be stored in one piece (see [#storedBranchStart]). -1 if the node has no span. Only to
+    /// be called when [#storedBranch] gives this cursor.
+    long storedSpanStart()
+    {
+        return spanStart;
+    }
+
+    /// Lists the children of the current position, for a node that has a span ([#storedSpanStart]): gives their
+    /// transitions and their positions in the order that the node lists them in, i.e. starting with the one closest
+    /// to the node, and returns their number, which is at most 256. Returns -1 if the node does not list its
+    /// children by their transitions, or if any of them is not inside the span, whose end is then not known.
+    int storedSpanChildren(long[] positions, byte[] transitions)
+    {
+        int count = OnDiskReadNodeType.listChildren(this, nodeCode, postCodePos, positions, transitions);
+        for (int i = 0; i < count; ++i)
+            if (positions[i] <= spanStart || positions[i] > postCodePos)
+                return -1;
+        return count;
+    }
+
+    /// Copies the bytes of the file from `start` to `end` to the given output, without moving this cursor or
+    /// replacing what it holds of the file.
+    void copyStored(long start, long end, DataOutputPlus out) throws IOException
+    {
+        if (copyRebufferer == null)
+            copyRebufferer = rebuffererFactory.instantiateRebufferer(true);
+        long pos = start;
+        while (pos < end)
+        {
+            Rebufferer.BufferHolder holder = copyRebufferer.rebuffer(pos);
+            try
+            {
+                ByteBuffer buffer = holder.buffer().duplicate();
+                int inBuffer = (int) (pos - holder.offset());
+                int count = (int) Math.min(end - pos, buffer.limit() - inBuffer);
+                if (count <= 0)
+                    throw corrupt("read past the end of the data, at position " + pos);
+                buffer.limit(inBuffer + count).position(inBuffer);
+                out.write(buffer);
+                pos += count;
+            }
+            finally
+            {
+                holder.release();
+            }
+        }
+    }
+
+    /// The offset in [#contexts] of the context that applies below the current position, i.e. the one that the
+    /// stored branch below it was written with. Only to be called if there are contexts.
+    int storedBranchContext()
+    {
+        return contextOffset(contextBelowPosition());
     }
 
     /// The position of the alternate branch the current node carries in its ascent-side content slot, or [#NO_CHILD]
@@ -894,6 +1081,12 @@ public class OnDiskCursor<T> implements Cursor<T>
         Rebufferer toRelease = rebufferer;
         rebufferer = null;
         toRelease.closeReader();
+        if (copyRebufferer != null)
+        {
+            toRelease = copyRebufferer;
+            copyRebufferer = null;
+            toRelease.closeReader();
+        }
     }
 
     /// Used for debugging.

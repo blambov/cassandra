@@ -38,6 +38,19 @@ abstract class CollectionMergeCursor<T, C extends Cursor<T>> extends BasicCollec
     }
 
     @Override
+    public OnDiskCursor<?> storedBranch()
+    {
+        // The merges of full cursors do more to what their sources have than the one of basic ones.
+        return null;
+    }
+
+    @Override
+    public long skipBranch()
+    {
+        return skipTo(Cursor.positionForSkippingBranch(encodedPosition()));
+    }
+
+    @Override
     public long skipTo(long encodedSkipPosition)
     {
         // We need to advance all cursors that stand before the requested position.

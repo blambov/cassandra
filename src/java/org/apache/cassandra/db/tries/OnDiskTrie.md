@@ -213,6 +213,22 @@ Example: `34 12 02 07 01 F7` encodes a node of a deletion-aware trie with the li
 the node immediately preceding it), whose deletion branch's root is `0x1234` bytes before the start of this node.
 Without children, the deletion branch would immediately precede the node, which would be encoded as `00 07 01 F6`.
 
+A generic content node always has content in at least one of its slots. The code with the prefix flag alone is the
+span node described below, and the one with no flag is not written.
+
+### Span nodes (code `11110001`)
+
+`<distance> 11110001`
+
+A span node says where the children of a node are when they were all written before the node and away from it (see
+"Spans" below). It holds the distance between its own start and the start of the span of the children, as an unsigned
+integer of 6 bytes, stored reversed like a pointer. It is written directly after the node that lists the children (or
+after the relay to an only child whose transition is folded into its chain), before the node's content, and like a
+relay it is not a node of the trie: readers note the span and go on to the node before it.
+
+The span ends where the last of the children does. Everything in it belongs to the branches of the children, and
+nothing of these branches is outside it.
+
 ### Relay nodes (code `11111bbb`)
 
 `<pointer> 11111bbb`
@@ -539,6 +555,24 @@ The writing and sizing of a branch are recursive, and the depth of a branch that
 the page size. To make sure the recursion cannot exceed the stack, a branch whose depth of in-memory nodes exceeds a
 fixed limit is also laid out, in the same way as if it had become bigger than a page.
 
+#### Spans
+
+The children of a node that is laid out are written within one stretch of the file. While the walk is below a node,
+everything that is written is a part of the branch of one of its children: nodes are only written when a node below
+is completed and laid out, and the layout of the node itself, when the walk leaves it, writes all that is left of its
+children. The node is not in that stretch. It is written later, in the piece that it shares with its siblings, and
+what the siblings have written in the meantime lies in between.
+
+The page-aware construction can record this _span_ of the children (`PAGE_AWARE_WITH_SPANS`): it writes a span node
+with the start of the span for every node that is laid out, when the node is completed, with all of its children
+written. The span ends with the last of the children. A node that is laid out later, because it has outgrown a page,
+gets no span node: what its siblings wrote comes before its children then. Neither does a node of a deletion-aware
+trie during whose walk a deletion branch that belongs to a node above it was written to the file, nor any node of a
+deletion branch.
+
+Spans, and the branches that are written as a whole, are what lets the content of one trie be copied into another
+without being read: see "Copying stored branches" below.
+
 ## Consuming
 
 Consuming a trie is by creating an `OnDiskTrie` over a given file, which in turn will create an `OnDiskCursor` to 
@@ -608,6 +642,44 @@ too late for the content of the branch; cursors over such tries reject deseriali
 
 A writer can leave out content that has nothing below it in its trie. A node can still have a deletion branch then,
 which must therefore not be written against the content that is left out.
+
+## Copying stored branches
+
+All pointers are distances to something that was written earlier, so a part of the file that has a node together with
+everything that the node leads to is that branch wherever it is placed. A writer that is given a trie to write (e.g.
+a compaction, which writes a merge of tries) uses this to take what the trie has in stored form as it is stored, in
+place of walking it and serializing its content again.
+
+The cursors say where this can be done: `BasicCursor.storedBranch` gives the cursor of the stored trie if everything
+below the current position is a branch of that trie, presented as it is. A cursor over a file gives itself. A merge
+gives what its source gives for a branch that none of its other sources has anything in, and that no deletion of
+another source covers; an intersection for a branch that is wholly inside it; the view of a deletion-aware trie as a
+basic one where the walk is not under the root of a deletion branch. Views that change what they present give
+nothing. The trie writer asks at every position, after the position's own content is dealt with, and takes what it
+is offered if it can:
+
+- A branch that was written as a whole is one piece of the file that ends with the node listing the children of the
+  position. The writer finds where it begins by following its nodes, which also establishes that it is one piece:
+  every child must end where what follows it in the node's list begins. The piece is copied and placed like any
+  other branch that the writer has completed. A position inside a chain node has no node code of its own in the
+  file; the rest of the chain is copied with the code that it would have. Only pieces that are within one buffer of
+  the source (a page of a file) and no longer than a page of the result are taken, and none that have an alternate
+  branch.
+- The children of a node with a span node are copied as their span, whatever its length, and a node listing them
+  where the copy has them is made in place of the one that the source has. Spans of 16 pages or more are placed at
+  the offset in the page that they have in their source, to keep what is in them within pages; shorter ones are
+  placed where the output is, and some of what is in them then crosses pages.
+
+Everything else is walked: the nodes above the ones with spans, the nodes without a recorded span, and the positions
+at which the source is not the only one to have something. After a branch is taken the walk continues with
+`BasicCursor.skipBranch`.
+
+What is copied was written by the serializer of another trie. The two must write the same bytes for the same content,
+which they tell by `storedFormat`: the writer takes branches only from cursors whose deserializer gives an object that
+is equal to the one of its serializer. If the content depends on the content above it, a copied branch was written
+against the context that its source had at that point. The serializer is asked whether the trie that is being
+written gives the same one there (`hasContext`), and can provide content that makes it so (`contextContent`), which
+the writer places at the root of what it copies if the position has no content; otherwise the branch is walked.
 
 ## Range and deletion-aware tries
 

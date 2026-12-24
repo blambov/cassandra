@@ -326,6 +326,9 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
         private int branchDepth = -1;
         /// The last position given to the branch writer.
         private long branchPosition;
+        /// Whether the serializer says that stored branches can be taken as they are, in which case the cursor is
+        /// asked for them.
+        private final boolean takesStoredBranches;
 
         /// Gives the transitions that the cursor takes inside a deletion branch to both writers.
         private final BasicCursor.TransitionsReceiver bothWriters = new BasicCursor.TransitionsReceiver()
@@ -356,6 +359,7 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
                         Predicate<? super D> shouldPreserveDeletionWithoutChildren)
         {
             super(nodeWriter, deletionSerializer, shouldPreserveLiveWithoutChildren, shouldPreserveDeletionWithoutChildren);
+            this.takesStoredBranches = nodeWriter.serializer.storedFormat() != null;
         }
 
         /// Serialize the given trie. A writer can write several tries this way, one after the other.
@@ -387,12 +391,27 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
                         branchWriter.content(deletion, position);
                     }
 
-                    position = branchDepth < 0 ? step(c, position) : stepInBranch(c, position);
+                    if (branchDepth >= 0)
+                        position = stepInBranch(c, position);
+                    else if (takeStoredBranch(c))
+                        position = moveTo(c.skipBranch(), position);
+                    else
+                        position = step(c, position);
                 }
                 while (!Cursor.isExhausted(position));
             }
             // An empty trie leaves the stream untouched and has no root.
             return rootPosition;
+        }
+
+        /// Takes what is below the position of the cursor in its stored form, if the cursor has it as that and it can
+        /// be written as it is (see [BasicCursor#storedBranch] and [OnDiskBaseTrieWriter#takeStoredBranch]).
+        private boolean takeStoredBranch(BasicDeletionAwareCursor<T, D> c) throws IOException
+        {
+            if (!takesStoredBranches)
+                return false;
+            OnDiskCursor<?> stored = c.storedBranch();
+            return stored != null && takeStoredBranch(stored);
         }
 
         /// The walk is at the root of a deletion branch: prepare both writers for it.
