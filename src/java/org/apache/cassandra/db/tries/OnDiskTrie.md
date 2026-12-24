@@ -214,7 +214,7 @@ the node immediately preceding it), whose deletion branch's root is `0x1234` byt
 Without children, the deletion branch would immediately precede the node, which would be encoded as `00 07 01 F6`.
 
 A generic content node always has content in at least one of its slots. The code with the prefix flag alone is the
-span node described below, and the one with no flag is not written.
+span node, and the one with no flag the scattered marker, both described below.
 
 ### Span nodes (code `11110001`)
 
@@ -227,7 +227,26 @@ after the relay to an only child whose transition is folded into its chain), bef
 relay it is not a node of the trie: readers note the span and go on to the node before it.
 
 The span ends where the last of the children does. Everything in it belongs to the branches of the children, and
-nothing of these branches is outside it.
+nothing of these branches is outside it. The top bit of the distance is set if any of these branches has an alternate
+branch in it.
+
+### Scattered markers (code `11110000`)
+
+`11110000`
+
+A scattered marker is one byte in the place of a span node. It says that the node which lists the children is not
+the end of _one piece_ that has everything below the node and nothing else. What is below a node is one piece if the
+branch of its closest child ends where the node that lists the children begins, the branch of every other child ends
+where the branch of the child listed before it begins, the same holds for every node in these branches, and none of
+them has an alternate branch: there is then no relay, no span node, no marker and no padding in it. (The alternate
+branch of the node itself is not among what is below it.) A node that has a span node, or a relay in the place of
+its closest child, is thereby known not to end such a piece, and has no marker. Like a span node, the marker is not
+a node of the trie.
+
+All writers keep to this exactly: a node that has none of the three is the end of one piece, and one that has a
+marker or a relay is not. A span node is recorded when the children of a node are placed; what is below such a node
+is not treated as one piece by anything above it, also where the node ends up directly after its children. A reader
+thus knows a piece without reading it (see "Copying stored branches" below).
 
 ### Relay nodes (code `11111bbb`)
 
@@ -255,7 +274,8 @@ The format carries no in-band version. The format that contains a trie -- the me
 commit-log version of a record -- determines how it is written, and every change to this format must be gated by a
 change of that containing version. Relay nodes are only written by the page-aware construction; the node code 
 `11111xxx` was reserved before they were introduced, so a reader built for the earlier layout rejects a trie that 
-contains them as corrupt rather than misreading it.
+contains them as corrupt rather than misreading it. Span nodes and scattered markers have the codes of prefix nodes
+without content, which no writer produced before them.
 
 ### Example
 
@@ -659,16 +679,18 @@ nothing. The trie writer asks at every position, after the position's own conten
 is offered if it can:
 
 - A branch that was written as a whole is one piece of the file that ends with the node listing the children of the
-  position. The writer finds where it begins by following its nodes, which also establishes that it is one piece:
-  every child must end where what follows it in the node's list begins. The piece is copied and placed like any
-  other branch that the writer has completed. A position inside a chain node has no node code of its own in the
-  file; the rest of the chain is copied with the code that it would have. Only pieces that are within one buffer of
-  the source (a page of a file) and no longer than a page of the result are taken, and none that have an alternate
-  branch.
+  position. That it is one, with nothing else and no alternate branch in it, is what the absence of a scattered
+  marker, a span node and a relay says (see "Scattered markers" above), so the branch is not read to establish it.
+  The piece begins where the child that was written first does, which is the one that the node lists last, and so
+  on down from that child: only the nodes on that way are read. The piece is copied and placed like any other
+  branch that the writer has completed. A position inside a chain node has no node code of its own in the file; the
+  rest of the chain is copied with the code that it would have. Only pieces that are within one buffer of the source
+  (a page of a file) and no longer than a page of the result are taken.
 - The children of a node with a span node are copied as their span, whatever its length, and a node listing them
   where the copy has them is made in place of the one that the source has. Spans of 16 pages or more are placed at
   the offset in the page that they have in their source, to keep what is in them within pages; shorter ones are
-  placed where the output is, and some of what is in them then crosses pages.
+  placed where the output is, and some of what is in them then crosses pages. A span that has an alternate branch
+  in it is not taken.
 
 Everything else is walked: the nodes above the ones with spans, the nodes without a recorded span, and the positions
 at which the source is not the only one to have something. After a branch is taken the walk continues with

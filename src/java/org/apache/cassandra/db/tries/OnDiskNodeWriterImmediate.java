@@ -40,6 +40,9 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 /// descendants are held back in a buffer, and written out between the nested trie and the node when the walk leaves
 /// the node.
 ///
+/// Everything below a node is thus directly before it, as one piece. The only nodes that get a scattered marker
+/// ([OnDiskWriteNodeType#SCATTERED_BITS]) are the ones with an alternate branch somewhere below them.
+///
 /// Unlike [OnDiskNodeWriterPageAware], this does not fold the transition to a node's only child into the chain that
 /// starts the child (see [OnDiskNodeWriterPageAware#complete]): by the time a node is found to have no other
 /// children, the chain of its child is already in the output, complete with the node code that carries its length.
@@ -60,7 +63,10 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
 
     private OnDiskCursor.ChildOrder childOrder = OnDiskCursor.ChildOrder.FIRST_CLOSEST;
 
-    /// The length of the longest stored branch that is taken, which bounds the work of finding where one begins.
+    /// Whether the branch of the node last given to [#complete] has an alternate branch in it.
+    private boolean lastCompletedHasAlternate;
+
+    /// The length of the longest stored branch that is taken, which bounds what is held of one on its way.
     private static final int MAX_STORED_BRANCH_LENGTH = 1 << 16;
     /// Where a stored branch is copied on its way to the output.
     private byte[] storedBranch;
@@ -89,6 +95,10 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
         boolean storedChildren = false;
         /// The position of the root of the node's alternate branch, 0 if it has none.
         long alternateBranch = 0;
+        /// Whether the branch of one of the node's children has an alternate branch in it. Everything that is below
+        /// a node is written directly before it here, as one piece, so this is all that can make the node one that
+        /// is to have a scattered marker (see [OnDiskWriteNodeType#SCATTERED_BITS]).
+        boolean alternateBelow = false;
 
         void addChild(int transition, long position)
         {
@@ -110,6 +120,7 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
             descentContent = null;
             ascentContent = null;
             alternateBranch = 0;
+            alternateBelow = false;
         }
 
         @Override
@@ -184,10 +195,13 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
 
         if (node.childCount > 0)
             writeChildren(node);
+        if (node.alternateBelow)
+            target.writeByte(OnDiskWriteNodeType.SCATTERED_BITS);
 
         if (hasPayload)
             OnDiskWriteNodeType.writePayload(target, serializer, node.descentContent, node.ascentContent, node.alternateBranch, hasChildren);
 
+        lastCompletedHasAlternate = node.alternateBelow || node.alternateBranch > 0;
         node.reset();
 
         OnDiskWriteNodeType.writeChain(target, path, chainStart, chainEnd);
@@ -232,7 +246,9 @@ public final class OnDiskNodeWriterImmediate<T> extends OnDiskNodeWriter<T>
     void attachCompleted(Node<T> parent, int transition)
     {
         // The node just completed, together with the chain that leads to it, is the last thing written.
-        ((PathNode<T>) parent).addChild(transition, target.position());
+        PathNode<T> pathNode = (PathNode<T>) parent;
+        pathNode.addChild(transition, target.position());
+        pathNode.alternateBelow |= lastCompletedHasAlternate;
     }
 
     @Override

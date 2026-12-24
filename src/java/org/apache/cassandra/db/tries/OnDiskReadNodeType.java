@@ -609,10 +609,19 @@ enum OnDiskReadNodeType
                 // A span node, which can follow a payload: note the span and go on to the node that it precedes.
                 long spanNodeStart = state.postCodePos - OnDiskWriteNodeType.SPAN_BYTES;
                 long delta = spanNodeStart > 0 ? state.readSizedInt(state.postCodePos, OnDiskWriteNodeType.SPAN_BYTES) : 0;
+                state.spanHasAlternate = (delta & OnDiskWriteNodeType.SPAN_HAS_ALTERNATE) != 0;
+                delta &= ~OnDiskWriteNodeType.SPAN_HAS_ALTERNATE;
                 if (delta <= 0 || delta > spanNodeStart)
                     throw OnDiskCursor.corrupt("span node before position " + (state.postCodePos + 1) + " with distance " + delta);
                 state.spanStart = spanNodeStart - delta;
-                state.descendPostSpan(spanNodeStart);
+                state.descendPostMarker(spanNodeStart);
+                return;
+            }
+            if (state.nodeCode == OnDiskWriteNodeType.SCATTERED_BITS)
+            {
+                // A scattered marker, in the place of a span node: note it and go on to the node that it precedes.
+                state.scattered = true;
+                state.descendPostMarker(state.postCodePos);
                 return;
             }
             if (state.currentFullNodePostCodePos != state.postCodePos)
@@ -622,7 +631,7 @@ enum OnDiskReadNodeType
             boolean hasAscent = (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0;
             boolean hasDescent = (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) != 0;
             boolean hasChild = (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_CHILD) != 0;
-            // The writer only emits this code for content; with neither flag it is reserved for backtrack entries.
+            // With neither flag and a child the code would be that of a span node, which is dealt with above.
             if (!hasAscent && !hasDescent)
                 throw OnDiskCursor.corrupt("prefix node " + nodeCode + " with no content before position " + currentPos);
             state.nodeImplData = -1;
@@ -742,10 +751,12 @@ enum OnDiskReadNodeType
         @Override
         public long getFirstChild(OnDiskCursor<?> state, Direction direction, int nodeCode, long postCodePos)
         {
+            // A scattered marker and a span node are followed by the node that they are for.
+            if (nodeCode == OnDiskWriteNodeType.SCATTERED_BITS)
+                return postCodePos;
             boolean hasChild = (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_CHILD) != 0;
             if (!hasChild)
                 return OnDiskCursor.NO_CHILD;
-            // A span node is followed by the node that it is for.
             if (nodeCode == OnDiskWriteNodeType.SPAN_BITS)
                 return postCodePos - OnDiskWriteNodeType.SPAN_BYTES;
             boolean hasAscent = (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0;
@@ -884,7 +895,9 @@ enum OnDiskReadNodeType
 
     };
 
-    // prefix with no content and no child is used for backtrack entry to return ascent-side content
+    // The code of a prefix with no content and no child is used for the backtrack entries that return ascent-side
+    // content. In the file it is the scattered marker, which is never the node of a backtrack entry: a cursor moves
+    // on from it as soon as it is loaded.
     private static final int ASCENT_LEAF_CODE = OnDiskWriteNodeType.PREFIX_BITS;
 
     /// Record the content at `contentPos` to be presented on the return path of the cursor's current position, as a
@@ -971,8 +984,9 @@ enum OnDiskReadNodeType
     /// another kind that this does not follow. Returns [#BEFORE_LIMIT] if what is before the index `limit`, which is
     /// not read, would be needed to tell.
     ///
-    /// This reads the nodes as the methods of the types above do, without a cursor and from an array: it is run for
-    /// every branch that a writer may take as it is stored, and visits all nodes of the branch.
+    /// This reads the nodes as the methods of the types above do, without a cursor and from an array, and visits all
+    /// nodes of the branch. It establishes what the node writers say of a branch by leaving out the markers (see
+    /// [#pieceStart], which is what finds the branches that are taken), and is what that is checked against.
     static int branchStart(byte[] bytes, int nodeCode, int postCode, int limit, int depthLeft)
     {
         while (true)
@@ -993,10 +1007,13 @@ enum OnDiskReadNodeType
                 case 30:
                 {
                     // Content, directly preceded by the node that lists the children if there are any. One without
-                    // content is a span node, whose children are elsewhere.
+                    // content is a span node, whose children are elsewhere, or a scattered marker, which this does
+                    // not go by: it finds out what the marker claims.
                     if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0 || nodeCode == OnDiskWriteNodeType.SPAN_BITS)
                         return NOT_ONE_PIECE;
                     next = postCode;
+                    if (nodeCode == OnDiskWriteNodeType.SCATTERED_BITS)
+                        break;
                     if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) != 0)
                     {
                         next = skipContent(bytes, next, limit);
@@ -1020,6 +1037,162 @@ enum OnDiskReadNodeType
             postCode = next - 1;
             nodeCode = bytes[postCode] & 0xFF;
         }
+    }
+
+    /// The index in `bytes` where the stored form of the branch rooted at the given node begins, going by what the
+    /// node writers guarantee: a node that has neither a scattered marker ([OnDiskWriteNodeType#SCATTERED_BITS]) nor
+    /// a span node, and no relay in the place of its closest child, is directly preceded by everything that is
+    /// below it, as one piece with nothing else in it and no alternate branch. The piece begins where the branch of
+    /// the child that was written first does, which is the last one that the node lists, so only the nodes on the
+    /// way to that are read.
+    ///
+    /// The node is given as for [#branchStart], and must be one that a cursor has found to have no marker or span
+    /// node of its own (a cursor moves on from them when it loads the node); the ones of the nodes below it are
+    /// found here. Returns [#NOT_ONE_PIECE] if the branch is not stored in one such piece, and [#BEFORE_LIMIT] if
+    /// what is before the index `limit`, which is not read, would be needed to tell.
+    static int pieceStart(java.nio.ByteBuffer bytes, int nodeCode, int postCode, int limit)
+    {
+        while (true)
+        {
+            int next;
+            switch (nodeCode >> 3)
+            {
+                case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
+                {
+                    // A leaf: the code is the length of the content, which is all there is to it.
+                    int start = postCode - nodeCode;
+                    return start >= limit ? start : BEFORE_LIMIT;
+                }
+                case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15:
+                    // A chain: the transitions, directly preceded by the node that they lead to.
+                    next = postCode - (nodeCode & 63) - 1;
+                    break;
+                case 30:
+                {
+                    // Content, directly preceded by the node that lists the children if there are any. A span node
+                    // and a scattered marker have neither kind of content.
+                    if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) == 0
+                        || (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0)
+                        return NOT_ONE_PIECE;
+                    next = skipContent(bytes, postCode, limit);
+                    if (next < 0 || (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_CHILD) == 0)
+                        return next;
+                    break;
+                }
+                case 31:
+                    // What a relay leads to is stored elsewhere.
+                    return NOT_ONE_PIECE;
+                default:
+                    next = lastListedChild(bytes, nodeCode, postCode, limit);
+                    if (next < 0)
+                        return next;
+                    break;
+            }
+
+            // On to the node that ends at `next`, which has at least its code.
+            if (next <= limit)
+                return BEFORE_LIMIT;
+            postCode = next - 1;
+            nodeCode = bytes.get(postCode) & 0xFF;
+        }
+    }
+
+    /// The index where the child that a sparse, dense or bitmap node lists last ends, for [#pieceStart]:
+    /// [#NOT_ONE_PIECE] if the node has a relay in the place of its closest child.
+    private static int lastListedChild(java.nio.ByteBuffer bytes, int nodeCode, int postCode, int limit)
+    {
+        long delta;
+        int base;
+        switch (nodeCode >> 3)
+        {
+            case 28:
+            {
+                // bitmap
+                int bytesPerPointer = (nodeCode & 0b111) + 1;
+                if (postCode - 32 < limit)
+                    return BEFORE_LIMIT;
+                int length = 0;
+                for (int i = postCode - 32; i < postCode; i += 8)
+                    length += Long.bitCount(bytes.getLong(i));
+                if (length == 0)
+                    return NOT_ONE_PIECE;
+                int pointersEnd = postCode - 32;
+                base = pointersEnd - (length - 1) * bytesPerPointer;
+                if (base < limit)
+                    return BEFORE_LIMIT;
+                delta = length == 1 ? 0 : sizedInt(bytes, pointersEnd - (length - 2) * bytesPerPointer, bytesPerPointer);
+                break;
+            }
+            case 29:
+            {
+                // dense, which has a pointer for the closest child too, and never a relay
+                int bytesPerPointer = (nodeCode & 0b111) + 1;
+                base = postCode - 256 * bytesPerPointer;
+                if (base < limit)
+                    return BEFORE_LIMIT;
+                long notPresent = bytesPerPointer == 8 ? -1L : (1L << bytesPerPointer * 8) - 1;
+                int i = 255;
+                do
+                    delta = sizedInt(bytes, postCode - i * bytesPerPointer, bytesPerPointer);
+                while (delta == notPresent && --i >= 0);
+                if (i < 0)
+                    return NOT_ONE_PIECE;
+                return checkedChild(base, delta, limit);
+            }
+            default:
+            {
+                // sparse
+                int length = ((nodeCode >> 2) & 0b11111) + 2;
+                int bytesPerPointer = (nodeCode & 0b11) + 1;
+                int pointersEnd = postCode - length;
+                base = pointersEnd - (length - 1) * bytesPerPointer;
+                if (base < limit)
+                    return BEFORE_LIMIT;
+                delta = sizedInt(bytes, pointersEnd - (length - 2) * bytesPerPointer, bytesPerPointer);
+                break;
+            }
+        }
+
+        // The closest child, or a relay to it, ends where the node begins.
+        if (base <= limit)
+            return BEFORE_LIMIT;
+        if ((bytes.get(base - 1) & 0xFF) >> 3 == 31)
+            return NOT_ONE_PIECE;
+        return checkedChild(base, delta, limit);
+    }
+
+    private static int checkedChild(int base, long delta, int limit)
+    {
+        if (delta < 0 || delta >= base)
+            return NOT_ONE_PIECE;
+        int child = base - (int) delta;
+        return child > limit ? child : BEFORE_LIMIT;
+    }
+
+    /// The index where the content item that ends at `end` with its length begins, [#BEFORE_LIMIT] if that is
+    /// before `limit`.
+    private static int skipContent(java.nio.ByteBuffer bytes, int end, int limit)
+    {
+        if (end <= limit)
+            return BEFORE_LIMIT;
+        // The length is a vint that is stored reversed, with the byte that has its size last.
+        int vintLength = 1 + Integer.numberOfLeadingZeros(~(bytes.get(end - 1) << 24));
+        if (end - vintLength < limit)
+            return BEFORE_LIMIT;
+        long length = vintLength == 9 ? sizedInt(bytes, end - 1, 8)
+                                      : sizedInt(bytes, end, vintLength) & ((1L << vintLength * 7) - 1);
+        if (length < 0)
+            return NOT_ONE_PIECE;
+        long start = end - vintLength - length;
+        return start >= limit ? (int) start : BEFORE_LIMIT;
+    }
+
+    private static long sizedInt(java.nio.ByteBuffer bytes, int end, int count)
+    {
+        long value = 0;
+        while (count-- > 0)
+            value = (value << 8) | (bytes.get(--end) & 0xFF);
+        return value;
     }
 
     /// [#branchStart] for a sparse, dense or bitmap node.

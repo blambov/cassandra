@@ -523,19 +523,7 @@ public class OnDiskStoredBranchTest
         {
             Random rand = new Random(4000 + i);
             InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand, 1 + rand.nextInt(1500), 4, 2 + rand.nextInt(40), true);
-            var mutator = trie.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
-            for (int d = rand.nextInt(4); d > 0; --d)
-            {
-                byte[] bytes = new byte[2 + rand.nextInt(2)];
-                for (int b = 0; b < bytes.length; ++b)
-                    bytes[b] = (byte) rand.nextInt(4);
-                ByteComparable branch = ByteComparable.preencoded(VERSION, bytes);
-                int rootLength = rand.nextInt(bytes.length + 1);
-                int timestamp = 1 + rand.nextInt(1000);
-                mutator.apply(DeletionAwareTrie.deletionBranch(ByteComparable.cut(branch, rootLength),
-                                                               VERSION,
-                                                               RangeTrie.branch(ByteComparable.skipFirst(branch, rootLength), VERSION, new DeletionMarker(branch, timestamp, timestamp))));
-            }
+            addDeletionBranches(trie, rand, rand.nextInt(4));
 
             for (int page : PAGE_SIZES)
             {
@@ -618,6 +606,134 @@ public class OnDiskStoredBranchTest
             }
         }
         assertTrue("Paths found: " + checked, checked > 10000);
+    }
+
+    private static void addDeletionBranches(InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie, Random rand, int count) throws TrieSpaceExhaustedException
+    {
+        var mutator = trie.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+        for (int d = count; d > 0; --d)
+        {
+            byte[] bytes = new byte[2 + rand.nextInt(2)];
+            for (int b = 0; b < bytes.length; ++b)
+                bytes[b] = (byte) rand.nextInt(4);
+            ByteComparable branch = ByteComparable.preencoded(VERSION, bytes);
+            int rootLength = rand.nextInt(bytes.length + 1);
+            int timestamp = 1 + rand.nextInt(1000);
+            mutator.apply(DeletionAwareTrie.deletionBranch(ByteComparable.cut(branch, rootLength),
+                                                           VERSION,
+                                                           RangeTrie.branch(ByteComparable.skipFirst(branch, rootLength), VERSION, new DeletionMarker(branch, timestamp, timestamp))));
+        }
+    }
+
+    /// What the node writers record about the nodes is what reading the trie finds: at every position of tries
+    /// written in every way, with and without deletion branches, walked or copied from others, a cursor that goes
+    /// by the scattered markers, the span nodes and the relays finds a piece exactly where the whole of the branch
+    /// is one, a node has a marker only if its branch is not, and a span is said to have an alternate branch in
+    /// it exactly if it has.
+    @Test
+    public void testMarkers() throws TrieSpaceExhaustedException
+    {
+        long[] counts = new long[4];
+        for (int i = 0; i < ITERATIONS; ++i)
+        {
+            Random rand = new Random(6000 + i);
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = rand.nextBoolean()
+                                                                        ? randomTrie(rand)
+                                                                        : randomTrie(rand, 1 + rand.nextInt(1500), 4, 2 + rand.nextInt(40), true);
+            boolean deletions = rand.nextBoolean();
+            if (deletions)
+                addDeletionBranches(trie, rand, 1 + rand.nextInt(4));
+
+            for (OnDiskNodeWriter.Type type : OnDiskNodeWriter.Type.values())
+            {
+                for (int page : PAGE_SIZES)
+                {
+                    int pageOrNone = type == OnDiskNodeWriter.Type.IMMEDIATE ? 0 : page;
+                    // From the full cursor, in reverse, with each deletion branch walked before its node's children.
+                    OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> written = write(trie, type, pageOrNone, FORMAT);
+                    assertTriesEqual(trie, written);
+                    checkMarkers(written, type == OnDiskNodeWriter.Type.IMMEDIATE && !deletions, counts);
+
+                    // From the basic cursor, forward, with the deletions among the live content.
+                    OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> walked = copy(trie, type, pageOrNone, new Live(FORMAT, 0));
+                    checkMarkers(walked, type == OnDiskNodeWriter.Type.IMMEDIATE && !deletions, counts);
+
+                    // With what the source has as stored taken as it is, once and again.
+                    if (type != OnDiskNodeWriter.Type.IMMEDIATE)
+                    {
+                        int otherPage = PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)];
+                        OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> copied = copy(written, type, otherPage, new Live(FORMAT, otherPage));
+                        checkMarkers(copied, false, counts);
+                        checkMarkers(copy(copied, type, page, new Live(FORMAT, page)), false, counts);
+                    }
+                }
+            }
+        }
+        assertTrue("Pieces found: " + counts[0], counts[0] > 10000);
+        assertTrue("Nodes with a scattered marker: " + counts[1], counts[1] > 1000);
+        assertTrue("Spans: " + counts[2], counts[2] > 1000);
+        assertTrue("Spans with an alternate branch: " + counts[3], counts[3] > 100);
+    }
+
+    /// Checks every position of the trie, see [#testMarkers], and adds to the counts of the pieces, the scattered
+    /// markers, the spans and the spans with an alternate branch that it has.
+    private static void checkMarkers(OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> trie, boolean noneScattered, long[] counts)
+    {
+        try (DeletionAwareCursor<LivePoint, DeletionMarker> cursor = trie.cursor(Direction.FORWARD))
+        {
+            OnDiskCursor<?> stored = (OnDiskCursor<?>) cursor;
+            for (long position = cursor.encodedPosition(); !Cursor.isExhausted(position); position = cursor.advance())
+            {
+                if (stored.storedBranch() == null)
+                    continue;
+
+                String at = "At " + Cursor.toString(position);
+                long start = stored.storedBranchStart(Integer.MAX_VALUE);
+                long found = stored.storedBranchStartByScan(Integer.MAX_VALUE);
+                if (stored.spanStart >= 0)
+                {
+                    assertEquals(at, -1, start);
+                    assertEquals(at, hasAlternate(cursor), stored.spanHasAlternate);
+                    ++counts[2];
+                    if (stored.spanHasAlternate)
+                        ++counts[3];
+                }
+                else if (stored.scattered)
+                {
+                    assertTrue(at, !noneScattered);
+                    assertEquals(at, -1, start);
+                    assertEquals(at, -1, found);
+                    ++counts[1];
+                }
+                else
+                {
+                    assertEquals(at, found, start);
+                    if (start >= 0)
+                        ++counts[0];
+                }
+                assertEquals(position, cursor.encodedPosition());
+
+                // A tail starts at the node of the position, and knows of it what the cursor does.
+                try (DeletionAwareCursor<LivePoint, DeletionMarker> tail = cursor.tailCursor(Direction.FORWARD))
+                {
+                    OnDiskCursor<?> storedTail = (OnDiskCursor<?>) tail;
+                    assertEquals(at, start, storedTail.storedBranchStart(Integer.MAX_VALUE));
+                    assertEquals(at, stored.storedSpanStart(), storedTail.storedSpanStart());
+                }
+            }
+        }
+    }
+
+    /// Whether the node at the position of the cursor, or anything below it, has a deletion branch.
+    private static boolean hasAlternate(DeletionAwareCursor<LivePoint, DeletionMarker> cursor)
+    {
+        try (DeletionAwareCursor<LivePoint, DeletionMarker> tail = cursor.tailCursor(Direction.FORWARD))
+        {
+            for (long position = tail.encodedPosition(); !Cursor.isExhausted(position); position = tail.advance())
+                if ((position & Cursor.MAY_HAVE_DELETION_BRANCH_BIT) != 0)
+                    return true;
+        }
+        return false;
     }
 
     /// Nothing is taken from a trie that is stored in another form, or by a writer that says none; a writer that

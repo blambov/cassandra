@@ -143,6 +143,7 @@ public class OnDiskCursor<T> implements Cursor<T>
             if (contexts != null)
                 setBaseContext(source.contexts, source.contextOffset(source.contextAbovePosition()));
             descendInto(Cursor.rootPosition(direction), source.currentFullNodePostCodePos, source.currentFullNodeCode);
+            takeMarkersOf(source);
         }
         catch (Throwable t)
         {
@@ -385,6 +386,11 @@ public class OnDiskCursor<T> implements Cursor<T>
     /// Where the span of the children of the node that the cursor is positioned on starts, if the node has a span
     /// node (see [OnDiskWriteNodeType#writeSpan]); -1 if not.
     long spanStart = -1;
+    /// Whether that span has an alternate branch in it. Only meaningful if there is a span.
+    boolean spanHasAlternate;
+    /// Whether the node that the cursor is positioned on has a scattered marker
+    /// ([OnDiskWriteNodeType#SCATTERED_BITS]), i.e. whether what is below it is known not to be one piece.
+    boolean scattered;
 
     long descendInto(long encodedPosition, long nodePos)
     {
@@ -396,6 +402,7 @@ public class OnDiskCursor<T> implements Cursor<T>
         this.currentFullNodePostCodePos = postCodePos;
         this.currentFullNodeCode = nodeCode;
         this.spanStart = -1;
+        this.scattered = false;
         this.content = null;
         // Both flags are set by the node implementation below; until they are, this node is known to have neither
         // content nor a deletion branch.
@@ -443,16 +450,26 @@ public class OnDiskCursor<T> implements Cursor<T>
         this.currentImpl = OnDiskReadNodeType.LEAF;
     }
 
-    /// Moves on from a span node to the node that it precedes, which ends at `nodePos`. Like a relay, a span node
-    /// that is where the full node starts is not what describes the node.
-    void descendPostSpan(long nodePos)
+    /// Takes over what the given cursor, whose position this one has just been placed on as its root, has noted of
+    /// the span node or the scattered marker of the node there. If the node has no content, these are where it
+    /// starts, and the pair that identifies the node, by which this cursor was placed, is past them.
+    private void takeMarkersOf(OnDiskCursor<T> source)
+    {
+        spanStart = source.spanStart;
+        spanHasAlternate = source.spanHasAlternate;
+        scattered = source.scattered;
+    }
+
+    /// Moves on from a span node or a scattered marker to the node that it precedes, which ends at `nodePos`. Like
+    /// a relay, one that is where the full node starts is not what describes the node.
+    void descendPostMarker(long nodePos)
     {
         boolean adjustFullPos = postCodePos == currentFullNodePostCodePos;
 
         this.nodeCode = readByteBefore(nodePos);
         this.postCodePos = nodePos - 1;
-        if (nodeCode == OnDiskWriteNodeType.SPAN_BITS)
-            throw corrupt("span node after span node at " + nodePos);
+        if (nodeCode == OnDiskWriteNodeType.SPAN_BITS || nodeCode == OnDiskWriteNodeType.SCATTERED_BITS)
+            throw corrupt("span node or scattered marker after another at " + nodePos);
 
         if (adjustFullPos)
         {
@@ -580,9 +597,6 @@ public class OnDiskCursor<T> implements Cursor<T>
 
     // Stored branches
 
-    /// The number of levels of nodes that a stored branch is followed for when it is checked.
-    private static final int MAX_STORED_BRANCH_DEPTH = 256;
-
     @Override
     public OnDiskCursor<?> storedBranch()
     {
@@ -599,57 +613,52 @@ public class OnDiskCursor<T> implements Cursor<T>
     }
 
     /// The position where the stored form of everything below the current position begins, if that is one piece of
-    /// at most `maxLength` bytes that depends on nothing but the context below the position (see
-    /// [OnDiskReadNodeType#branchStart]); -1 if not. The piece is the node that lists the children of the position,
-    /// with everything below it, without the content at the position: see [#storedBranchLength] and
-    /// [#copyStoredBranch]. Only to be called when [#storedBranch] gives this cursor.
+    /// at most `maxLength` bytes that depends on nothing but the context below the position; -1 if not. The piece is
+    /// the node that lists the children of the position, with everything below it, without the content at the
+    /// position: see [#storedBranchLength] and [#copyStoredBranch]. Only to be called when [#storedBranch] gives
+    /// this cursor.
+    ///
+    /// Whether a node is preceded by all that is below it, as one piece that holds nothing else and no alternate
+    /// branch, is something that the node writers record: a node of which this is not the case has a scattered
+    /// marker, a span node, or a relay in the place of its closest child (see
+    /// [OnDiskWriteNodeType#SCATTERED_BITS]). The piece is thus not read to find where it begins, only the nodes on
+    /// the way to the first that was written of it ([OnDiskReadNodeType#pieceStart]).
     ///
     /// A piece is only found if all of it is in the buffer that has its end, which is the case for what a node
     /// writer has placed as a whole: [OnDiskNodeWriterPageAware] does not let it cross pages.
     long storedBranchStart(int maxLength)
     {
+        if (scattered || spanStart >= 0)
+            return -1;
+
         // The bytes of the node are the ones before its code, which is not in the file for a position inside a
         // chain node.
         seekTo(postCodePos);
         int postCode = (int) (postCodePos - currentBufferOffset);
         int lowest = Math.max(postCode + 1 - maxLength, 0);
-
-        // The nodes are read from an array, which is much faster than from the buffer: its own if it has one, or
-        // else one that is given the end of what precedes the node, and more of it if the branch turns out to
-        // begin before that.
-        if (currentBuffer.hasArray())
-        {
-            storedBytes = currentBuffer.array();
-            storedBytesBase = currentBuffer.arrayOffset();
-            int start = OnDiskReadNodeType.branchStart(storedBytes, nodeCode, storedBytesBase + postCode, storedBytesBase + lowest, MAX_STORED_BRANCH_DEPTH);
-            return start >= 0 ? currentBufferOffset + start - storedBytesBase : -1;
-        }
-
-        int window = Math.max(postCode - STORED_BRANCH_WINDOW, lowest);
-        while (true)
-        {
-            int length = postCode - window;
-            if (storedScratch.length < length)
-                storedScratch = new byte[Math.max(length, storedScratch.length * 2)];
-            FastByteOperations.copy(currentBuffer, window, storedScratch, 0, length);
-            storedBytes = storedScratch;
-            storedBytesBase = -window;
-            int start = OnDiskReadNodeType.branchStart(storedScratch, nodeCode, length, 0, MAX_STORED_BRANCH_DEPTH);
-            if (start >= 0)
-                return currentBufferOffset + window + start;
-            if (start == OnDiskReadNodeType.NOT_ONE_PIECE || window == lowest)
-                return -1;
-            window = Math.max(postCode - 4 * length, lowest);
-        }
+        int start = OnDiskReadNodeType.pieceStart(currentBuffer, nodeCode, postCode, lowest);
+        assert start < 0 || currentBufferOffset + start == storedBranchStartByScan(maxLength)
+            : "A node at " + (postCodePos + 1) + " that is not marked has a branch that is not one piece";
+        return start >= 0 ? currentBufferOffset + start : -1;
     }
 
-    /// What [#storedBranchStart] reads at first of what precedes a node, if it has to copy it.
-    private static final int STORED_BRANCH_WINDOW = 512;
-    /// The array that [#storedBranchStart] last read nodes from, and the index in it of the byte at the start of
-    /// the buffer that it was called for, from which [#copyStoredBranch] takes what was found.
-    private byte[] storedBytes;
-    private int storedBytesBase;
-    private byte[] storedScratch = new byte[0];
+    /// What [#storedBranchStart] gives, as found by reading the whole branch and going by nothing but where its nodes
+    /// are ([OnDiskReadNodeType#branchStart]), also for a node that has a scattered marker. This is what the markers
+    /// are checked against.
+    long storedBranchStartByScan(int maxLength)
+    {
+        if (spanStart >= 0)
+            return -1;
+
+        seekTo(postCodePos);
+        int postCode = (int) (postCodePos - currentBufferOffset);
+        int lowest = Math.max(postCode + 1 - maxLength, 0);
+        int length = postCode - lowest;
+        byte[] bytes = new byte[length];
+        FastByteOperations.copy(currentBuffer, lowest, bytes, 0, length);
+        int start = OnDiskReadNodeType.branchStart(bytes, nodeCode, length, 0, Integer.MAX_VALUE);
+        return start >= 0 ? currentBufferOffset + lowest + start : -1;
+    }
 
     /// The length of the stored form of the branch below the current position, where `start` is what
     /// [#storedBranchStart] gave.
@@ -664,7 +673,8 @@ public class OnDiskCursor<T> implements Cursor<T>
     void copyStoredBranch(long start, byte[] target, int offset)
     {
         int length = (int) (postCodePos - start);
-        System.arraycopy(storedBytes, (int) (start - currentBufferOffset) + storedBytesBase, target, offset, length);
+        seekTo(postCodePos);
+        FastByteOperations.copy(currentBuffer, (int) (start - currentBufferOffset), target, offset, length);
         // The code of the node, which is not in the file if the position is inside a chain node.
         target[offset + length] = (byte) nodeCode;
     }
@@ -677,7 +687,9 @@ public class OnDiskCursor<T> implements Cursor<T>
     /// be called when [#storedBranch] gives this cursor.
     long storedSpanStart()
     {
-        return spanStart;
+        // A span with an alternate branch in it has content of another kind, whose form and context are not what
+        // the takers of spans check.
+        return spanHasAlternate ? -1 : spanStart;
     }
 
     /// Lists the children of the current position, for a node that has a span ([#storedSpanStart]): gives their
@@ -785,6 +797,7 @@ public class OnDiskCursor<T> implements Cursor<T>
         if (contexts != null)
             setBaseContext(source.contexts, source.contextOffset(source.contextAbovePosition()));
         descendInto(Cursor.rootPosition(Direction.FORWARD), source.currentFullNodePostCodePos, source.currentFullNodeCode);
+        takeMarkersOf(source);
     }
 
     /// The position of the alternate branch the current node carries in its ascent-side content slot, or [#NO_CHILD]

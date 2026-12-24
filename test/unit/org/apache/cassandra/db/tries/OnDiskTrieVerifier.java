@@ -43,7 +43,12 @@ import java.util.Map;
 /// - nodes are well-formed (transition order in sparse nodes, child counts, content flags, relays that lead somewhere
 ///   else than where they are and not to another relay, prefix nodes followed -- directly or through a relay -- by a
 ///   node that can list their children, i.e. neither a leaf nor another prefix node);
-/// - every logical node that is no larger than a page lies within a single page.
+/// - every logical node that is no larger than a page lies within a single page;
+/// - what the absence of a scattered marker says of a node is true: a reader that finds neither a marker nor a relay
+///   (nor an alternate branch) on its way from a node down to the first that was written of its branch, taking the
+///   last child that each node lists, concludes that the node is directly preceded by all that is below it, as one
+///   piece with nothing else in it. Wherever a reader would conclude this, the nodes must be so placed; and a node
+///   that has a marker must not be the end of such a piece.
 ///
 /// ### Encoded and logical nodes
 ///
@@ -71,7 +76,7 @@ final class OnDiskTrieVerifier
 {
     enum Type
     {
-        LEAF, CHAIN, SPARSE, BITMAP, DENSE, PREFIX, RELAY
+        LEAF, CHAIN, SPARSE, BITMAP, DENSE, PREFIX, RELAY, MARKER
     }
 
     /// The ways a node can be referenced.
@@ -284,7 +289,7 @@ final class OnDiskTrieVerifier
             StringBuilder sb = new StringBuilder();
             sb.append(String.format("trie [%x,%x) pageSize %d: %d nodes (", dataStart, root, pageSize, nodes));
             for (Type type : Type.values())
-                sb.append(type).append(' ').append(count(type)).append(type == Type.RELAY ? "" : ", ");
+                sb.append(type).append(' ').append(count(type)).append(type == Type.MARKER ? "" : ", ");
             sb.append(String.format("), %d logical, %d contents, max key length %d, max pointer bytes %d", logicalNodes, contents, maxKeyLength, maxPointerBytes));
             if (deletionBranches > 0)
                 sb.append(String.format(", %d deletion branches", deletionBranches));
@@ -686,6 +691,14 @@ final class OnDiskTrieVerifier
                 node.targets = Arrays.copyOf(targets, count);
             }
         }
+        else if (code == 0xF0)
+        {
+            // 11110000, a scattered marker, directly after the node that lists the children
+            node.type = Type.MARKER;
+            node.start = cur;
+            if (node.start >= dataStart)
+                node.targets = new long[]{ node.start };
+        }
         else if (code < 0xF8)
         {
             // <ascent content><length> <descent content><length> 11110dap
@@ -773,6 +786,8 @@ final class OnDiskTrieVerifier
                 return Ref.RELAY_TARGET;
             case PREFIX:
                 return node.deletionBranch >= 0 && edge == 0 ? Ref.DELETION_BRANCH : Ref.PREFIX_CHILD;
+            case MARKER:
+                return Ref.PREFIX_CHILD;
             case SPARSE:
             case BITMAP:
                 return edge == 0 ? Ref.FIRST_CHILD : Ref.EXPLICIT;
@@ -825,6 +840,13 @@ final class OnDiskTrieVerifier
         if (listsChildrenOfPrefix && (node.type == Type.LEAF || node.type == Type.PREFIX))
         {
             error("%s leads to %s, which cannot list the children of a prefix node", what, node);
+            return null;
+        }
+        // A scattered marker directly follows a node that lists children, which has no relay in the place of its
+        // closest child if it has a marker.
+        if (from != null && from.type == Type.MARKER && (node.type == Type.MARKER || node.type == Type.RELAY))
+        {
+            error("%s leads to %s, which a scattered marker cannot be for", what, node);
             return null;
         }
         // A relay stands for a node and readers follow it only once.
@@ -936,6 +958,16 @@ final class OnDiskTrieVerifier
         final int keyBase;
         final int pageCrossings;
         int nextEdge = 0;
+        /// The edge of the node that referred to this one that leads to it.
+        int edgeOfParent;
+        /// For each edge that has been walked, where the piece that the node at its end has with everything below
+        /// it begins, if these are stored as one piece that ends with that node and has nothing else and no deletion
+        /// branch in it ([#NOT_A_PIECE] if not), and whether a reader would conclude that they are.
+        long[] childPieces;
+        boolean[] childClaims;
+        /// The same for the node of this frame, once all its edges are walked.
+        long piece = NOT_A_PIECE;
+        boolean claim;
 
         // collected from the nodes below
         long branchBytes;
@@ -953,6 +985,63 @@ final class OnDiskTrieVerifier
             this.pageCrossings = pageCrossings;
             this.branchBytes = node.size();
         }
+    }
+
+    private static final long NOT_A_PIECE = -1;
+
+    /// Works out whether the node of the frame is stored in one piece with everything below it, and whether a reader
+    /// that goes by the markers would conclude that it is, from the same for its children; the latter without the
+    /// former is an error.
+    private void checkPiece(Frame frame)
+    {
+        Node node = frame.node;
+        int edges = node.targets == null ? 0 : node.targets.length;
+        switch (node.type)
+        {
+            case LEAF:
+                frame.piece = node.start;
+                frame.claim = true;
+                break;
+            case RELAY:
+                break;
+            case MARKER:
+                // The marker says nothing of where the nodes are.
+                frame.piece = frame.childPieces[0];
+                break;
+            case CHAIN:
+                frame.piece = frame.childPieces[0];
+                frame.claim = frame.childClaims[0];
+                break;
+            case PREFIX:
+                if (node.deletionBranch >= 0)
+                    break;
+                frame.piece = edges == 0 ? node.start : frame.childPieces[0];
+                frame.claim = edges == 0 || frame.childClaims[0];
+                break;
+            default:
+            {
+                // The children are listed from the closest one, which is the first. In one piece each of them ends
+                // where the one before it in the list, or the node itself, begins.
+                long expected = node.start;
+                for (int i = 0; i < edges && expected != NOT_A_PIECE; ++i)
+                    expected = node.targets[i] == expected ? frame.childPieces[i] : NOT_A_PIECE;
+                frame.piece = expected;
+                // A reader looks at the closest child, for a relay, and goes on to the last one.
+                Node closest = nodes.get(node.targets[0]);
+                frame.claim = frame.childClaims[edges - 1]
+                              && (node.type == Type.DENSE || closest == null || closest.type != Type.RELAY || closest.end != node.start);
+                break;
+            }
+        }
+        // A reader that gets to a node from its marker has seen the marker.
+        Node referrer = nodes.get(node.referencedFrom);
+        boolean marked = referrer != null && referrer.type == Type.MARKER;
+        if (result.errors.size() >= MAX_ERRORS)
+            return;
+        if (frame.claim && !marked && frame.piece == NOT_A_PIECE)
+            error("%s has neither a scattered marker nor a relay, and what is below it is not one piece that it ends", node);
+        if (marked && frame.piece != NOT_A_PIECE)
+            error("%s has a scattered marker, and what is below it is one piece that it ends", node);
     }
 
     private long pageOf(Node node)
@@ -1017,6 +1106,7 @@ final class OnDiskTrieVerifier
                 if (pageSize > 0 && pageOf(child) != pageOf(node))
                     ++crossings;
                 Frame childFrame = new Frame(child, keyLength, keyBase, crossings);
+                childFrame.edgeOfParent = edge;
                 stack.add(childFrame);
                 enter(childFrame, stack.size(), keyLength - keyBase);
             }
@@ -1026,8 +1116,22 @@ final class OnDiskTrieVerifier
                 Frame parent = stack.isEmpty() ? null : stack.get(stack.size() - 1);
                 boolean topOfLogicalNode = parent == null || parent.node.group != node.group;
                 exit(frame, topOfLogicalNode);
+                if (edges == 0 || frame.childPieces != null)
+                    checkPiece(frame);
                 if (parent != null)
                 {
+                    if (parent.childPieces == null)
+                    {
+                        parent.childPieces = new long[parent.node.targets.length];
+                        Arrays.fill(parent.childPieces, NOT_A_PIECE);
+                        parent.childClaims = new boolean[parent.node.targets.length];
+                    }
+                    // The deletion branch of a node is not part of what is below it in its trie.
+                    if (node.referencedAs != Ref.DELETION_BRANCH)
+                    {
+                        parent.childPieces[frame.edgeOfParent] = frame.piece;
+                        parent.childClaims[frame.edgeOfParent] = frame.claim;
+                    }
                     parent.branchBytes += frame.branchBytes;
                     if (!topOfLogicalNode)
                     {

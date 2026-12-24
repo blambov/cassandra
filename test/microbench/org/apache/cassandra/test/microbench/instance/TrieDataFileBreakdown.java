@@ -64,11 +64,14 @@ public class TrieDataFileBreakdown
     private static final int BITMAPS = 3;
     private static final int RELAYS = 4;
     private static final int SPANS = 5;
-    private static final String[] PATH_PARTS = { "transitions", "node codes", "pointers", "bitmaps", "relays", "spans" };
+    private static final int MARKERS = 6;
+    private static final String[] PATH_PARTS = { "transitions", "node codes", "pointers", "bitmaps", "relays", "spans", "scattered markers" };
 
     // The node that gives the span of the children of a node which were written away from it.
     private static final int SPAN_CODE = 0xF1;
     private static final int SPAN_BYTES = 6;
+    // The marker of a node whose children are not stored directly before it as one piece.
+    private static final int SCATTERED_CODE = 0xF0;
 
     // What a node with a payload holds.
     private static final int PARTITION = 0;
@@ -343,6 +346,13 @@ public class TrieDataFileBreakdown
                     if (delta != none)
                         push(start - delta, level);
                 }
+            }
+            else if (code == SCATTERED_CODE)
+            {
+                // Scattered marker, 11110000, before the node that lists the children.
+                cover(position - 1, position);
+                paths[level][MARKERS] += 1;
+                push(position - 1, level);
             }
             else if (code == SPAN_CODE)
             {

@@ -900,7 +900,7 @@ public class OnDiskNodeWriterPageAwareTest
         assertEquals(0x101, children.length);
         out.write(children, 0, children.length);
         for (int t = 0xFF; t >= 0; --t)
-            out.write(t == 0 ? 0xFF : t == 1 ? 0x02 : t == 2 ? 0x00 : 0xFF);
+            out.write(t == 0 ? 0xFF : t == 1 ? 0x00 : t == 2 ? 0x02 : 0xFF);
         out.write(0xE8);
         Result dense = verify(out.toByteArray(), 0);
         assertFalse(dense.isValid());
@@ -938,8 +938,9 @@ public class OnDiskNodeWriterPageAwareTest
             assertEquals(0, result.relays);
             totals.add(result);
         }
+        // Everything is where one piece would have it, and plain tries have no alternate branches.
         for (Type type : Type.values())
-            assertEquals(totals.toString(), type != Type.RELAY, totals.count(type) > 0);
+            assertEquals(totals.toString(), type != Type.RELAY && type != Type.MARKER, totals.count(type) > 0);
         assertEquals(0, totals.relays);
         assertEquals(0, totals.paddingBytes);
     }
@@ -1411,14 +1412,16 @@ public class OnDiskNodeWriterPageAwareTest
         {
             // With pages of 64 bytes: the child (41 bytes of leaf and the chain "wxyz", 5 bytes) and its parent "a"
             // (32 bytes of content) are over a page together, so the child is written when the parent completes. The
-            // parent remains in memory for the root, whose branch (11 bytes for "b", 2 for the relay, 32 for "a" and 4
-            // for the root) no longer fits what is left of the first page.
+            // parent remains in memory for the root, whose branch (11 bytes for "b", 2 for the relay, 32 for "a", 4
+            // for the root and one for its scattered marker, as the child of "a" is not with it) no longer fits what
+            // is left of the first page.
             Trie<String> trie = trie(ordered,
                                      "a", "A".repeat(30),
                                      "awxyz", "C".repeat(40),
                                      "b", "B".repeat(10));
             Result result = writeAndCheck("Folded child in an earlier page", trie, ordered, 64);
-            assertEquals(113, result.root);
+            assertEquals(114, result.root);
+            assertEquals(1, result.count(Type.MARKER));
             assertEquals(18, result.paddingBytes);
             assertEquals(1, result.relays);
             assertEquals(1, result.relaysBelowPrefix);
@@ -1805,7 +1808,9 @@ public class OnDiskNodeWriterPageAwareTest
     @Test
     public void testDeeperThanBufferedDepthLimit() throws IOException
     {
-        int depth = 3 * OnDiskNodeWriterPageAware.MAX_BUFFERED_DEPTH + 16;
+        // With the comb, whose nodes above the ones that have a relay get a scattered marker each, this still fits
+        // a page.
+        int depth = 2 * OnDiskNodeWriterPageAware.MAX_BUFFERED_DEPTH + 16;
         for (boolean ordered : new boolean[]{ false, true })
         {
             Trie<String> path = pathTrie(ordered, depth);
@@ -1836,6 +1841,9 @@ public class OnDiskNodeWriterPageAwareTest
                 int layouts = depth / OnDiskNodeWriterPageAware.MAX_BUFFERED_DEPTH;
                 assertEquals("Relays " + result, leafTransition == 'a' ? 0 : layouts, result.relays);
                 assertEquals(0, result.needlessRelays);
+                // Every node above one that has a relay is not in one piece with what is below it, and says so. The
+                // first that is laid out has as many levels below it as can be buffered, the leaves among them.
+                assertEquals("Markers " + result, leafTransition == 'a' ? 0 : depth - (OnDiskNodeWriterPageAware.MAX_BUFFERED_DEPTH - 1) - layouts, result.count(Type.MARKER));
                 assertEquals(leafTransition == 'a', Arrays.equals(immediate.bytes(), written.bytes()));
             }
         }
@@ -2609,7 +2617,7 @@ public class OnDiskNodeWriterPageAwareTest
 
     /// The part of the trie that is still in memory when the walk completes is written in a page of its own if it does
     /// not fit what is left of the current one. Here that part is exactly one page long (32 bytes: the nodes "m" with
-    /// a relay, "a" and the root), and one of the pointers of "m" to its children, which are already on disk, needs a
+    /// a relay, "a" and the root with its scattered marker), and one of the pointers of "m" to its children, which are already on disk, needs a
     /// second byte when the distance is taken from the start of the next page. The 33 bytes this makes cannot be
     /// placed in a page any more. What is written is nevertheless correct, but the root node, which is 6 bytes long,
     /// must not end up across a page boundary.
@@ -2623,7 +2631,7 @@ public class OnDiskNodeWriterPageAwareTest
                                      "mx", "B".repeat(33),
                                      "my", "B".repeat(33),
                                      "k", "G".repeat(190),
-                                     "a", "A".repeat(19));
+                                     "a", "A".repeat(18));
             Written written = writePageAware(trie, ordered, pageSize);
             // It reads back correctly whether or not the layout is the best one,
             Result result = check("Root branch of a page that grows", trie, ordered, written, true);
