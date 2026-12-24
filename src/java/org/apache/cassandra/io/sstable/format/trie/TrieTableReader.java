@@ -75,6 +75,7 @@ import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -659,8 +660,25 @@ public class TrieTableReader extends SSTableReaderWithFilter implements Partitio
         };
     }
 
+    @Override
+    protected IFilter loadFilter() throws IOException
+    {
+        return TokenFilter.over(super.loadFilter(), getPartitioner());
+    }
+
+    @Override
+    protected long computeExpectedBloomFilterMemorySize()
+    {
+        double chance = metadata().params.bloomFilterFpChance;
+        if (TokenFilter.isUsedWith(getPartitioner()))
+            chance = TokenFilter.chanceToMakeFor(chance);
+        return FilterFactory.getFilterOffHeapSize(estimatedKeys(), chance);
+    }
+
     // Clones
 
+    /// The filter must be one that this format uses for the table, i.e. one of tokens where [TokenFilter] is used,
+    /// or one that passes everything.
     @Override
     public TrieTableReader cloneAndReplace(IFilter filter)
     {

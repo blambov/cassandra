@@ -229,7 +229,7 @@ public abstract class SSTableReaderWithFilter extends SSTableReader
                                  {
                                      // the only recoverable BF deserialization error is remote storage timeout; but it should be
                                      // fine to continue with pass-through filter and wait for compaction to replace current sstable.
-                                     IFilter loaded = FilterComponent.load(descriptor);
+                                     IFilter loaded = loadFilter();
                                      if (loaded == null)
                                      {
                                          filter = FilterFactory.AlwaysPresent;
@@ -256,6 +256,16 @@ public abstract class SSTableReaderWithFilter extends SSTableReader
                          });
 
         return true;
+    }
+
+    /**
+     * Loads the filter of this sstable from its component, for the readers that were opened without it.
+     *
+     * @return the filter, or null if the sstable has no filter component
+     */
+    protected IFilter loadFilter() throws IOException
+    {
+        return FilterComponent.load(descriptor);
     }
 
     private boolean partitionIndexHitRateExceedsThreshold()

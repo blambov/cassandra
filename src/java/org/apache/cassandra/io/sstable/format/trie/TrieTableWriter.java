@@ -340,14 +340,25 @@ public class TrieTableWriter extends SSTableWriter
 
         // The size of a partition in the trie is not known. The size of its data stands for it.
         metadataCollector.addPartitionSizeInBytes(currentPartitionSize);
-        metadataCollector.addKey(key.getKey());
+        addKey(key);
         metadataCollector.addCellPerPartitionCount();
-        filterWriter.bf.add(key);
 
         lastWrittenKey = key;
         last = key;
         if (first == null)
             first = key;
+    }
+
+    /// Gives the key of a partition to the filter and to the estimator of the number of keys. Where the filter is
+    /// one of tokens, both are given the token: a writer may know no more than that of a partition, and the
+    /// estimator must be given the same for a partition by every sstable that has it.
+    private void addKey(DecoratedKey key)
+    {
+        if (filterWriter.tokens != null)
+            metadataCollector.addKeyHash(TokenFilter.estimatorHash(key.getToken().getLongValue()));
+        else
+            metadataCollector.addKey(key.getKey());
+        filterWriter.bf.add(key);
     }
 
     /// The checks that the writers of the row formats make of a key (see `SortedTableWriter#verifyPartition`).
@@ -492,8 +503,7 @@ public class TrieTableWriter extends SSTableWriter
             if (key.getKey().remaining() > FBUtilities.MAX_UNSIGNED_SHORT)
                 return false;
 
-            metadataCollector.addKey(key.getKey());
-            filterWriter.bf.add(key);
+            addKey(key);
             if (firstKey == null)
                 firstKey = key;
             lastKey = key;
@@ -836,8 +846,7 @@ public class TrieTableWriter extends SSTableWriter
             if (lastWrittenKey != null && lastWrittenKey.compareTo(key) >= 0)
                 throw new AssertionError("Last written key " + lastWrittenKey + " >= current key " + key + " writing into " + getFilename());
 
-            metadataCollector.addKey(key.getKey());
-            filterWriter.bf.add(key);
+            addKey(key);
             if (first == null && !firstKeyUnknown)
                 first = key;
             last = key;
@@ -1350,20 +1359,27 @@ public class TrieTableWriter extends SSTableWriter
         }
     }
 
-    /// The bloom filter of the keys of the sstable, saved when the writer is prepared for commit.
+    /// The bloom filter of the partitions of the sstable, saved when the writer is prepared for commit: one of
+    /// their tokens where the format uses such filters (see [TokenFilter]), and of their keys otherwise.
     private static class FilterWriter extends Transactional.AbstractTransactional implements Transactional
     {
         private final Descriptor descriptor;
         private final Set<Component> components;
         final IFilter bf;
+        /// The filter if it is one of tokens, null if not.
+        final TokenFilter tokens;
 
         FilterWriter(Builder builder)
         {
             this.descriptor = builder.descriptor;
             this.components = builder.getComponents();
-            this.bf = FilterFactory.getFilterForWrite(builder.getKeyCount(),
-                                                      builder.getTableMetadataRef().getLocal().params.bloomFilterFpChance,
-                                                      builder.getOperationType());
+            TableMetadata metadata = builder.getTableMetadataRef().getLocal();
+            double chance = metadata.params.bloomFilterFpChance;
+            if (TokenFilter.isUsedWith(metadata.partitioner))
+                chance = TokenFilter.chanceToMakeFor(chance);
+            this.bf = TokenFilter.over(FilterFactory.getFilterForWrite(builder.getKeyCount(), chance, builder.getOperationType()),
+                                       metadata.partitioner);
+            this.tokens = bf instanceof TokenFilter ? (TokenFilter) bf : null;
         }
 
         @Override

@@ -83,12 +83,12 @@ public class TrieTableReaderLoadingBuilder extends SSTableReaderLoadingBuilder<T
             ValidationMetadata validationMetadata = statsComponent.validationMetadata();
             validatePartitioner(builder.getTableMetadataRef().getLocal(), validationMetadata);
 
+            IPartitioner partitioner = tableMetadataRef.getLocal().partitioner;
             // A filter that is missing or cannot be loaded is not rebuilt.
             IFilter filter = online ? FilterComponent.maybeLoadBloomFilter(descriptor, components, tableMetadataRef.get(), validationMetadata)
                                     : null;
-            builder.setFilter(filter != null ? filter : FilterFactory.AlwaysPresent);
+            builder.setFilter(filter != null ? TokenFilter.over(filter, partitioner) : FilterFactory.AlwaysPresent);
 
-            IPartitioner partitioner = tableMetadataRef.getLocal().partitioner;
             builder.setFirst(partitioner.decorateKey(statsMetadata.firstKey));
             builder.setLast(partitioner.decorateKey(statsMetadata.lastKey));
 

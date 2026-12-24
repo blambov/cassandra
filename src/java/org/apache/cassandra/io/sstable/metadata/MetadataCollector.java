@@ -212,7 +212,16 @@ public class MetadataCollector implements PartitionStatisticsCollector
 
     public MetadataCollector addKey(ByteBuffer key)
     {
-        long hashed = MurmurHash.hash2_64(key, key.position(), key.remaining(), 0);
+        return addKeyHash(MurmurHash.hash2_64(key, key.position(), key.remaining(), 0));
+    }
+
+    /**
+     * As {@link #addKey}, for a writer that has a hash of the key and not the key. The sstables of a table should
+     * all be given the same hash for a key: the number of keys in several of them is estimated from what they were
+     * given, and a key that they have under two hashes counts twice.
+     */
+    public MetadataCollector addKeyHash(long hashed)
+    {
         cardinality.offerHashed(hashed);
         totalTombstones = 0;
         return this;

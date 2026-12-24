@@ -94,7 +94,8 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 /// ### Components
 ///
 /// - Data: the trie. Its root is the last thing in the file.
-/// - Statistics, Filter (a bloom filter of the partition keys), Digest, CRC and TOC, as in the other formats.
+/// - Statistics, Filter, Digest, CRC and TOC, as in the other formats. The filter is a bloom filter of the tokens of
+///   the partitions if the tokens of the partitioner are longs ([TokenFilter]), and one of their keys otherwise.
 ///
 /// There is no index component: the trie is its own index.
 public class TrieFormat extends AbstractSSTableFormat<TrieTableReader, TrieTableWriter>

@@ -28,6 +28,7 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import com.google.common.util.concurrent.Uninterruptibles;
+import org.awaitility.Awaitility;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -55,6 +56,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
@@ -63,6 +65,8 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.FilterFactory;
+import org.apache.cassandra.utils.IFilter;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -70,6 +74,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 /// Tests of the compaction that is done with tries ([org.apache.cassandra.db.compaction.CompactionTrie]), which is
@@ -237,6 +242,39 @@ public class TrieCompactionTest extends CQLTester
                              sstable.getFirst(), sstable.getLast());
     }
 
+    /// The filter of the sstable, if it has one, has all of its partitions and few others.
+    private static void assertFilterHasPartitions(SSTableReader sstable)
+    {
+        IFilter filter = ((SSTableReaderWithFilter) sstable).getFilter();
+        if (!filter.isInformative())
+            return;
+
+        int partitions = 0;
+        try (ISSTableScanner scanner = sstable.getScanner())
+        {
+            while (scanner.hasNext())
+            {
+                try (UnfilteredRowIterator partition = scanner.next())
+                {
+                    assertTrue("Filter of " + sstable + " lacks " + partition.partitionKey(), filter.isPresent(partition.partitionKey()));
+                    assertTrue(sstable.mayContainAssumingKeyIsInRange(partition.partitionKey()));
+                    ++partitions;
+                }
+            }
+        }
+        assertEquals(partitions, sstable.getSSTableMetadata().estimatedPartitionSize.count());
+        // The keys are estimated from what the writer was given of every partition, as the filter is.
+        assertThat(SSTableReader.getApproximateKeyCount(List.of(sstable))).isBetween(partitions * 9L / 10 - 1, partitions * 11L / 10 + 1);
+
+        // No table of these tests has keys this large.
+        int others = 2000;
+        int passed = 0;
+        for (int pk = 0; pk < others; ++pk)
+            if (filter.isPresent(sstable.getPartitioner().decorateKey(Int32Type.instance.decompose(1_000_000_000 + pk))))
+                ++passed;
+        assertThat(passed).as("Keys that %s does not have and its filter passes, of %d", sstable, others).isLessThan(others / 10);
+    }
+
     /// What a compaction made of the sstables of the table.
     private static class Result
     {
@@ -252,6 +290,7 @@ public class TrieCompactionTest extends CQLTester
             for (SSTableReader sstable : sstables)
             {
                 assertTrue(sstable instanceof TrieTableReader);
+                assertFilterHasPartitions(sstable);
                 contents.add(content(sstable));
                 statistics.add(TrieCompactionTest.statistics(sstable));
                 // A trie that is written as it is does not show its clusterings
@@ -461,9 +500,21 @@ public class TrieCompactionTest extends CQLTester
         // all but the first sstable, which has the data that the deletions of partitions 7, 8, 9 and 20 are of
         Result result = compactBothWays(sstable -> sstable.getMaxTimestamp() > 2000, false);
         assertEquals(1, result.contents.size());
-        assertThat(result.contents.get(0)).contains("pk=7 deletedAt=2700").contains("pk=23 deletedAt=3200")
-                                          .doesNotContain("pk=1000 ").doesNotContain("pk=1001 ").doesNotContain("pk=1002 ");
+        assertThat(result.contents.get(0)).contains("pk=7 deletedAt=2700").contains("pk=23 deletedAt=3200");
         assertEquals(2, liveSSTables().size());
+
+        // The deletions of partitions that the first sstable does not have are purged, unless its filter takes it
+        // to have them.
+        SSTableReader first = liveSSTables().stream().filter(sstable -> sstable.getMaxTimestamp() <= 2000).findFirst().get();
+        int purged = 0;
+        for (int pk = 1000; pk <= 1002; ++pk)
+        {
+            if (first.mayContainAssumingKeyIsInRange(first.getPartitioner().decorateKey(Int32Type.instance.decompose(pk))))
+                continue;
+            assertThat(result.contents.get(0)).doesNotContain("pk=" + pk + ' ');
+            ++purged;
+        }
+        assertThat(purged).isGreaterThan(0);
     }
 
     /// The result is divided among the shards of the unified compaction strategy, each sstable being the trie of the
@@ -808,7 +859,7 @@ public class TrieCompactionTest extends CQLTester
     @Test
     public void testCopiedPartitions() throws Throwable
     {
-        testCopiedPartitions("");
+        testCopiedPartitions(" AND bloom_filter_fp_chance = 1");
     }
 
     /// As above, with the result divided among sstables at the boundaries of the shards of the compaction strategy:
@@ -816,15 +867,18 @@ public class TrieCompactionTest extends CQLTester
     @Test
     public void testCopiedPartitionsSplitByShards() throws Throwable
     {
-        testCopiedPartitions(" AND compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '4', " +
-                             "'min_sstable_size': '0B', 'sstable_growth': '0', 'parallelize_output_shards': 'false'}");
+        testCopiedPartitions(" AND bloom_filter_fp_chance = 1" + SHARDED);
     }
+
+    private static final String SHARDED = " AND compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '4', " +
+                                          "'min_sstable_size': '0B', 'sstable_growth': '0', 'parallelize_output_shards': 'false'}";
 
     private void testCopiedPartitions(String options) throws Throwable
     {
-        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie' AND bloom_filter_fp_chance = 1" + options);
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie'" + options);
         disableCompaction();
         ColumnFamilyStore cfs = cfs();
+        boolean filter = !options.contains("bloom_filter_fp_chance");
         // The first two sstables have the partitions of the lower tokens between them, their keys mixed, and the
         // other two a half of the rest each, i.e. ranges of tokens of their own.
         int partitions = 12000;
@@ -847,6 +901,11 @@ public class TrieCompactionTest extends CQLTester
             flush();
         }
         assertEquals(4, liveSSTables().size());
+        for (SSTableReader sstable : liveSSTables())
+        {
+            assertEquals(filter, ((SSTableReaderWithFilter) sstable).getFilter().isInformative());
+            assertFilterHasPartitions(sstable);
+        }
 
         Object[] results = compactCopying();
         Result copying = (Result) results[0];
@@ -854,15 +913,61 @@ public class TrieCompactionTest extends CQLTester
         Result fromIterators = (Result) results[2];
         assertThat(copied[0]).isGreaterThan(100);
 
-        // The same partitions in the same sstables, which thus begin and end with the same keys.
+        // The same partitions in the same sstables, which thus begin and end with the same keys. Their number is
+        // an estimate, unless they were counted by the tokens given to the filter.
         assertEquals(fromIterators.contents.size(), copying.contents.size());
-        if (!options.isEmpty())
+        if (options.contains("base_shard_count"))
             assertThat(copying.contents.size()).isGreaterThan(1);
+        String compared = filter ? ", partition deletions " : " partitions from ";
         for (int i = 0; i < copying.statistics.size(); ++i)
         {
             String exact = fromIterators.statistics.get(i);
             String estimated = copying.statistics.get(i);
-            assertEquals(exact.substring(exact.indexOf(" partitions from ")), estimated.substring(estimated.indexOf(" partitions from ")));
+            assertEquals(exact.substring(exact.indexOf(compared)), estimated.substring(estimated.indexOf(compared)));
+        }
+
+        // The filters are what they were when the sstables are opened again.
+        snapshotInputs();
+        restoreInputs();
+        assertEquals(copying.contents.size(), liveSSTables().size());
+        for (SSTableReader sstable : liveSSTables())
+        {
+            assertEquals(filter, ((SSTableReaderWithFilter) sstable).getFilter().isInformative());
+            assertFilterHasPartitions(sstable);
+        }
+    }
+
+    /// A filter that is loaded some time after its sstable was opened is one of tokens as well.
+    @Test
+    public void testFilterLoadedLater() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie'");
+        disableCompaction();
+        for (int pk = 0; pk < 3000; ++pk)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, 1, "v" + pk);
+        flush();
+        assertThat(((SSTableReaderWithFilter) liveSSTables().get(0)).getFilter()).isInstanceOf(TokenFilter.class);
+
+        CassandraRelevantProperties.BLOOM_FILTER_LAZY_LOADING.setBoolean(true);
+        CassandraRelevantProperties.BLOOM_FILTER_LAZY_LOADING_THRESHOLD.setInt(0);
+        try
+        {
+            snapshotInputs();
+            restoreInputs();
+            SSTableReaderWithFilter sstable = (SSTableReaderWithFilter) liveSSTables().get(0);
+            assertSame(FilterFactory.AlwaysPresentForLazyLoading, sstable.getFilter());
+            // The first use of the filter has it loaded.
+            assertTrue(sstable.mayContainAssumingKeyIsInRange(sstable.getFirst()));
+            Awaitility.await("the filter of " + sstable).atMost(30, TimeUnit.SECONDS).until(() -> sstable.getFilter().isInformative());
+            assertThat(sstable.getFilter()).isInstanceOf(TokenFilter.class);
+            assertFilterHasPartitions(sstable);
+            assertRows(execute("SELECT v FROM %s WHERE pk = 1234"), row("v1234"));
+            assertEmpty(execute("SELECT v FROM %s WHERE pk = 123456"));
+        }
+        finally
+        {
+            CassandraRelevantProperties.BLOOM_FILTER_LAZY_LOADING.reset();
+            CassandraRelevantProperties.BLOOM_FILTER_LAZY_LOADING_THRESHOLD.reset();
         }
     }
 
