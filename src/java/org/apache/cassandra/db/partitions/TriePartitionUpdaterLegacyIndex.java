@@ -67,6 +67,8 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     /// Set when we pass through a row marker ([LivenessInfo] or [TrieTombstoneMarker.LevelMarker.ROW]), which always
     /// happens before seeing any of the columns and cells of the update.
     private Columns currentColumns;
+    /// Whether we are between the two row level markers that the update has around the branch of a row it deletes from.
+    private boolean inDeletedRow;
 
     public TriePartitionUpdaterLegacyIndex(TrieMemtable.MemtableShard owner,
                                            InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> data,
@@ -81,6 +83,7 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     {
         this.indexer = indexer;
         this.rangeTombstoneOpenPosition = null;
+        this.inDeletedRow = false;
         assert indexer != UpdateTransaction.NO_OP;
     }
 
@@ -91,10 +94,22 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
         if (merged == null)
             return null; // Note: Row markers always survive deletions and this path will never be reached for them.
 
-        if (merged.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW))
-            processRowDeletionUpdate(existing != null ? existing.applicableToPointForward() : null, merged.applicableToPointForward());
+        // Rows deleted by a covering (partition or range) deletion are not reported, as the other memtables do not report
+        // them. Only process the rows that the update itself deletes from, once, although their level marker is present
+        // on both sides of the row's branch.
+        if (update.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW))
+        {
+            inDeletedRow = !inDeletedRow;
+            if (inDeletedRow)
+                processRowDeletionUpdate(existing != null ? existing.applicableToPointForward() : null, merged.applicableToPointForward());
+        }
         else if (update.isBoundary())
-            processMarkerBoundary(merged);
+        {
+            // Report the incoming deletion as given, including the complex deletion passed to onComplexColumnDeletion.
+            // The merged marker also carries existing deletions, whose own boundaries come here with a covering
+            // update and are not reported, so its sides would not pair up.
+            processMarkerBoundary(update);
+        }
 
         return merged;
     }
@@ -122,9 +137,6 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
         TrieTombstoneMarker.Kind leftKind = leftSide != null ? leftSide.deletionKind() : null;
         TrieTombstoneMarker.Kind rightKind = rightSide != null ? rightSide.deletionKind() : null;
 
-        assert leftKind != TrieTombstoneMarker.Kind.ROW && rightKind != TrieTombstoneMarker.Kind.ROW
-            : "Row deletion without row level marker: " + update;
-
         // We need to report column deletions. Do so by issuing it on the open side.
         // Indexer ignores existing deletions, so we don't need to report them here.
         if (rightKind == TrieTombstoneMarker.Kind.COLUMN)
@@ -138,6 +150,11 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
         // that include a lower-level change.
         if (leftKind == TrieTombstoneMarker.Kind.COLUMN)
             return;
+
+        // The update's row deletion can be on the other side of one of its newer column deletions, handled above. It
+        // was reported with the row's level marker, which every other row deletion boundary carries.
+        assert leftKind != TrieTombstoneMarker.Kind.ROW && rightKind != TrieTombstoneMarker.Kind.ROW
+            : "Row deletion without row level marker: " + update;
 
         // We should also skip the sides that switch to or from the partition deletion.
         if (leftKind == TrieTombstoneMarker.Kind.PARTITION)
