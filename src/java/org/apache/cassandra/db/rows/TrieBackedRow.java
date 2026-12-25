@@ -600,7 +600,9 @@ public class TrieBackedRow extends AbstractRow
     public ComplexColumnData getComplexColumnData(ColumnMetadata c)
     {
         assert c.isComplex();
-        DeletionAwareTrie<Object, TrieTombstoneMarker> tail = data.tailTrie(columnKey(columnIds, c));
+        // The deletions that cover the column (i.e. the row's) are not the column's and must not be included, as
+        // they are not when the column is given by the row's iterator.
+        DeletionAwareTrie<Object, TrieTombstoneMarker> tail = data.tailTrie(columnKey(columnIds, c), false);
         if (!isColumnDataTrieEmpty(tail))
             return new TrieBackedComplexColumn(c, tail);
         else
