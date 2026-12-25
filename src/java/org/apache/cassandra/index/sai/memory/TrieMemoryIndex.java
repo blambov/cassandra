@@ -28,6 +28,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
 
+import javax.annotation.Nullable;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -343,14 +345,8 @@ public class TrieMemoryIndex extends MemoryIndex
             upperInclusive = false;
         }
 
-        // Trie.slice does not accept bounds that are out of order, which happens for ranges that match nothing,
-        // such as x > 1 AND x < 1 or x > 2 AND x < 1.
-        if (lowerBound != null && upperBound != null)
-        {
-            int cmp = ByteComparable.compare(lowerBound, upperBound, ByteComparable.Version.OSS50);
-            if (cmp > 0 || cmp == 0 && !(lowerInclusive && upperInclusive))
-                return KeyRangeIterator.empty();
-        }
+        if (isEmptyRange(lowerBound, lowerInclusive, upperBound, upperInclusive))
+            return KeyRangeIterator.empty();
 
         Collector cd = new Collector(keyRange, lastPriorityQueueSize.get());
         Iterator<PrimaryKeys> values = data.slice(lowerBound, lowerInclusive, upperBound, upperInclusive).valueIterator();
@@ -362,6 +358,23 @@ public class TrieMemoryIndex extends MemoryIndex
             return KeyRangeIterator.empty();
 
         return new InMemoryKeyRangeIterator(cd.mergedKeys.peek(), cd.maximumKey, cd.mergedKeys);
+    }
+
+    /**
+     * Returns whether the given term range can't contain any term because its bounds are inverted
+     * (e.g. {@code v > 5 AND v < 3}) or equal with at least one exclusive side. A null bound is unbounded.
+     * <p>
+     * Trie slices reject out-of-order bounds, so this must be checked before slicing. Equal bounds with one exclusive
+     * side would make a valid empty slice, they are also reported here only because they are empty.
+     */
+    private static boolean isEmptyRange(@Nullable ByteComparable lowerBound, boolean lowerInclusive,
+                                 @Nullable ByteComparable upperBound, boolean upperInclusive)
+    {
+        if (lowerBound == null || upperBound == null)
+            return false;
+
+        int cmp = ByteComparable.compare(lowerBound, upperBound, ByteComparable.Version.OSS50);
+        return cmp > 0 || (cmp == 0 && !(lowerInclusive && upperInclusive));
     }
 
     private static class PrimaryKeysReducer implements InMemoryTrie.UpsertTransformer<PrimaryKeys, PrimaryKey>
