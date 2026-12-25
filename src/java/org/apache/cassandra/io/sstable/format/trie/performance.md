@@ -200,6 +200,126 @@ trials, and compare entries by their ratios to `bti`, which come from the same r
 
 ## Results
 
+### 2026-12-25: nodes made from the nodes of several sources
+
+The format as of "Make the nodes that several stored tries have from their nodes". What changed since the entry
+below:
+
+- The nodes of an on-disk trie that are not the end of one piece of the file with everything below them say so: by
+  a relay or a span node as before, and otherwise by a marker of one byte ("Mark the nodes of on-disk tries that do
+  not end one piece"). A writer that takes a piece no longer reads all of it to make sure that it is one: it
+  follows one child of every node to where the piece begins.
+- Where several sources of a compaction have a node, which is the case for every node above partitions or rows that
+  interleave, the writer makes that node from theirs: the children that one source has are copied as that source
+  stores them, and only the children that several have are walked. Before, nothing was copied below such a node but
+  what a walk of all of its children found to be one source's, child by child. Where the children of a node take
+  more than half a page together they are written as they are taken, in the order that their source has them in, so
+  that the ones next to each other go in one write, and the node is written after them with a span node, by which
+  the next compaction can take all of it; otherwise they are kept and laid out with the node ("Copying stored
+  branches" in `OnDiskTrie.md`).
+- The tokens of the partitions that are copied whole are read from the nodes of the paths that lead to them, without
+  a cursor.
+
+Setup as in the entry below: JMH called directly, the data files memory-mapped (`disk_access_mode: mmap`),
+`-wi 3 -i 8`. All times are ms per compaction of four sstables of 1,000,000 rows each into one: the median of the
+eight iterations, with the least and the greatest, because the sync of the result makes single iterations take two
+or three times as long. Both formats were measured in one session; the ratios of the entry below are next to the
+ones of this one, as the times of two entries are not to be compared.
+
+#### Compaction of sstables with different rows
+
+| partitions × rows | each sstable has | filter | trie | bti, cursors | bti / trie | bti / trie in the entry below |
+|---|---|---|---|---|---|---|
+| 4,000,000 × 1 | partitions of all tokens | yes | 1116 (1074 to 1218) | 7034 (6761 to 7463) | 6.3 | 3.6 |
+| 4,000,000 × 1 | partitions of all tokens | no | 823 (750 to 3251) | 6309 (5924 to 8802) | 7.7 | 4.1 |
+| 4,000,000 × 1 | a range of tokens (`separateRanges`) | yes | 898 (679 to 952) | 7125 (7057 to 7947) | 7.9 | 7.7 |
+| 4,000,000 × 1 | a range of tokens | no | 328 (318 to 342) | 5838 (5568 to 6472) | 18 |  |
+| 4,000 × 1,000 | a run of the rows of every partition | yes | 277 (258 to 302) | 3010 (2791 to 3513) | 11 | 7.5 |
+| 4,000 × 1,000 | partitions of all tokens (`separatePartitions`) | yes | 206 (191 to 238) | 3092 (2953 to 3384) | 15 | 16 |
+| 4,000 × 1,000 | a range of tokens | yes | 219 (123 to 282) | 2909 (2801 to 3284) | 13 | 21 |
+
+The sync makes the trials differ as well: one made an hour earlier, with code that differed only in when the
+attempts described below are made, took 1115, 959, 671, 321, 300, 304 and 140 ms for the seven lines. Without the
+sync (`-Dcassandra.skip_sync=true`), where trials differ by a few percent, the code of the entry below and this one
+took 1857 and 988 ms for the first line, 1320 and 635 for the second, 737 and 545 for the third, 397 and 209 for
+the runs of rows, and 148 and 159 for the partitions of 1,000 rows of all tokens.
+
+#### Compaction of sstables with the same rows
+
+Nothing is copied here: every position has all four sources.
+
+| partitions × rows of the table | trie | bti, cursors | bti / trie | bti / trie in the entry below |
+|---|---|---|---|---|
+| 1,000,000 × 1 | 6162 (5888 to 8066) | 2823 (2769 to 3562) | 0.46 | 0.64 |
+| 4,000 × 250 | 2552 (2225 to 2615) | 1443 (1413 to 1697) | 0.57 | 0.66 |
+
+The trie format takes what it took: in alternating trials without the sync, the code of the entry below took 5956
+and 5700 ms for the first line and this one 6035 and 5983, and 2285 and 2108 against 2251 and 2281 for the second.
+The ratios differ from the ones of the entry below because the times of `bti` do (3691 ± 1462 and 1528 ± 226
+there).
+
+An attempt to make a node from the nodes of the sources costs more than the walk of a position, and takes nothing
+at most positions of such sstables, and at every position inside a chain. Made at every position it added a half
+to the time of the first line (8787 ms). After every attempt that takes nothing twice as many positions of that
+depth are therefore left alone as after the one before, up to 63.
+
+#### The size of what is written
+
+The results of the trials above, in bytes, with the ones of the entry below: 218,150,674 from 268,430,106
+(single-row partitions of all tokens), 268,901,146 from 268,909,338 (ranges of tokens), 109,765,657 from 105,720,054
+(runs of rows), 88,235,063 from 88,430,830 (partitions of 1,000 rows of all tokens), 89,032,937 from 88,294,534
+(ranges of tokens).
+
+The single-row partitions of all tokens take 19% less: their copies are written one after the other, where each was
+a branch of its own before, laid out with the nodes above it in a page that it rarely filled. Of the 67.1 bytes per
+row 14.8 were padding, and 2.1 of 54.5 are now. The spans of the nodes that are written after their children take
+0.11 bytes per row and their relays 0.05. The runs of rows take 4% more: what is written as it is taken is padded
+so that no copy crosses a page (1.8 bytes per row against 0.7).
+
+#### Where the time goes
+
+From CPU profiles of the compaction thread (async-profiler, 1 ms) without the sync, and from trials with parts of
+the work left out:
+
+- Single-row partitions of all tokens without a filter, 0.16 µs per partition: 62% to take the children of the
+  nodes that the sstables share (13% is the copying, 7% the listing of the children of the four sources, 7% the
+  nodes made of chains that part, and the rest what is done for every child), 21% to write these nodes when they are
+  complete, 8% for the merge to walk the nodes above them, and 3% the checksum.
+- The same with a filter takes 0.09 µs per partition more: 58 ns to add the token to the filter, 15 ns to read it
+  from the path, and 10 ns for the estimator of the number of keys. Adding the tokens of this table to a filter
+  takes 25 ns each when nothing else is done; the rest is the blocks of the filter being fetched from memory, as
+  the data that is copied in between drives them out of the caches. With blocks chosen by the order of the tokens
+  in place of a hash of the token (tried without the lookups that it would need, to see what there is to gain) it
+  took 13 ns.
+- Ranges of tokens of single-row partitions with a filter: 78% for the tokens (the filter 36%, the walk of the paths
+  30%, which is also where the sources are first read, the estimator 11%), 12% the copying, 7% the writes. The walk
+  of the paths was a walk with a cursor before, which took twice as long.
+- The same rows: 71% for the merge to advance its four sources, 21% for the writer.
+
+#### What was tried and did not help
+
+- Reading the transitions of a chain with one read in place of eight: nothing, like finding the start of a piece
+  without reading it. What reads bytes that are copied next costs what bringing them into the cache does, and the
+  copy then finds them there.
+- Putting the tokens of a batch in the order of the regions of the filter that their blocks are in, and setting
+  their bits a region at a time: 5% of the compaction with a filter, and 40% more for the filter alone. Not kept.
+
+#### Observations
+
+- Single-row partitions whose tokens interleave are now compacted 6 to 8 times as fast as `bti` compacts them,
+  where it was 3.6 to 4.1 times, and runs of rows 11 times, from 7.5. What is left is per partition: the filter
+  first, then the bookkeeping of a child that is taken and the writing of the nodes above the children.
+- Ranges of tokens of single-row partitions are compacted 8 to 11 times as fast with a filter, of which the tokens
+  are three quarters of the time, and 18 times without one.
+- Where whole partitions of 1,000 rows or ranges of them are copied nothing changed in what is done, and a good
+  part of the time is the sync of the result, with which the trials vary.
+- Where the sstables have the same rows nothing is copied, and the compaction takes what it took: about twice the
+  time of `bti`.
+- Not done: sources with tombstones or data that expires are walked whole; a filter that can be given tokens at the
+  speed that they are copied; what is copied is not counted in the numbers of rows and partitions that a compaction
+  reports, and its rows and cells in the statistics of the result are estimates; compactions of what such
+  compactions wrote were not measured.
+
 ### 2026-12-24: compaction that copies what one source has, and a bloom filter of tokens
 
 The format as of "Copy whole partitions in compactions of trie sstables that have a filter". What changed since the
@@ -279,8 +399,8 @@ The results of the trials above, in bytes, copying and walking: 268,430,106 for 
 tokens), 268,909,338 and 268,454,682 (ranges of tokens), 105,720,054 and 104,357,602 (runs of rows), 88,430,830 and
 88,427,519 (partitions of 1,000 rows of all tokens), 88,294,534 and 88,229,090 (ranges of tokens). A copy is thus at
 most 1.3% larger than what a walk writes. The span nodes take 0.014 to 0.028 bytes per row, and the payloads that give
-a context to what is copied 0.088 bytes per row where runs of rows are copied into partitions that other sstables
-also have rows of.
+a context to what is copied 0.62 bytes per row (0.088 payloads of 7 bytes) where runs of rows are copied into
+partitions that other sstables also have rows of.
 
 #### The filter
 
@@ -313,9 +433,11 @@ From CPU and wall-clock profiles of the compaction thread (async-profiler, 1 ms)
   partition is a piece of its own of about 50 bytes, and takes 0.35 µs: 40% of it for the writer to complete and
   lay out the nodes above the pieces, 28% to take a piece (the scan that finds where it begins, and the copy), 21%
   to skip it in the merge and in the cursor of its source.
-- Runs of rows, 421 ms: a run is 250 consecutive clusterings, and the rows hang off nodes of 256 consecutive ones, so
-  three quarters of the rows are below a node that two sstables have rows of, and are copied one row at a time, at
-  83 ns per row. Runs that do not end in the middle of such a node at every boundary would have less of this.
+- Runs of rows, 421 ms: a row `i` is in the partition `i % 4000` with the clustering `i`, so the clusterings of a
+  partition are 4,000 apart, and its 1,000 rows hang off about 62 nodes of 16 rows each, which are the children of
+  one node that all four sstables have children of. A run of 250 rows is 15 of these nodes, each of which is found
+  to be one sstable's by a walk and copied by itself, and the rows of the three nodes in which two runs meet, about
+  48 of a partition, are copied one row at a time: 88 pieces for a partition, each with a payload for its context.
 - With the filter of keys (5.3 s in the profiled trial of the first line): 20% to put the keys together, hash them
   and add them to the filter and to the estimator of keys, and most of the rest to walk and write the paths of all
   partitions.
