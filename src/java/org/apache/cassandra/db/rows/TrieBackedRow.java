@@ -170,7 +170,7 @@ public class TrieBackedRow extends AbstractRow
     static TrieBackedRow create(Columns columns, Clustering<?> clustering, DeletionAwareTrie<Object, TrieTombstoneMarker> data)
     {
         return create(columns,
-                      columnsMapCache.computeIfAbsent(columns, TrieBackedRow::makeColumnIdsMap),
+                      columnIdsMap(columns),
                       clustering,
                       data);
     }
@@ -224,6 +224,41 @@ public class TrieBackedRow extends AbstractRow
         this.columnIds = columnIds;
         this.clustering = clustering;
         this.data = data;
+    }
+
+    /// The map from column name to the index a row with the given columns keys each of them by in its trie, shared by
+    /// everything that uses the same `Columns` instance, so it must not be modified.
+    public static Object2IntHashMap<ColumnIdentifier> columnIdsMap(Columns columns)
+    {
+        return columnsMapCache.computeIfAbsent(columns, TrieBackedRow::makeColumnIdsMap);
+    }
+
+    /// Rebuild a row whose data keys its columns by indices other than the ones `metadata` gives them -- the indices of
+    /// the node that serialized it, when the schemas of the two nodes disagree, or of the metadata it was built or read
+    /// with, when a schema change has renumbered the columns since -- as a row keyed by `metadata`.
+    ///
+    /// `columns` are the columns the row may have, and `sourceColumnIds` gives the index each of
+    /// them is keyed by in `data`. Columns that `metadata` does not have, i.e. ones dropped on this node or since, are
+    /// left out.
+    public static TrieBackedRow withColumnIndexes(TableMetadata metadata,
+                                                  Clustering<?> clustering,
+                                                  DeletionAwareTrie<Object, TrieTombstoneMarker> data,
+                                                  Columns columns,
+                                                  Object2IntHashMap<ColumnIdentifier> sourceColumnIds)
+    {
+        TrieBackedRow source = create(columns, sourceColumnIds, clustering, data);
+        Builder builder = builder(metadata, clustering);
+        builder.addPrimaryKeyLivenessInfo(source.primaryKeyLivenessInfo());
+        builder.addRowDeletion(source.deletion());
+        for (ColumnMetadata column : columns)
+        {
+            if (builder.columnIds.getValue(column.name) == COLUMN_NOT_PRESENT)
+                continue;
+            ColumnData columnData = source.getColumnData(column);
+            if (columnData != null)
+                builder.addColumn(columnData);
+        }
+        return builder.build();
     }
 
     private static Object2IntHashMap<ColumnIdentifier> makeColumnIdsMap(Columns columns)
@@ -1330,7 +1365,7 @@ public class TrieBackedRow extends AbstractRow
         protected Builder(Columns columns)
         {
             this.columns = columns;
-            columnIds = columnsMapCache.computeIfAbsent(columns, TrieBackedRow::makeColumnIdsMap);
+            columnIds = columnIdsMap(columns);
         }
 
         protected Builder(Builder builder)

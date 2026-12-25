@@ -34,6 +34,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import net.openhft.chronicle.values.NotNull;
+import org.agrona.collections.Object2IntHashMap;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionInfo;
@@ -466,6 +468,48 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                        tombstoneCount,
                                        dataSize,
                                        (InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker>) trie);
+    }
+
+    /// Rebuild an update whose trie keys its columns by indices other than the ones `metadata` gives them, so that it
+    /// keys them by those: one read from a node whose schema numbers the columns differently from this node's, or one
+    /// built or read before a schema change that renumbered them, to merge into a memtable created after the change.
+    /// `staticColumnIds` and `regularColumnIds` give the index the update's trie keys each of its columns by (see
+    /// [TrieBackedRow#columnIdsMap]). Columns `metadata` does not have are left out, and so is the data of a column
+    /// dropped and added again that is not newer than the drop.
+    public static TriePartitionUpdate withColumnIndexes(TriePartitionUpdate source,
+                                                        TableMetadata metadata,
+                                                        Object2IntHashMap<ColumnIdentifier> staticColumnIds,
+                                                        Object2IntHashMap<ColumnIdentifier> regularColumnIds)
+    {
+        RegularAndStaticColumns.Builder columns = RegularAndStaticColumns.builder();
+        for (ColumnMetadata column : source.columns())
+        {
+            // Of the same kind: a column dropped can have its name taken by a primary key column renamed since.
+            ColumnMetadata metadataColumn = metadata.getColumn(column.name);
+            if (metadataColumn != null && metadataColumn.kind == column.kind)
+                columns.add(metadataColumn);
+        }
+
+        Builder builder = new Builder(metadata, source.partitionKey(), columns.build());
+        DeletionInfo deletionInfo = source.deletionInfo();
+        builder.addPartitionDeletion(deletionInfo.getPartitionDeletion());
+        for (Iterator<RangeTombstone> it = deletionInfo.rangeIterator(false); it.hasNext();)
+            builder.add(it.next());
+        ColumnFilter allColumns = ColumnFilter.all(metadata);
+        for (Iterator<Row> it = source.rowsIncludingStatic(); it.hasNext();)
+        {
+            TrieBackedRow row = (TrieBackedRow) it.next();
+            boolean isStatic = row.isStatic();
+            Row local = TrieBackedRow.withColumnIndexes(metadata,
+                                                        row.clustering(),
+                                                        row.trie(),
+                                                        source.columns().columns(isStatic),
+                                                        isStatic ? staticColumnIds : regularColumnIds)
+                                     .filter(allColumns, metadata);
+            if (local != null)
+                builder.add(local);
+        }
+        return builder.build();
     }
 
     /// Returns true iff the given marker has a new row-level deletion on its right side.
