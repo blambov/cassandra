@@ -659,7 +659,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                 else
                 {
                     reconciled = LivenessInfo.merge(existingRow, rowUpdate);
-                    dataSize = reconciled.dataSize() - existingRow.dataSize();
+                    dataSize += reconciled.dataSize() - existingRow.dataSize();
                 }
                 return reconciled;
             }
