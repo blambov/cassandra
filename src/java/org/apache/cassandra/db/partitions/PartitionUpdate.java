@@ -40,6 +40,7 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIteratorSerializer;
@@ -112,6 +113,10 @@ public interface PartitionUpdate extends Partition
      * @return the size of the data contained in this update.
      */
     long unsharedHeapSize();
+
+    /** Its minimum timestamp is at or below every timestamp of the update, or unknown; see {@link EncodingStats}. */
+    @Override
+    EncodingStats stats();
 
     /**
      * The epoch of the table metadata used to serialize this update, if it was received from another node, or the
