@@ -42,6 +42,8 @@ public class TriePartitionUpdater
     private final TrieMemtable.MemtableShard owner;
     protected final InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker>.Mutator<Object, TrieTombstoneMarker> mutator;
 
+    /// The change made by the last update to the summed weight of the content stored in the trie. Content that the trie
+    /// may release without calling [#dropLevelMarker] must weigh 0 (see [#dataSizeOfMarker]).
     public long dataSize;
     public long colUpdateTimeDelta;
     public int partitionsAdded;
@@ -97,16 +99,55 @@ public class TriePartitionUpdater
             throw new AssertionError("Unexpected update type: " + update.getClass());
     }
 
-    long dataSizeOfMarker(TrieTombstoneMarker marker)
+    /// The size of a row's primary key liveness as counted in the memtable's data size. [LivenessInfo#EMPTY] is not
+    /// counted: it carries no data, and it is also what remains of a row's liveness after the row is deleted, or what
+    /// is dropped when a row has no cells, so counting it would make the total depend on the order of the writes.
+    static long dataSizeOfLiveness(LivenessInfo liveness)
     {
-        if (!marker.isBoundary())
+        return liveness.isEmpty() ? 0 : liveness.dataSize();
+    }
+
+    static long dataSizeOfMarker(@Nullable TrieTombstoneMarker marker)
+    {
+        if (marker == null || !marker.isBoundary())
             return 0;
         // We will only count one of the sides.
         TrieTombstoneMarker.Covering rightSide = marker.rightDeletion();
-        if (rightSide == null)
+        // A level marker under a covering deletion has the same deletion on both sides and adds no data. It may be
+        // dropped without a call to dropLevelMarker, so it must not be counted. DeletionTime.equals ignores the
+        // deletion kind, so this also covers some markers the trie preserves; it must cover every marker that
+        // TrieMemtable.TrieSerializer.shouldPreserveWithoutChildren does not preserve.
+        if (rightSide == null || rightSide.equals(marker.leftDeletion()))
             return 0;
         else
             return rightSide.dataSize();
+    }
+
+    /// Sums the data size of the content and deletion markers of a trie the way this updater counts them in the
+    /// memtable's live data size.
+    public static class DataSizeWalker implements DeletionAwareTrie.ValueConsumer<Object, TrieTombstoneMarker>
+    {
+        private long dataSize = 0;
+
+        public long dataSize()
+        {
+            return dataSize;
+        }
+
+        @Override
+        public void content(Object content)
+        {
+            if (content instanceof CellData)
+                dataSize += ((CellData<?, ?>) content).dataSizeWithoutPath();
+            else if (content instanceof LivenessInfo)
+                dataSize += dataSizeOfLiveness((LivenessInfo) content);
+        }
+
+        @Override
+        public void deletionMarker(TrieTombstoneMarker marker)
+        {
+            dataSize += dataSizeOfMarker(marker);
+        }
     }
 
     /// Merge an incoming tombstone with existing deletions.
@@ -132,7 +173,7 @@ public class TriePartitionUpdater
             int hasTombstone = merged != null && TriePartitionUpdate.startsRowDeletion(merged) ? 1 : 0;
             currentPartition.markAddedTombstones(hasTombstone - hadTombstone);
             dataSize -= dataSizeOfMarker(existing);
-            dataSize += dataSizeOfMarker(update);
+            dataSize += dataSizeOfMarker(merged);
             return merged;
         }
     }
@@ -174,7 +215,7 @@ public class TriePartitionUpdater
     {
         if (existing != LivenessInfo.EMPTY && deletion.deletes(existing))
         {
-            dataSize -= existing.dataSize();
+            dataSize -= dataSizeOfLiveness(existing);
             return LivenessInfo.EMPTY;
             // TODO: Does strict row liveness apply here? How do we drop tail trie if it does?
         }
@@ -189,6 +230,7 @@ public class TriePartitionUpdater
         if (o instanceof TrieTombstoneMarker && ((TrieTombstoneMarker) o).rightDeletion() != null)
         {
             // Dropping ineffective row level markers does not change tombstoneCount.
+            // Only markers with the same deletion on both sides are dropped, so this subtracts 0.
             dataSize -= dataSizeOfMarker((TrieTombstoneMarker) o);
         }
     }
@@ -223,7 +265,7 @@ public class TriePartitionUpdater
     {
         if (existing == null)
         {
-            this.dataSize += insert.dataSize();
+            this.dataSize += dataSizeOfLiveness(insert);
             currentPartition.markInsertedRows(1);  // null pointer here means a problem in applyDeletion
             return insert;
         }
@@ -231,7 +273,7 @@ public class TriePartitionUpdater
         {
             LivenessInfo reconciled = LivenessInfo.merge(existing, insert);
             if (reconciled != existing)
-                this.dataSize += reconciled.dataSize() - existing.dataSize();
+                this.dataSize += dataSizeOfLiveness(reconciled) - dataSizeOfLiveness(existing);
 
             return reconciled;
         }

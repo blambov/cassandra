@@ -795,21 +795,22 @@ public class TrieMemtable extends AbstractShardedMemtable
                                                       mergableTrie,
                                                       indexer,
                                                       updater);
+                    // A failed merge leaves the trie unchanged, so the update's effects must not be applied.
                     if (partitionsAdded > 0)
                     {
                         partitionCount += partitionsAdded;
                         partitionKeysSize += update.partitionKey().getKeyLength();
                     }
+                    liveDataSize += updater.dataSize;
+                    minTimestamp = Math.min(minTimestamp, update.stats().minTimestamp);
+                    minLocalDeletionTime = Math.min(minLocalDeletionTime, update.stats().minLocalDeletionTime);
+                    currentOperations += update.operationCount();
+
+                    stats = stats.mergeWith(update.stats());
                 }
                 finally
                 {
                     indexer.commit();
-                    minTimestamp = Math.min(minTimestamp, update.stats().minTimestamp);
-                    minLocalDeletionTime = Math.min(minLocalDeletionTime, update.stats().minLocalDeletionTime);
-                    liveDataSize += updater.dataSize;
-                    currentOperations += update.operationCount();
-
-                    stats = stats.mergeWith(update.stats());
                 }
                 this.cellDataBufferManager.opOrderGroup = null;
             }
