@@ -385,7 +385,8 @@ public class TrieBackedRow extends AbstractRow
             return deletion.time().markedForDeleteAt(); // no live data can have a lower timestamp
 
         return accumulate(Long.MAX_VALUE,
-                          (livenessInfo, minTimestamp) -> Math.min(minTimestamp, livenessInfo.timestamp()),
+                          // An empty liveness only marks the presence of the row and has no timestamp.
+                          (livenessInfo, minTimestamp) -> livenessInfo.isEmpty() ? minTimestamp : Math.min(minTimestamp, livenessInfo.timestamp()),
                           (cell, minTimestamp) -> Math.min(minTimestamp, cell.timestamp()),
                           (marker, minTimestamp) -> Math.min(minTimestamp, marker.markedForDeleteAt()));
     }
