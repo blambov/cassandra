@@ -714,6 +714,10 @@ public class InMemoryRangeTrie<S extends RangeState<S>> extends InMemoryBaseTrie
                                 existingContent = existingCoveringState;
                             if (mutationContent == null)
                                 mutationContent = mutationCoveringState;
+                            // A range that is open after this boundary has its other boundary outside the branch of this
+                            // node. Copy the parent too, so that the boundary is not seen before the other one exists.
+                            if (limitOnReturnPath && mutationContent.succedingState(Direction.FORWARD) != null)
+                                forcedCopyDepth = Math.min(forcedCopyDepth, state.currentDepth - 1);
 
                             if (limitOnReturnPath)
                                 ascendWithUpdatedReturnPathContent(existingContentId, existingContent, mutationContent);
@@ -747,6 +751,10 @@ public class InMemoryRangeTrie<S extends RangeState<S>> extends InMemoryBaseTrie
                     }
                     case NEEDS_ASCENT:
                     {
+                        // The range is still open, thus its boundaries are not all in the branch of this node, and the
+                        // parent must be copied too: until the closest node that has all of them is attached in one
+                        // write, readers must not see any of the changes.
+                        forcedCopyDepth = Math.min(forcedCopyDepth, state.currentDepth - 1);
                         // There are no more children in the existing trie, and we need to ascend. Do so, but first
                         // check if there is ascent path content that needs to be updated.
                         int existingContentId = state.getAscentPathContentId();
