@@ -428,7 +428,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         CellPath path = mark.path();
         ByteComparable key = v ->
             ByteSource.concat(metadata.comparator.asByteComparable(row.clustering()).asComparableBytes(v),
-                              TrieBackedRow.columnKey(columns.columns(row.isStatic()), column),
+                              TrieBackedRow.columnKey(metadata.regularAndStaticColumns().columns(row.isStatic()), column),
                               path != null ? TrieBackedRow.cellPathKey(column, path, v) : ByteSource.EMPTY);
         try
         {
