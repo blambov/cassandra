@@ -590,7 +590,12 @@ public class TrieColumnFilter
                 return marker;
             if (l == left && r == right)
                 return this;
-            return new Boundary(marker, l, r, left == appliesToPoint ? l : r);
+            // Exactly one of the sides remains, and it is the one that applies to the point: this is used to make
+            // the content of the root of a tail, where the descent path content keeps what follows it, i.e. the root
+            // and its branch, and the ascent path content keeps what precedes it.
+            // We cannot go by the side that appliesToPoint was taken from, because the two sides can be the same
+            // state (which they are when a deletion covers a marked position), and we would pick the one we dropped.
+            return new Boundary(marker, l, r, l != null ? l : r);
         }
 
         @Override
