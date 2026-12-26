@@ -96,6 +96,7 @@ public class ShardedCompactionWriter extends CompactionAwareWriter
                          .setPendingRepair(pendingRepair)
                          .setTransientSSTable(isTransient)
                          .setTableMetadataRef(realm.metadataRef())
+                         .setFilterSources(nonExpiredSSTables)
                          .setMetadataCollector(new MetadataCollector(txn.originals(), realm.metadata().comparator))
                          .setSerializationHeader(SerializationHeader.make(realm.metadata(), nonExpiredSSTables))
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())

@@ -71,6 +71,7 @@ public class DefaultCompactionWriter extends CompactionAwareWriter
                          .setPendingRepair(pendingRepair)
                          .setTransientSSTable(isTransient)
                          .setTableMetadataRef(realm.metadataRef())
+                         .setFilterSources(nonExpiredSSTables)
                          .setMetadataCollector(new MetadataCollector(txn.originals(), realm.metadata().comparator, sstableLevel))
                          .setSerializationHeader(SerializationHeader.make(realm.metadata(), nonExpiredSSTables))
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())

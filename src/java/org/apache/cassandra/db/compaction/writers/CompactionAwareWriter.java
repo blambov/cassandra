@@ -269,6 +269,7 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
                          .setPendingRepair(pendingRepair)
                          .setTransientSSTable(isTransient)
                          .setTableMetadataRef(realm.metadataRef())
+                         .setFilterSources(nonExpiredSSTables)
                          .setMetadataCollector(new MetadataCollector(txn.originals(), realm.metadata().comparator))
                          .setSerializationHeader(SerializationHeader.make(realm.metadata(), nonExpiredSSTables))
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
@@ -342,6 +343,7 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     {
         return descriptor.getFormat().getWriterFactory().builder(descriptor)
                          .setTableMetadataRef(realm.metadataRef())
+                         .setFilterSources(nonExpiredSSTables)
                          .setTransientSSTable(isTransient)
                          .setRepairedAt(minRepairedAt)
                          .setPendingRepair(pendingRepair)

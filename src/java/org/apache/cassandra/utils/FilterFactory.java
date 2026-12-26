@@ -18,12 +18,18 @@
 package org.apache.cassandra.utils;
 
 import java.io.IOException;
+import java.util.List;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.io.util.DataInputPlus.DataInputStreamPlus;
 import org.apache.cassandra.io.util.DataOutputStreamPlus;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.concurrent.Ref;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -49,6 +55,23 @@ public class FilterFactory
 
     private static final Logger logger = LoggerFactory.getLogger(FilterFactory.class);
     private static final long BITSET_EXCESS = 20;
+
+    /**
+     * The type of the filters made for new sstables and for rebuilt filter components, selected by
+     * {@link CassandraRelevantProperties#SSTABLE_FILTER_TYPE}. Filters of both types can be read at any time. Tables with a
+     * partitioner that quotient filters do not support always use Bloom filters.
+     */
+    public enum FilterType
+    {
+        BLOOM, QUOTIENT;
+
+        static FilterType forPartitioner(IPartitioner partitioner)
+        {
+            return QuotientFilter.supports(partitioner)
+                   ? CassandraRelevantProperties.SSTABLE_FILTER_TYPE.getEnum(true, FilterType.class)
+                   : BLOOM;
+        }
+    }
 
     /**
      * @return A BloomFilter with the lowest practical false positive
@@ -89,16 +112,58 @@ public class FilterFactory
         return createFilter(numElements, maxFalsePosProbability, memoryLimiter, true);
     }
 
-    public static IFilter getFilterForWrite(long numElements, double maxFalsePosProbability, OperationType operationType)
+    /**
+     * Creates a filter of the selected type for the existing keys of an sstable, which must be added in their order.
+     * <p>
+     * Only the returned object can write a filter that has everything needed for merging. Use a
+     * {@link IFilter#sharedCopy shared copy} for reading.
+     */
+    public static IFilter getFilter(long numElements, double maxFalsePosProbability, IPartitioner partitioner)
     {
-        return getFilterForWrite(numElements, maxFalsePosProbability, operationType, BloomFilter.memoryLimiter);
+        return createFilter(numElements, maxFalsePosProbability, partitioner, null, BloomFilter.memoryLimiter, true);
+    }
+
+    /**
+     * Creates a filter of the selected type for a new sstable, whose keys must be added in their order.
+     *
+     * @param sources the filter files of the sstables that all of the new sstable's keys come from, or null if there are
+     *                none. If all of them can be merged, the filter is made of them. The keys added to it then only specify the
+     *                range to merge, and it is enough to add the first and the last one.
+     */
+    public static IFilter getFilterForWrite(long numElements,
+                                            double maxFalsePosProbability,
+                                            OperationType operationType,
+                                            IPartitioner partitioner,
+                                            @Nullable List<File> sources)
+    {
+        return createFilter(numElements, maxFalsePosProbability, partitioner, sources, BloomFilter.memoryLimiter,
+                            failOnExceedingLimit(operationType));
     }
 
     @VisibleForTesting
     static IFilter getFilterForWrite(long numElements, double maxFalsePosProbability, OperationType operationType, MemoryLimiter memoryLimiter)
     {
-        boolean ignoreMemoryLimit = operationType == OperationType.FLUSH && BloomFilter.ignoreMemoryLimitOnFlush();
-        return createFilter(numElements, maxFalsePosProbability, memoryLimiter, !ignoreMemoryLimit);
+        return createFilter(numElements, maxFalsePosProbability, memoryLimiter, failOnExceedingLimit(operationType));
+    }
+
+    private static boolean failOnExceedingLimit(OperationType operationType)
+    {
+        return operationType != OperationType.FLUSH || !BloomFilter.ignoreMemoryLimitOnFlush();
+    }
+
+    @VisibleForTesting
+    static IFilter createFilter(long numElements,
+                                double maxFalsePosProbability,
+                                IPartitioner partitioner,
+                                @Nullable List<File> sources,
+                                MemoryLimiter memoryLimiter,
+                                boolean failOnExceedingLimit)
+    {
+        if (maxFalsePosProbability == 1.0 || FilterType.forPartitioner(partitioner) == FilterType.BLOOM)
+            return createFilter(numElements, maxFalsePosProbability, memoryLimiter, failOnExceedingLimit);
+
+        QuotientFilterMerger merger = sources != null ? QuotientFilterMerger.open(sources) : null;
+        return new QuotientFilterBuilder(maxFalsePosProbability, memoryLimiter, failOnExceedingLimit, merger);
     }
 
     private static IFilter createFilter(long numElements, double maxFalsePosProbability, MemoryLimiter memoryLimiter, boolean failOnExceedingLimit)
@@ -122,11 +187,50 @@ public class FilterFactory
         {
             logger.error("Failed to create new Bloom filter with {} elements: ({}) - " +
                          "continuing but this will have severe performance implications. Consider increasing FP chance " +
-                         "(bloom_filter_fp_chance) or increasing system ram space or" +
+                         "(bloom_filter_fp_chance) or increasing system ram space or " +
                          "lowering number of sstables through compaction", numElements, e.getMessage());
             metrics.incrementOOMError();
             return AlwaysPresent;
         }
+    }
+
+    /**
+     * Reads a serialized filter of any type.
+     *
+     * @param oldBloomFilterFormat whether a Bloom filter is in the old serialization format
+     */
+    public static IFilter deserialize(DataInputStreamPlus in, boolean oldBloomFilterFormat) throws IOException
+    {
+        return deserialize(in, oldBloomFilterFormat, BloomFilter.memoryLimiter);
+    }
+
+    @VisibleForTesting
+    static IFilter deserialize(DataInputStreamPlus in, boolean oldBloomFilterFormat, MemoryLimiter memoryLimiter) throws IOException
+    {
+        int hashesOrMarker = in.readInt();
+        if (hashesOrMarker >= 0)
+            return BloomFilterSerializer.forVersion(oldBloomFilterFormat).deserializeAfterHashCount(hashesOrMarker, in, memoryLimiter);
+        if (hashesOrMarker != QuotientFilter.SERIALIZATION_MARKER)
+            throw new IOException(String.format("Unknown filter type %08x", hashesOrMarker));
+
+        try
+        {
+            return QuotientFilter.deserializeAfterMarker(in, memoryLimiter);
+        }
+        catch (MemoryLimiter.ReachedMemoryLimitException | OutOfMemoryError e)
+        {
+            throw new RuntimeException(BloomFilterSerializer.OUT_OF_MEMORY_MESSAGE, e);
+        }
+    }
+
+    /**
+     * @return the approximate size of a filter of the selected type
+     */
+    public static long getFilterOffHeapSize(long numElements, double maxFalsePosProbability, IPartitioner partitioner)
+    {
+        if (maxFalsePosProbability < 1.0 && FilterType.forPartitioner(partitioner) == FilterType.QUOTIENT)
+            return QuotientFilterBuilder.offHeapSize(numElements, maxFalsePosProbability);
+        return getFilterOffHeapSize(numElements, maxFalsePosProbability);
     }
 
     public static long getFilterOffHeapSize(long numElements, double maxFalsePosProbability)
@@ -134,7 +238,6 @@ public class FilterFactory
         BloomCalculations.BloomSpecification spec = getBloomSpecification(numElements, maxFalsePosProbability);
         if (spec == null)
             return 0;
-
         long numBits = (numElements * spec.bucketsPerElement) + BITSET_EXCESS;
         long wordCount = (((numBits - 1) >>> 6) + 1);
         return wordCount * 8L;

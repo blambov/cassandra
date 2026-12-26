@@ -122,9 +122,11 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
 
             if (builder.getComponents().contains(Components.PARTITION_INDEX) && builder.getComponents().contains(Components.ROW_INDEX) && rebuildFilter)
             {
-                IFilter filter = buildBloomFilter(statsComponent.statsMetadata());
-                builder.setFilter(filter);
-                FilterComponent.save(filter, descriptor, false);
+                try (IFilter filter = buildBloomFilter(statsComponent.statsMetadata()))
+                {
+                    FilterComponent.save(filter, descriptor, false);
+                    builder.setFilter(filter.sharedCopy());
+                }
                 if (validationMetadata.bloomFilterFPChance != tableMetadataRef.getLocal().params.bloomFilterFpChance)
                 {
                     StatsComponent.load(descriptor, MetadataType.values())
@@ -183,7 +185,8 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
         try (KeyReader keyReader = createKeyReader(statsMetadata))
         {
             bf = FilterFactory.getFilter(filterKeys(statsMetadata.zeroCopyMetadata, statsMetadata.totalRows),
-                                         tableMetadataRef.getLocal().params.bloomFilterFpChance);
+                                         tableMetadataRef.getLocal().params.bloomFilterFpChance,
+                                         tableMetadataRef.getLocal().partitioner);
 
             while (!keyReader.isExhausted())
             {
