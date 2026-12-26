@@ -36,6 +36,8 @@ public final class BloomFilterSerializer implements IGenericSerializer<BloomFilt
     public final static BloomFilterSerializer newFormatInstance = new BloomFilterSerializer(false);
     public final static BloomFilterSerializer oldFormatInstance = new BloomFilterSerializer(true);
 
+    static final String OUT_OF_MEMORY_MESSAGE = "Out of native memory occured, You can avoid it by increasing the system ram space or by increasing bloom_filter_fp_chance.";
+
     private final boolean oldFormat;
 
     private <T> BloomFilterSerializer(boolean oldFormat)
@@ -85,7 +87,11 @@ public final class BloomFilterSerializer implements IGenericSerializer<BloomFilt
 
     public BloomFilter deserialize(DataInputStreamPlus in, MemoryLimiter memoryLimiter) throws IOException
     {
-        int hashes = in.readInt();
+        return deserializeAfterHashCount(in.readInt(), in, memoryLimiter);
+    }
+
+    BloomFilter deserializeAfterHashCount(int hashes, DataInputStreamPlus in, MemoryLimiter memoryLimiter) throws IOException
+    {
         IBitSet bs;
         try
         {
@@ -93,7 +99,7 @@ public final class BloomFilterSerializer implements IGenericSerializer<BloomFilt
         }
         catch (MemoryLimiter.ReachedMemoryLimitException | OutOfMemoryError e)
         {
-            throw new RuntimeException("Out of native memory occured, You can avoid it by increasing the system ram space or by increasing bloom_filter_fp_chance.");
+            throw new RuntimeException(OUT_OF_MEMORY_MESSAGE);
         }
 
         return new BloomFilter(hashes, bs);

@@ -151,7 +151,7 @@ public abstract class SSTableReaderWithFilter extends SSTableReader
 
     protected long computeExpectedBloomFilterMemorySize()
     {
-        return FilterFactory.getFilterOffHeapSize(estimatedKeys(), metadata().params.bloomFilterFpChance);
+        return FilterFactory.getFilterOffHeapSize(estimatedKeys(), metadata().params.bloomFilterFpChance, metadata().partitioner);
     }
 
     /**

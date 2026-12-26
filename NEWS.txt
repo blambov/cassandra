@@ -103,24 +103,78 @@ Behaviour that differs from HCD 1.2:
 New features
 ------------
     - Storage-attached indexes (SAI) on string columns support LIKE restrictions with the '%' and '_' wildcards
-      and optional escaping with ESCAPE, e.g. LIKE 'a!_%' ESCAPE '!'. Indexes with an analyzer ('case_sensitive':
-      false, 'normalize', 'ascii', 'index_analyzer', 'query_analyzer') don't serve these restrictions. No index
+      and optional escaping with ESCAPE, e.g. LIKE 'a!_%' ESCAPE '!'. Indexes with an analyzer ('index_analyzer',
+      'case_sensitive': false, 'normalize': true or 'ascii': true) don't serve these restrictions. No index
       rebuild, new index version or messaging change is needed.
     - SAI indexes serve range restrictions (<, <=, >, >=) and the inequalities (!=, NOT IN) on text, ascii, boolean
       and uuid columns. Strings are ordered by their bytes (code points, no collation). Indexes with an analyzer
-      ('case_sensitive': false, 'normalize', 'ascii', 'index_analyzer', 'query_analyzer') don't serve these
-      restrictions. No index rebuild, new index version or messaging change is needed.
+      ('index_analyzer', 'case_sensitive': false, 'normalize': true or 'ascii': true) don't serve these restrictions.
+      No index rebuild, new index version or messaging change is needed, except for the zero-byte values of DESC
+      clustering columns (see Upgrading).
+    - New cassandra.yaml setting system_keyspaces_filtering (default false), as in DataStax Enterprise 6.8 and 6.9: when
+      true, a role that is not a superuser sees in system_schema, system and server-side DESCRIBE (cqlsh) only
+      system_schema, the system tables DSE shows and the keyspaces it has DESCRIBE on (on the keyspace, or on ALL
+      KEYSPACES for a keyspace that is not a system keyspace), receives the schema change events of a keyspace that is
+      not a system keyspace only while it has DESCRIBE on it (best effort, as in DSE; the events of the system keyspaces
+      go to every role), and needs a SELECT grant on system_traces. It hides schema; it does not isolate tenants. The
+      node refuses to start with it unless the authorizer requires authorization; set the same value on every node,
+      DataStax Enterprise nodes included. See "System keyspaces filtering" in the security documentation for the tables,
+      what the setting does not hide and the differences from DSE. A custom query handler passing its own read to
+      SelectStatement.executeWithReadQuery builds it with the request's ClientState, which adds the filtering: a
+      read without it is refused. A paged DESCRIBE whose visible keyspaces change between two pages fails the next
+      page, as after a schema change.
+    - Grants made before this release have no DESCRIBE on keyspaces: after turning system_keyspaces_filtering on, a
+      superuser grants DESCRIBE to the roles that must see a keyspace, its creator included, or they don't see it.
+      Clusters upgraded from DSE keep DSE's DESCRIBE grants.
 
 Upgrading
 ---------
+    - Queries with OR over static columns, or over static and regular columns together, now return the right rows:
+      before, they could miss rows or return extra ones. Queries with OR over regular or clustering columns no longer
+      return the static row of a partition none of whose rows match, which they did when the partition had deleted
+      rows. Until all nodes are upgraded, such queries may still miss rows or return extra ones when the coordinator,
+      or any replica contacted, runs an older version.
+    - The intersect_filtering_query guardrail no longer takes the branches of an OR for an intersection on mutable
+      columns: at a consistency level that needs reconciliation, a = 1 OR b = 2 ALLOW FILTERING used to warn, or fail
+      with intersect_filtering_query_enabled: false, and now runs. A conjunction inside a branch, or around the OR,
+      still counts.
+    - GRANT ALL and REVOKE ALL by a role that is not a superuser, on any resource, grant or revoke the permissions of
+      the resource that the role holds there (directly, through its roles or on a parent resource), instead of failing
+      unless it holds them all. A client warning names the permissions left out: REVOKE ALL leaves them to the role it
+      revokes from. AUTHORIZE on the resource is still needed, and a list of permissions still needs each of them. The
+      new cassandra.yaml setting grant_all_held_permissions (default true) set to false keeps the strict check.
+    - DESCRIBE is a permission of keyspaces and of ALL KEYSPACES, as in DataStax Enterprise 6.8 and 6.9: GRANT and
+      REVOKE DESCRIBE ON KEYSPACE <ks> or ON ALL KEYSPACES are accepted, GRANT ALL on a keyspace or on ALL KEYSPACES
+      and the automatic grants to the creator of a keyspace include it, and LIST PERMISSIONS shows it. The DESCRIBE
+      grants DSE 6 made on keyspaces are kept. In a mixed cluster, nodes of earlier releases read these grants, but
+      their GRANT ALL does not write DESCRIBE on keyspaces, they refuse REVOKE DESCRIBE ON KEYSPACE, and their REVOKE
+      ALL ON KEYSPACE leaves DESCRIBE, which a later DROP KEYSPACE may not remove either: run REVOKE on upgraded
+      nodes.
     - Breaking change in CQL LIKE patterns: every '%' is now a wildcard wherever it appears (previously only the
       leading and trailing ones), '_' is now a single-character wildcard (previously a literal character), and a
       pattern without wildcards matches only equal values. Queries whose pattern contains '_' or an inner '%' may
       match more rows; use ESCAPE to match them literally.
     - Use LIKE on SAI-indexed columns only once all nodes are upgraded: older replicas don't serve it from the index
       and filter it with the old semantics.
+    - SAI indexes on boolean columns match the stored true values other than 0x01, as filtering does: = true,
+      IN (true), CONTAINS true, CONTAINS KEY true and the ranges find them. A true query value other than 0x01, such as
+      blobAsBoolean(0x05), matches all the true values too.
     - Use range and inequality restrictions on SAI-indexed text, ascii, boolean and uuid columns only once all nodes
       are upgraded: older replicas don't serve them from the index.
+    - SAI queries that restrict a column with an index on a non-literal type, such as int, uuid or inet, by an empty
+      value, such as v < blobAsInt(0x) or l CONTAINS blobAsInt(0x), failed on the replicas with a NullPointerException
+      or an ArrayIndexOutOfBoundsException. The index doesn't hold the empty values, nor the empty elements and keys of
+      collections: =, IN, <=, CONTAINS and CONTAINS KEY restrictions on an empty value, which select the rows holding
+      it, are refused with an InvalidRequestException, and the other restrictions are served from the index and don't
+      return the rows whose value is empty. Once all nodes are upgraded, ALLOW FILTERING WITH excluded_indexes =
+      {<index>} filters the rows without the index; index hints are refused while a node that doesn't support them,
+      such as an HCD 1.2.6 node, is in the cluster. The coordinator refuses these restrictions: until all nodes are
+      upgraded, a query coordinated by an older node doesn't find, on an upgraded replica, the rows matching an empty
+      operand of =, IN, <= or CONTAINS (an IN still finds the rows of its other values), and older replicas still fail
+      the empty ranges.
+    - SAI indexes on uuid columns don't hold empty values (blobAsUuid(0x)). The range and inequality restrictions on
+      these columns, which needed ALLOW FILTERING and returned the rows with an empty uuid, are served by the index and
+      don't return them.
     - An SAI ORDER BY query executed as filter-then-sort switches on a replica to the ordered scan of the ordering
       index, post-filtered by the WHERE clause, once the index returns more candidate keys, before the rows are checked,
       than cassandra.sai.max_filter_then_sort_keys, also with hybrid_sort_order: filter_then_sort. The cap applies to
@@ -129,6 +183,12 @@ Upgrading
       last row can be returned; BM25 on indexes before version ED averages document lengths over different documents. By
       default the cap is an eighth of the heap at 1 KiB per key divided by concurrent_reads (32768 keys for 8 GiB and 32
       reads); 0 or a negative value turns the switch off.
+    - SAI indexes hold the zero-byte values of DESC clustering columns of string and boolean types, and of the frozen
+      types that accept a zero-byte value, such as tuples, which they skipped. The =, != and NOT IN restrictions find
+      them, and for strings and booleans the ranges too. The SSTable indexes written before don't hold them: rebuild
+      the indexes on such columns (nodetool rebuild_index) for consistent results. Until then, these restrictions
+      find the zero-byte values of the memtables and of the new SSTables but not those of the older SSTables, which
+      get them only when they are compacted.
     - memtable_offheap_space: 0 is now rejected at startup when memtable_allocation_type is
     offheap_buffers or offheap_objects. Set a positive memtable_offheap_space, or an allocation
     type that does not allocate off-heap. See CASSANDRA-21019.
@@ -155,6 +215,44 @@ Upgrading
       nb ones as they are; with bti selected (HCD_1 only) it rewrites both at bti cc. A tool whose cassandra.yaml has
       no storage_compatibility_mode writes as a node with that file runs, in HCD_1; a client without the property
       still writes as in NONE.
+    - Storage-attached indexes (SAI) on DESC clustering columns of type inet, varint or decimal index their values in
+      ascending order, as Apache Cassandra 5.0 does (CASSANDRA-20100). Before, range queries on inet and varint ones
+      missed rows and flushing them failed. Flushing a decimal one wrote wrong terms, or failed when the encoded term of
+      a value was longer than 24 bytes; building or compacting it failed on values shorter than 24 bytes, as did
+      searching it with such a bound. The inet and varint indexes written before need no rebuild: their builds and
+      compactions, and those of HCD 1.x, wrote their terms in ascending order, and their flushes failed. The decimal
+      indexes written before this release, including by HCD 1.x and DSE, must be rebuilt after upgrading (nodetool
+      rebuild_index): until then, queries on those whose terms are not 24 bytes wide, such as those of HCD 1.x, which
+      are 16 bytes wide, and on the segments flushed by earlier HCD 2.0 builds whose minimum or maximum value isn't 24
+      bytes long, fail with a FeatureNeedsIndexRebuildException naming the index; an earlier HCD 2.0 segment whose
+      minimum and maximum values are 24 bytes long can't be told apart and returns wrong results. HCD 1.x can't read the
+      DESC decimal indexes written by this release: rebuild them on the HCD 1.x nodes that receive such SSTables by
+      streaming, and after rolling back to HCD 1.x.
+    - SAI versions per table:
+      - A table with an SAI index that the configured SAI version (cassandra.sai.latest.version or the version
+        selector) can't write, such as a vector index with version aa or ba, writes in the newest version of the
+        complete per-SSTable SAI components of its SSTables instead, or in ga, the newest version this release writes,
+        if there are none or that version can't write its indexes either. Before, the flushes and compactions of such a
+        table failed, and after a restart its vector index could fail to initialize, as valid vector components were
+        checked against the configured version. An INFO message names each change of a table's version.
+      - A version selector that changes the version at runtime takes effect for a table from its next memtable and its
+        next flush or compaction, each SSTable in one version. The default selector reads
+        cassandra.sai.latest.version at startup, so changing that property needs a restart.
+      - A vector index created while a newer version was configured keeps working after the version is set back to aa.
+        CREATE INDEX of a vector index is accepted with such a version, unless the SSTables of the table have SAI
+        components in a version without vector support (before ca): then upgrade the table as below, and create the
+        index, or rebuild it if it is already defined.
+      - While the table's version, or a memtable or SSTable index of an index that a query uses (also outside the range
+        it reads), is the partition-aware version aa, a replica refuses BM25 and ANN ordering on a table with
+        clustering columns, and the client gets a read failure with the reason FEATURE_NEEDS_INDEX_REBUILD.
+      - A replica refuses BM25 ordering the same way, with any hybrid sort order, while a live memtable index of the
+        ordering index, or one of its SSTable indexes in the range the query reads, is older than ec. When the table's
+        version on the coordinator is older than ec, the coordinator refuses BM25 ordering with an
+        InvalidRequestException that names the upgrade steps instead of a rebuild.
+      - After the selected version changed to aa, an ORDER BY on a regular column could return the first row of a
+        partition instead of the row an index identified; the query now reads the row the index identified.
+      - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
+        or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
 
 5.0.7
 ======

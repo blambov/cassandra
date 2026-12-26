@@ -93,6 +93,7 @@ public class MaxSSTableSizeWriter extends CompactionAwareWriter
                          .setPendingRepair(pendingRepair)
                          .setTransientSSTable(isTransient)
                          .setTableMetadataRef(realm.metadataRef())
+                         .setFilterSources(nonExpiredSSTables)
                          .setMetadataCollector(new MetadataCollector(txn.originals(), realm.metadata().comparator, level))
                          .setSerializationHeader(SerializationHeader.make(realm.metadata(), nonExpiredSSTables))
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())

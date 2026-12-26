@@ -1504,7 +1504,7 @@ public class TrieTableWriter extends SSTableWriter
                 newTokenBuilder();
             }
             else
-                keys = FilterFactory.getFilterForWrite(builder.getKeyCount(), chance, builder.getOperationType());
+                keys = FilterFactory.getFilterForWrite(builder.getKeyCount(), chance, builder.getOperationType(), metadata.partitioner, null);
         }
 
         private void newTokenBuilder()

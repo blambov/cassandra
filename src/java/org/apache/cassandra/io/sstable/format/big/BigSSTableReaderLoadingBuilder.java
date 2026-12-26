@@ -117,25 +117,28 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
                 try (FileHandle indexFile = indexFileBuilder(builder.getIndexSummary()).complete())
                 {
                     Pair<IFilter, IndexSummaryComponent> filterAndSummary = buildSummaryAndBloomFilter(indexFile, builder.getSerializationHeader(), rebuildFilter, rebuildSummary, owner != null ? owner.getMetrics() : null);
-                    IFilter filter = filterAndSummary.left;
-                    IndexSummaryComponent summaryComponent = filterAndSummary.right;
-
-                    if (summaryComponent != null)
+                    // the builder gets a copy
+                    try (IFilter filter = filterAndSummary.left)
                     {
-                        builder.setFirst(summaryComponent.first);
-                        builder.setLast(summaryComponent.last);
-                        builder.setIndexSummary(summaryComponent.indexSummary);
+                        IndexSummaryComponent summaryComponent = filterAndSummary.right;
 
-                        if (online)
-                            summaryComponent.save(descriptor.fileFor(Components.SUMMARY), false);
-                    }
+                        if (summaryComponent != null)
+                        {
+                            builder.setFirst(summaryComponent.first);
+                            builder.setLast(summaryComponent.last);
+                            builder.setIndexSummary(summaryComponent.indexSummary);
 
-                    if (filter != null)
-                    {
-                        builder.setFilter(filter);
+                            if (online)
+                                summaryComponent.save(descriptor.fileFor(Components.SUMMARY), false);
+                        }
 
-                        if (online)
-                            FilterComponent.save(filter, descriptor, false);
+                        if (filter != null)
+                        {
+                            if (online)
+                                FilterComponent.save(filter, descriptor, false);
+
+                            builder.setFilter(filter.sharedCopy());
+                        }
                     }
                 }
             }
@@ -225,7 +228,7 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
             long estimatedRowsNumber = rebuildFilter || rebuildSummary ? estimateRowsFromIndex(indexFile) : 0;
 
             if (rebuildFilter)
-                bf = FilterFactory.getFilter(estimatedRowsNumber, tableMetadataRef.getLocal().params.bloomFilterFpChance);
+                bf = FilterFactory.getFilter(estimatedRowsNumber, tableMetadataRef.getLocal().params.bloomFilterFpChance, tableMetadataRef.getLocal().partitioner);
 
             try (IndexSummaryBuilder summaryBuilder = !rebuildSummary ? null : new IndexSummaryBuilder(estimatedRowsNumber,
                                                                                                        tableMetadataRef.getLocal().params.minIndexInterval,

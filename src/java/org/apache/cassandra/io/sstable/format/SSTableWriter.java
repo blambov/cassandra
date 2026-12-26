@@ -63,6 +63,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.service.ActiveRepairService;
@@ -374,7 +375,15 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
     // notify sstable flush observer about sstable writer switched
     public final void onSSTableWriterSwitched()
     {
+        completeFilter();
         observers.forEach(SSTableFlushObserver::onSSTableWriterSwitched);
+    }
+
+    /**
+     * Called when all partitions are written, possibly long before the writer is finished.
+     */
+    protected void completeFilter()
+    {
     }
 
     public final Throwable commit(Throwable accumulate)
@@ -563,6 +572,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
         private boolean transientSSTable;
         private SerializationHeader serializationHeader;
         private List<Index.Group> indexGroups;
+        private List<File> sourceFilters;
 
         public B setMetadataCollector(MetadataCollector metadataCollector)
         {
@@ -642,6 +652,30 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
             checkNotNull(indexGroups);
             this.indexGroups = ImmutableList.copyOf(indexGroups);
             return (B) this;
+        }
+
+        /**
+         * Allows the partition key filter to be made by merging the filters of other sstables.
+         *
+         * @param sources sstables that have all the partitions that will be written, which must exist until the writer is
+         *                finished
+         */
+        public B setFilterSources(Collection<SSTableReader> sources)
+        {
+            List<File> filters = new ArrayList<>(sources.size());
+            for (SSTableReader source : sources)
+                filters.add(source.descriptor.fileFor(Components.FILTER));
+            this.sourceFilters = filters;
+            return (B) this;
+        }
+
+        /**
+         * @return the filter files of the sources, or null if the filter must be made of the written keys
+         */
+        @Nullable
+        public List<File> getSourceFilters()
+        {
+            return sourceFilters;
         }
 
         public MetadataCollector getMetadataCollector()

@@ -116,7 +116,17 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 {
     public static final String INDEX_MAY_HAVE_BEEN_DROPPED = "An index may have been dropped. " +
                                                              StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE;
-    public static final String INDEX_VERSION_DOES_NOT_SUPPORT_BM25 = "%s does not support BM25 scoring until it is rebuilt";
+    public static final String INDEX_VERSION_DOES_NOT_SUPPORT_BM25 = "%s does not support BM25 scoring in SAI on-disk " +
+                                                                     "format versions older than " + Version.BM25_EARLIEST +
+                                                                     ". Select version " + Version.BM25_EARLIEST + " or " +
+                                                                     "later, flush the table and run nodetool " +
+                                                                     "upgradesstables -a.";
+    public static final String SCORED_ORDERING_NEEDS_ROW_AWARE_INDEXES = "Ordering by %s needs SAI indexes that map terms " +
+                                                                         "to rows, but the table, or a memtable or sstable " +
+                                                                         "index of an index the query uses, has the " +
+                                                                         "partition-aware version aa. Select SAI version " +
+                                                                         "%s or later, flush the table and run nodetool " +
+                                                                         "upgradesstables -a.";
     private static final Logger logger = LoggerFactory.getLogger(QueryController.class);
 
     /** The heap a filter-then-sort holds per key with short values and a few overlapping indexes. */
@@ -207,13 +217,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         this.queryContext = queryContext;
         this.tableQueryMetrics = tableQueryMetrics;
         this.indexFeatureSet = indexFeatureSet;
+        // A scored ordering reads the scored rows, which partition-aware keys can't identify within a partition.
+        if (orderer != null && (orderer.isANN() || orderer.isBM25()) && !indexFeatureSet.isRowAware() && cfs.metadata().hasClustering())
+        {
+            Version required = orderer.isBM25() ? Version.BM25_EARLIEST : Version.JVECTOR_EARLIEST;
+            throw new FeatureNeedsIndexRebuildException(String.format(SCORED_ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), required));
+        }
         this.ranges = dataRanges(command);
         this.mergeRange = merge(ranges);
 
         this.keyFactory = PrimaryKey.factory(cfs.metadata().comparator, indexFeatureSet);
         this.firstPrimaryKey = keyFactory.createTokenOnly(mergeRange.left.getToken());
         this.nextClusterings = new InsertionOrderedNavigableSet<>(cfs.metadata().comparator);
-        queryContext.setEstimatedRowsInQueryRange(() -> estimateTotalRows(ranges));
         var tableMetrics = new Plan.TableMetrics(estimateTotalAvailableRows(ranges),
                                                  avgCellsPerRow(),
                                                  avgRowSizeInBytes(),
@@ -410,6 +425,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     Plan buildPlan()
     {
+        if (orderer != null && orderer.isBM25())
+            validateBM25Support(getOrderingQueryView());
+
         Plan.KeysIteration keysIterationPlan = buildKeysIterationPlan();
         Plan.RowsIteration rowsIteration = planFactory.fetch(keysIterationPlan);
 
@@ -668,8 +686,36 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
         Expression halfRange = new Expression(originPredicate.context);
         halfRange.add(op, originPredicate.lower.value.raw);
-        long matchingRowCount = Math.min(estimateMatchingRowCount(halfRange), planFactory.tableMetrics.rows);
-        return planFactory.indexScan(halfRange, matchingRowCount);
+        return buildIndexScanPlan(halfRange);
+    }
+
+    /**
+     * Builds the plan of an index scan for the given predicate, which can be a NOT CONTAINS or NOT CONTAINS KEY but
+     * not a != (see #buildInequalityPlan).
+     */
+    private Plan.KeysIteration buildIndexScanPlan(Expression predicate)
+    {
+        assert predicate.getOp() != Expression.Op.NOT_EQ : "inequalities are planned by buildInequalityPlan";
+        if (predicate.hasUnindexedEmptyValue())
+        {
+            // The index can't search an empty value it doesn't store, but we know which indexed values it selects.
+            // The searches, the estimates and the ordered scans get the rewritten predicate from the plan.
+            if (predicate.getOp().isNonEquality())
+            {
+                // The empty value matches no indexed value, so the negation matches all the keys
+                // (see IndexContext#getNonEqIterator and SSTableIndex#getNonEqIterator).
+                return planFactory.indexScan(predicate, planFactory.tableMetrics.rows);
+            }
+
+            predicate = predicate.withoutUnindexedEmptyBounds();
+            if (predicate == null)
+                return planFactory.nothing;
+            if (predicate.getOp() == Expression.Op.RANGE && predicate.lower == null && predicate.upper == null)
+                return planFactory.fullIndexScan(predicate.context);
+        }
+
+        long matchingRowCount = Math.min(estimateMatchingRowCount(predicate), planFactory.tableMetrics.rows);
+        return planFactory.indexScan(predicate, matchingRowCount);
     }
 
     /**
@@ -730,10 +776,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 if (expression.getOp() == Expression.Op.NOT_EQ)
                     builder.add(buildInequalityPlan(expression));
                 else
-                {
-                    long expectedMatchingRowCount = Math.min(estimateMatchingRowCount(expression), planFactory.tableMetrics.rows);
-                    builder.add(planFactory.indexScan(expression, expectedMatchingRowCount));
-                }
+                    builder.add(buildIndexScanPlan(expression));
             }
         }
     }
@@ -759,14 +802,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(Expression predicate, int softLimit)
     {
-        // Only the disk format limits the features of the index, but we also fail for in memory indexes because they
-        // will fail when flushed.
-        if (orderer.isBM25() && !orderer.context.version().onOrAfter(Version.BM25_EARLIEST))
-        {
-            throw new FeatureNeedsIndexRebuildException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
-                                                                      orderer.context.getIndexName()));
-        }
-
         MemtableSearcher memtableSearcher = index -> index.orderBy(queryContext, orderer, predicate, mergeRange, softLimit);
         SSTableSearcher ssTableSearcher = (index, totalRows) -> index.orderBy(orderer, predicate, mergeRange, queryContext, softLimit, totalRows);
         return searchTopKRows(memtableSearcher, ssTableSearcher);
@@ -913,12 +948,47 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return searchTopKRows(memtableSearcher, ssTableSearcher);
     }
 
+    private QueryView getOrderingQueryView()
+    {
+        try
+        {
+            return getQueryView(orderer.context);
+        }
+        catch (QueryView.Builder.MissingIndexException e)
+        {
+            if (orderer.context.isDropped())
+                throw invalidRequest(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
+            else
+                throw new IllegalStateException("Index not found but hasn't been dropped", e);
+        }
+    }
+
+    private void validateBM25Support(QueryView view)
+    {
+        for (MemtableIndex index : view.memtableIndexes)
+        {
+            if (!index.version().onOrAfter(Version.BM25_EARLIEST))
+                throw bm25NeedsIndexRebuild();
+        }
+        for (SSTableIndex index : view.sstableIndexes)
+        {
+            if (!index.getVersion().onOrAfter(Version.BM25_EARLIEST))
+                throw bm25NeedsIndexRebuild();
+        }
+    }
+
+    private FeatureNeedsIndexRebuildException bm25NeedsIndexRebuild()
+    {
+        return new FeatureNeedsIndexRebuildException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
+                                                                   orderer.context.getIndexName()));
+    }
+
     private CloseableIterator<PrimaryKeyWithSortKey> searchTopKRows(MemtableSearcher memtableSearcher, SSTableSearcher ssTableSearcher)
     {
         List<CloseableIterator<PrimaryKeyWithSortKey>> memtableResults = new ArrayList<>();
         try
         {
-            QueryView view = getQueryView(orderer.context);
+            QueryView view = getOrderingQueryView();
             if (orderer.isBM25())
             {
                 // Pre-calculate term expressions
@@ -962,13 +1032,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             List<CloseableIterator<PrimaryKeyWithSortKey>> sstableScoredPrimaryKeyIterators = searchSSTables(view, ssTableSearcher);
             sstableScoredPrimaryKeyIterators.addAll(memtableResults);
             return MergeIterator.getNonReducingCloseable(sstableScoredPrimaryKeyIterators, orderer.getComparator());
-        }
-        catch (QueryView.Builder.MissingIndexException e)
-        {
-            if (orderer.context.isDropped())
-                throw invalidRequest(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
-            else
-                throw new IllegalStateException("Index not found but hasn't been dropped", e);
         }
         catch (Throwable t)
         {
@@ -1061,7 +1124,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         ClusteringIndexFilter clusteringIndexFilter = command.clusteringIndexFilter(key.partitionKey());
 
-        if (!indexFeatureSet.isRowAware() || !key.hasClustering())
+        if (!key.hasClustering())
             return clusteringIndexFilter;
         else
             return new ClusteringIndexNamesFilter(FBUtilities.singleton(key.clustering(), cfs.metadata().comparator),
@@ -1183,29 +1246,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 if (RangeUtil.intersects(sstable, range.keyRange()))
                     rows += sstable.getTotalRows();
 
-        return rows;
-    }
-
-    /**
-     * Estimates the number of rows in all memtables and sstables that fall into any of the given ranges.
-     * <p>
-     * It does no I/O, it only uses ring arithmetic: rows are assumed to be uniformly distributed over the tokens
-     * between the min and the max partition key of each memtable and sstable. Therefore, for each
-     * range only the fraction of rows corresponding to the fraction of the token span covered by the range is counted.
-     * A range is assumed to match at least one partition in each memtable and each intersecting sstable.
-     */
-    private long estimateTotalRows(List<DataRange> ranges)
-    {
-        long rows = 0;
-        for (DataRange range : ranges)
-        {
-            for (Memtable memtable : cfs.getAllMemtables())
-                rows += RangeUtil.estimateRowsInRange(memtable, range.keyRange());
-
-            for (SSTableReader sstable : cfs.getLiveSSTables())
-                if (RangeUtil.intersects(sstable, range.keyRange()))
-                    rows += RangeUtil.estimateRowsInRange(sstable, range.keyRange());
-        }
         return rows;
     }
 

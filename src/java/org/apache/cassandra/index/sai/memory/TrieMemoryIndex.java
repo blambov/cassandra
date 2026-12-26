@@ -115,6 +115,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private ByteBuffer minTerm;
     private ByteBuffer maxTerm;
     private final Version version;
+    private final PrimaryKey.Factory keyFactory;
 
     private static final FastThreadLocal<Integer> lastQueueSize = new FastThreadLocal<Integer>()
     {
@@ -127,19 +128,24 @@ public class TrieMemoryIndex extends MemoryIndex
     @VisibleForTesting
     public TrieMemoryIndex(IndexContext indexContext)
     {
-        this(indexContext, null, AbstractBounds.unbounded(indexContext.getPartitioner()));
+        this(indexContext, null, AbstractBounds.unbounded(indexContext.getPartitioner()), indexContext.version(), indexContext.keyFactory());
     }
 
-    public TrieMemoryIndex(IndexContext indexContext, Memtable memtable, AbstractBounds<PartitionPosition> keyBounds)
+    /**
+     * @param keyFactory the primary key factory of {@code version}, which the caller shares
+     */
+    TrieMemoryIndex(IndexContext indexContext, Memtable memtable, AbstractBounds<PartitionPosition> keyBounds,
+                    Version version, PrimaryKey.Factory keyFactory)
     {
         super(indexContext);
-        this.version = indexContext.version();
+        this.version = version;
+        this.keyFactory = keyFactory;
         this.keyBounds = keyBounds;
         this.primaryKeysHeapAllocations = new LongAdder();
         this.primaryKeysAccumulator = new PrimaryKeysAccumulator(primaryKeysHeapAllocations);
         this.primaryKeysRemover = new PrimaryKeysRemover(primaryKeysHeapAllocations);
         this.analyzerTransformsValue = indexContext.getAnalyzerFactory().create().transformValue();
-        this.data = InMemoryTrie.longLivedOrdered(TypeUtil.byteComparableVersionForTermsData(indexContext.version()), TrieMemtable.BUFFER_TYPE, indexContext.columnFamilyStore().readOrdering());
+        this.data = InMemoryTrie.longLivedOrdered(TypeUtil.byteComparableVersionForTermsData(version), TrieMemtable.BUFFER_TYPE, indexContext.columnFamilyStore().readOrdering());
         this.memtable = memtable;
     }
 
@@ -171,7 +177,7 @@ public class TrieMemoryIndex extends MemoryIndex
                                  LongConsumer onHeapAllocationsTracker,
                                  LongConsumer offHeapAllocationsTracker)
     {
-        final PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
+        final PrimaryKey primaryKey = keyFactory.create(key, clustering);
         applyTransformer(primaryKey, value, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator);
     }
 
@@ -182,7 +188,7 @@ public class TrieMemoryIndex extends MemoryIndex
                                     LongConsumer onHeapAllocationsTracker,
                                     LongConsumer offHeapAllocationsTracker)
     {
-        final PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
+        final PrimaryKey primaryKey = keyFactory.create(key, clustering);
         try
         {
             if (analyzerTransformsValue)
@@ -216,7 +222,7 @@ public class TrieMemoryIndex extends MemoryIndex
                                     LongConsumer onHeapAllocationsTracker,
                                     LongConsumer offHeapAllocationsTracker)
     {
-        final PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
+        final PrimaryKey primaryKey = keyFactory.create(key, clustering);
         try
         {
             // Because an update can add and remove the same term, we collect the set of the seen PrimaryKeys
@@ -681,6 +687,8 @@ public class TrieMemoryIndex extends MemoryIndex
         private SortedSet<PrimaryKey> primaryKeySet;
         private Iterator<PrimaryKey> iterator;
         private PrimaryKey lastComputedKey;
+        // the target of the last skip, which is the lower bound of primaryKeySet
+        private PrimaryKey skippedTo;
 
         public SortedSetKeyRangeIterator(SortedSet<PrimaryKey> source)
         {
@@ -708,7 +716,8 @@ public class TrieMemoryIndex extends MemoryIndex
         @Override
         protected void performSkipTo(PrimaryKey nextKey)
         {
-            // Avoid going backwards
+            // Avoid going backwards: a static key equals the rows of its partition, so skipping to it after reading one
+            // of them is ignored.
             if (lastComputedKey != null && nextKey.compareTo(lastComputedKey) <= 0)
                 return;
 
@@ -718,6 +727,13 @@ public class TrieMemoryIndex extends MemoryIndex
             if (!primaryKeySet.isEmpty() && primaryKeySet.first().isStaticRow() && !nextKey.isStaticRow())
                 nextKey = nextKey.forStaticRow();
 
+            // A skip can follow another one with no key computed in between: an intersection with an index on a static
+            // column skips to the static key of a partition after skipping to one of its rows. tailSet would throw below
+            // the previous target, and return the keys before it for a less specific equal target, such as its token.
+            if (skippedTo != null && !isPastSkipTarget(nextKey, skippedTo))
+                return;
+
+            skippedTo = nextKey;
             primaryKeySet = primaryKeySet.tailSet(nextKey);
             iterator = null;
         }
@@ -769,7 +785,7 @@ public class TrieMemoryIndex extends MemoryIndex
             throw new IllegalStateException("Automaton matching is only supported on non-composite literal indexes");
 
         var capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
-        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, indexContext.keyFactory(), capacity);
+        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, keyFactory, capacity);
         lastQueueSize.set(mergingIteratorBuilder.size());
 
         acceptedEntries(subtrie.entrySet().iterator(), automaton).forEachRemaining(entry -> mergingIteratorBuilder.add(entry.getValue()));
@@ -782,7 +798,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private KeyRangeIterator iterateSubtrie(Trie<PrimaryKeys> subtrie, Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
         var capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
-        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, indexContext.keyFactory(), capacity);
+        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, keyFactory, capacity);
         lastQueueSize.set(mergingIteratorBuilder.size());
 
         if (!version.onOrAfter(Version.DB) && TypeUtil.isComposite(expression.validator))
@@ -941,8 +957,8 @@ public class TrieMemoryIndex extends MemoryIndex
         AbstractType<?> termType = indexContext.getValidator();
         ByteComparable minTermComparable = version.onDiskFormat().encodeForTrie(minTerm, termType);
         ByteComparable maxTermComparable = version.onDiskFormat().encodeForTrie(maxTerm, termType);
-        // The min/max terms are tracked with the comparator of the column type, which for a reversed (DESC
-        // clustering) column is the reverse of the byte order of the trie and of the query bounds: order them.
+        // The min/max terms are tracked with TypeUtil#compare, which for most types of a reversed (DESC clustering)
+        // column is the reverse of the byte order of the trie and of the query bounds: order them.
         BigDecimal minTermValue = toBigDecimal(minTermComparable);
         BigDecimal maxTermValue = toBigDecimal(maxTermComparable);
         BigDecimal indexLowerBound = minTermValue.min(maxTermValue);

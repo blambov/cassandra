@@ -39,6 +39,13 @@ public interface IFilter extends SharedCloseable
 
     void add(FilterKey key);
 
+    /**
+     * Called when there are no more keys to add, to let the filter release what is only needed for adding them.
+     */
+    default void complete()
+    {
+    }
+
     boolean isPresent(FilterKey key);
 
     void clear();

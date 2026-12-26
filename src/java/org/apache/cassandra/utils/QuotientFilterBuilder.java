@@ -1,0 +1,544 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.utils;
+
+import java.io.IOException;
+import java.util.Arrays;
+
+import com.google.common.annotations.VisibleForTesting;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import org.apache.cassandra.exceptions.BloomFilterTooLargeException;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.util.DataOutputStreamPlus;
+import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.Memory;
+import org.apache.cassandra.utils.QuotientFilter.Lane;
+import org.apache.cassandra.utils.QuotientFilter.LaneList;
+import org.apache.cassandra.utils.concurrent.Ref;
+import org.apache.cassandra.utils.concurrent.WrappedSharedCloseable;
+import org.apache.cassandra.utils.obs.MemoryLimiter;
+
+/**
+ * Creates a {@link QuotientFilter} from the keys of an sstable, given in their order, or by merging the filters of the
+ * sstables that the keys come from. In the latter case the given keys only determine the range to merge. It is enough to
+ * give the first and the last one, before the filter is used.
+ * <p>
+ * Shared copies are filters of the keys given so far, which are not affected by later ones. Only the first call of
+ * {@link #serialize} on this object writes the extension that makes the result mergeable. It then frees the extension,
+ * which can be larger than the filter.
+ * <p>
+ * Not thread-safe. The shared copies are.
+ */
+public class QuotientFilterBuilder implements IFilter
+{
+    private static final Logger logger = LoggerFactory.getLogger(QuotientFilterBuilder.class);
+
+    /** The ratio of taken slots for which lanes are sized. */
+    private static final double TARGET_LOAD = 0.9;
+    private static final int MAX_REMAINDER_BITS = 24;
+
+    private final double fpChance;
+    private final MemoryLimiter memoryLimiter;
+    private final boolean failOnExceedingLimit;
+    /** Closed and null after completion. */
+    private QuotientFilterMerger merger;
+    private final boolean merging;
+
+    /** The completed lanes, shared with the filters returned by {@link #sharedCopy}. */
+    private final LaneList lanes;
+    private final SharedLanes sharedLanes;
+    /** The extensions of the completed lanes. Null if there was no memory for them. */
+    private Memory[] extensions = new Memory[1];
+    private long extensionBytes;
+
+    /** The truncated tokens that are not in a completed lane yet, without duplicates. */
+    private long[] buffer = new long[64];
+    private int buffered;
+
+    private boolean hasTokens;
+    private long lastToken;
+    /** The last key that was given, which is ahead of {@link #lastToken} if there is something to merge. */
+    private boolean hasKeys;
+    private long firstKeyToken;
+    private long lastKeyToken;
+
+    /** Set if the filter could not be created. It then has all keys. */
+    private boolean failed;
+    private boolean completed;
+
+    // work space of encode
+    private int[] quotients = new int[0];
+    private int[] remainders = new int[0];
+
+    /**
+     * @param merger what the filter is to be made of, owned by this object, or null if it is to be made of the given keys
+     */
+    QuotientFilterBuilder(double fpChance, MemoryLimiter memoryLimiter, boolean failOnExceedingLimit, QuotientFilterMerger merger)
+    {
+        assert fpChance > 0 && fpChance < 1 : "Invalid probability";
+        this.fpChance = fpChance;
+        this.memoryLimiter = memoryLimiter;
+        this.failOnExceedingLimit = failOnExceedingLimit;
+        this.merger = merger;
+        this.merging = merger != null;
+        this.lanes = new LaneList(memoryLimiter, failOnExceedingLimit);
+        this.sharedLanes = new SharedLanes(lanes);
+    }
+
+    /**
+     * @return the approximate size of a filter for the given number of keys
+     */
+    static long offHeapSize(long numElements, double fpChance)
+    {
+        long fullLanes = numElements / QuotientFilter.LANE_TOKENS;
+        int rest = (int) (numElements % QuotientFilter.LANE_TOKENS);
+        return fullLanes * new Dimensions(QuotientFilter.LANE_TOKENS, fpChance).byteSize()
+               + (rest > 0 ? new Dimensions(rest, fpChance).byteSize() : 0);
+    }
+
+    @VisibleForTesting
+    boolean isMerging()
+    {
+        return merging;
+    }
+
+    @Override
+    public void add(FilterKey key)
+    {
+        add(QuotientFilter.token(key));
+    }
+
+    void add(long token)
+    {
+        if (completed)
+            throw new IllegalStateException("The filter is already completed");
+        if (hasKeys && token < lastKeyToken)
+            throw new IllegalArgumentException("Token " + token + " added to a quotient filter after " + lastKeyToken);
+
+        if (!merging)
+            append(QuotientFilter.truncate(token));
+        else if (!hasKeys)
+            firstKeyToken = token;
+
+        hasKeys = true;
+        lastKeyToken = token;
+    }
+
+    /** Merges the tokens up to the last key. */
+    private void merge()
+    {
+        if (merger == null || !hasKeys || failed)
+            return;
+
+        try
+        {
+            if (!hasTokens)
+                merger.seek(QuotientFilter.truncate(firstKeyToken));
+            while (merger.hasNext() && merger.peek() <= lastKeyToken)
+                append(merger.next());
+        }
+        catch (CorruptSSTableException e)
+        {
+            // Compaction does not depend on the filter, and the damaged file goes away with it. The filter of the new
+            // sstable is rebuilt when it is loaded the next time.
+            logger.error("Cannot merge quotient filters - continuing without a filter but this will have severe " +
+                         "performance implications until the new sstable is reloaded", e);
+            abandon();
+        }
+    }
+
+    private void append(long truncated)
+    {
+        if (failed || hasTokens && truncated == lastToken)
+            return;
+
+        if (buffered == QuotientFilter.LANE_TOKENS)
+        {
+            completeLanes(0, buffered);
+            buffered = 0;
+            if (failed)
+                return;
+        }
+        if (buffered == buffer.length)
+            buffer = Arrays.copyOf(buffer, buffered * 4);
+        buffer[buffered++] = truncated;
+        lastToken = truncated;
+        hasTokens = true;
+    }
+
+    private void completeLanes(int from, int to)
+    {
+        try
+        {
+            encode(from, to, lanes, true);
+            if (lanes.bytes() / Long.BYTES > Integer.MAX_VALUE)
+                throw new BloomFilterTooLargeException(lanes.bytes());
+        }
+        catch (MemoryLimiter.ReachedMemoryLimitException | OutOfMemoryError e)
+        {
+            fail(e);
+        }
+    }
+
+    private void fail(Throwable e)
+    {
+        logger.error("Failed to create quotient filter with more than {} elements: ({}) - " +
+                     "continuing but this will have severe performance implications. Consider increasing FP chance " +
+                     "(bloom_filter_fp_chance) or increasing system ram space or " +
+                     "lowering number of sstables through compaction", QuotientFilter.tokenCount(lanes.lanes, lanes.count), e.getMessage());
+        FilterFactory.metrics.incrementOOMError();
+        abandon();
+    }
+
+    private void abandon()
+    {
+        failed = true;
+        buffered = 0;
+        releaseExtensions();
+    }
+
+    private void releaseExtensions()
+    {
+        if (extensions == null)
+            return;
+        for (Memory extension : extensions)
+            if (extension != null)
+                extension.free();
+        memoryLimiter.decrement(extensionBytes);
+        extensionBytes = 0;
+        extensions = null;
+    }
+
+    /** The size of a lane without the space for runs that are pushed beyond the last slot. */
+    private static class Dimensions
+    {
+        final int slots;
+        final int remainderBits;
+
+        /**
+         * Finds the smallest lane with the given false positive rate, which is the number of tokens divided by the number of
+         * cells.
+         */
+        Dimensions(int count, double fpChance)
+        {
+            double cells = count / fpChance;
+            int minSlots = roundUpToBlock(count / TARGET_LOAD);
+            int bits = 1;
+            while (bits < MAX_REMAINDER_BITS && Math.scalb((double) minSlots, bits) < cells)
+                ++bits;
+
+            // More slots with shorter remainders can take less space than slots at the target load.
+            int moreSlots = roundUpToBlock(Math.scalb(cells, 1 - bits));
+            boolean shorter = bits > 1 && byteSize(moreSlots, bits - 1) < byteSize(minSlots, bits);
+            this.slots = shorter ? moreSlots : minSlots;
+            this.remainderBits = shorter ? bits - 1 : bits;
+        }
+
+        private static int roundUpToBlock(double slots)
+        {
+            return Math.max(1, (int) Math.ceil(slots / Lane.BLOCK_SLOTS)) * Lane.BLOCK_SLOTS;
+        }
+
+        private static long byteSize(int slots, int remainderBits)
+        {
+            return Lane.byteSize(slots / Lane.BLOCK_SLOTS, remainderBits);
+        }
+
+        long byteSize()
+        {
+            return byteSize(slots, remainderBits);
+        }
+    }
+
+    /**
+     * Adds a lane with the buffered tokens in the given range to a list. This can take more than one lane if the tokens are
+     * distributed too unevenly, for example because the node does not have some part of the range.
+     */
+    private void encode(int from, int to, LaneList target, boolean withExtension) throws MemoryLimiter.ReachedMemoryLimitException
+    {
+        int count = to - from;
+        long first = buffer[from];
+        long last = buffer[to - 1];
+        long units = ((last - first) >>> QuotientFilter.UNIT_SHIFT) + 1;
+
+        Dimensions dimensions = new Dimensions(count, fpChance);
+        long slotWidth = divideUp(units, dimensions.slots);
+        // The remainders of a small range can need fewer bits.
+        int remainderBits = Math.min(dimensions.remainderBits, Math.max(1, Long.SIZE - Long.numberOfLeadingZeros(slotWidth - 1)));
+        long cellWidth = divideUp(slotWidth, 1L << remainderBits);
+
+        if (quotients.length < count)
+        {
+            quotients = new int[count];
+            remainders = new int[count];
+        }
+        int slot = -1;
+        for (int i = 0; i < count; ++i)
+        {
+            long position = (buffer[from + i] - first) >>> QuotientFilter.UNIT_SHIFT;
+            int quotient = (int) (position / slotWidth);
+            quotients[i] = quotient;
+            remainders[i] = (int) ((position - quotient * slotWidth) / cellWidth);
+            slot = Math.max(slot + 1, quotient);
+            // the offset of the block after the one of the quotient
+            if (slot - (quotient | (Lane.BLOCK_SLOTS - 1)) > Lane.MAX_OFFSET)
+            {
+                int middle = from + count / 2;
+                encode(from, middle, target, withExtension);
+                encode(middle, to, target, withExtension);
+                return;
+            }
+        }
+
+        int blocks = slot / Lane.BLOCK_SLOTS + 1;
+        Memory memory = allocateLane(target, Lane.byteSize(blocks, remainderBits));
+        memory.setMemory(0, memory.size(), (byte) 0);
+        Lane lane = new Lane(memory, first, last, slotWidth, cellWidth, count, quotients[count - 1] + 1, blocks, remainderBits);
+        slot = -1;
+        for (int i = 0; i < count; ++i)
+        {
+            int quotient = quotients[i];
+            slot = Math.max(slot + 1, quotient);
+            lane.setRemainder(slot, remainders[i]);
+            if (i == 0 || quotients[i - 1] != quotient)
+                lane.setOccupied(quotient);
+            if (i == count - 1 || quotients[i + 1] != quotient)
+                lane.setRunEnd(slot);
+            for (int block = quotient / Lane.BLOCK_SLOTS + 1; block <= slot / Lane.BLOCK_SLOTS; ++block)
+                lane.setOffset(block, slot + 1 - block * Lane.BLOCK_SLOTS);
+        }
+
+        if (withExtension)
+            addExtension(lane, from, target.count);
+        target.add(lane);
+    }
+
+    private Memory allocateLane(LaneList target, long size) throws MemoryLimiter.ReachedMemoryLimitException
+    {
+        try
+        {
+            return target.allocate(size);
+        }
+        catch (MemoryLimiter.ReachedMemoryLimitException | OutOfMemoryError e)
+        {
+            if (extensions == null)
+                throw e;
+            // The filter is more important than being able to merge it.
+            abandonExtensions(e);
+            return target.allocate(size);
+        }
+    }
+
+    private void abandonExtensions(Throwable e)
+    {
+        logger.warn("No memory to make a quotient filter mergeable: {}", e.getMessage());
+        releaseExtensions();
+    }
+
+    private void addExtension(Lane lane, int from, int index)
+    {
+        if (extensions == null)
+            return;
+
+        long size = lane.extensionByteSize();
+        if (index == extensions.length)
+            extensions = Arrays.copyOf(extensions, index * 2);
+        if (size == 0)
+            return;
+
+        Memory extension;
+        try
+        {
+            extension = QuotientFilter.allocate(size, memoryLimiter, failOnExceedingLimit);
+        }
+        catch (MemoryLimiter.ReachedMemoryLimitException | OutOfMemoryError e)
+        {
+            abandonExtensions(e);
+            return;
+        }
+        extensions[index] = extension;
+        extensionBytes += size;
+        extension.setMemory(0, size, (byte) 0);
+        int bits = lane.extensionBits();
+        for (int i = 0; i < lane.count; ++i)
+        {
+            long position = (buffer[from + i] - lane.first) >>> QuotientFilter.UNIT_SHIFT;
+            Lane.setExtension(extension, bits, i, position - quotients[i] * lane.slotWidth - remainders[i] * lane.cellWidth);
+        }
+    }
+
+    private static long divideUp(long value, long divisor)
+    {
+        return (value + divisor - 1) / divisor;
+    }
+
+    /**
+     * Merges what remains, and releases everything that is only needed for adding keys, which is not possible any more.
+     */
+    @Override
+    public void complete()
+    {
+        if (completed)
+            return;
+
+        merge();
+        if (buffered > 0)
+            completeLanes(0, buffered);
+        completed = true;
+        buffered = 0;
+        buffer = new long[0];
+        quotients = remainders = new int[0];
+        FileUtils.closeQuietly(merger);
+        merger = null;
+    }
+
+    @Override
+    public boolean isPresent(FilterKey key)
+    {
+        merge();
+        if (failed)
+            return true;
+
+        long token = QuotientFilter.truncate(QuotientFilter.token(key));
+        if (Arrays.binarySearch(buffer, 0, buffered, token) >= 0)
+            return true;
+        for (int i = 0; i < lanes.count; ++i)
+            if (token >= lanes.lanes[i].first && lanes.lanes[i].contains(token))
+                return true;
+        return false;
+    }
+
+    /**
+     * @return a filter with the keys added so far
+     */
+    @Override
+    public IFilter sharedCopy()
+    {
+        merge();
+        if (failed)
+            return FilterFactory.AlwaysPresent;
+
+        LaneList tail = new LaneList(memoryLimiter, failOnExceedingLimit);
+        try
+        {
+            if (buffered > 0)
+                encode(0, buffered, tail, false);
+        }
+        catch (MemoryLimiter.ReachedMemoryLimitException | OutOfMemoryError e)
+        {
+            tail.close();
+            logger.error("Failed to create quotient filter: {}", e.getMessage());
+            FilterFactory.metrics.incrementOOMError();
+            return FilterFactory.AlwaysPresent;
+        }
+        Lane[] all = Arrays.copyOf(lanes.lanes, lanes.count + tail.count);
+        System.arraycopy(tail.lanes, 0, all, lanes.count, tail.count);
+        return new QuotientFilter(all, sharedLanes.sharedCopy(), tail);
+    }
+
+    @Override
+    public long serializedSize(boolean oldSerializationFormat)
+    {
+        complete();
+        return failed ? 0 : QuotientFilter.serializedSize(lanes.lanes, lanes.count, extensions);
+    }
+
+    @Override
+    public void serialize(DataOutputStreamPlus out, boolean oldSerializationFormat) throws IOException
+    {
+        complete();
+        if (failed)
+            throw new IllegalStateException("Not enough memory to create the filter");
+        QuotientFilter.serialize(out, lanes.lanes, lanes.count, extensions);
+        releaseExtensions();
+    }
+
+    @Override
+    public boolean isInformative()
+    {
+        return !failed;
+    }
+
+    @Override
+    public boolean isSerializable()
+    {
+        complete();
+        return !failed;
+    }
+
+    /**
+     * The size of the completed lanes, without the extensions, which are not used by readers.
+     */
+    @Override
+    public long offHeapSize()
+    {
+        return lanes.bytes();
+    }
+
+    @Override
+    public void clear()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void close()
+    {
+        Throwables.maybeFail(close(null));
+    }
+
+    @Override
+    public Throwable close(Throwable accumulate)
+    {
+        releaseExtensions();
+        return Throwables.close(accumulate, FBUtilities.immutableListWithFilteredNulls(sharedLanes, merger));
+    }
+
+    @Override
+    public void addTo(Ref.IdentityCollection identities)
+    {
+        sharedLanes.addTo(identities);
+    }
+
+    @Override
+    public String toString()
+    {
+        return String.format("QuotientFilterBuilder[lanes=%d;buffered=%d%s]", lanes.count, buffered, failed ? ";failed" : "");
+    }
+
+    /** Frees the completed lanes when neither the builder nor any filter uses them. */
+    private static class SharedLanes extends WrappedSharedCloseable
+    {
+        SharedLanes(LaneList lanes)
+        {
+            super(lanes);
+        }
+
+        private SharedLanes(SharedLanes copy)
+        {
+            super(copy);
+        }
+
+        @Override
+        public SharedLanes sharedCopy()
+        {
+            return new SharedLanes(this);
+        }
+    }
+}

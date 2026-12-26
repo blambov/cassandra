@@ -38,6 +38,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ClusteringComparator;
@@ -47,6 +48,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.InetAddressType;
@@ -81,6 +83,7 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.serializers.ListSerializer;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -122,6 +125,10 @@ public class IndexContext
     public static final String MULTIPLE_HINTS_WITH_ORDER_BY_ERROR_MESSAGE =
     "Index hints including a SAI index used for ORDER BY cannot include any other index";
 
+    public static final String UNINDEXED_EMPTY_VALUE_ERROR_MESSAGE =
+    "Index %s doesn't index empty values, so it can't find the rows where %s is or holds an empty value: once " +
+    "all nodes are upgraded, add ALLOW FILTERING WITH excluded_indexes = {%s} to filter the rows without it";
+
     public static final String ENABLE_SEGMENT_COMPACTION_OPTION_NAME = "enable_segment_compaction";
 
     private final AbstractType<?> partitionKeyType;
@@ -150,9 +157,6 @@ public class IndexContext
     private final boolean hasEuclideanSimilarityFunc;
     private final AbstractAnalyzer.AnalyzerFactory analyzerFactory;
     private final AbstractAnalyzer.AnalyzerFactory queryAnalyzerFactory;
-    private final PrimaryKey.Factory primaryKeyFactory;
-
-    private final Version version;
     private final int maxTermSize;
 
     private volatile boolean dropped = false;
@@ -178,8 +182,6 @@ public class IndexContext
         this.viewManager = new IndexViewManager(this);
         this.validator = TypeUtil.cellValueType(column, indexType);
         this.cfs = cfs;
-        this.version = Version.current(keyspace);
-        this.primaryKeyFactory = version.onDiskFormat().newPrimaryKeyFactory(clusteringComparator);
 
         String columnName = column.name.toString();
 
@@ -225,9 +227,14 @@ public class IndexContext
         logger.debug(logMessage("Initialized index context with index writer config: {}"), indexWriterConfig);
     }
 
+    /**
+     * @return the version of the table of this index (see {@link StorageAttachedIndexGroup#currentVersion}), or that
+     * of the keyspace for a context that isn't for an index of a table with SAI indexes
+     */
     public Version version()
     {
-        return version;
+        StorageAttachedIndexGroup group = config == null ? null : StorageAttachedIndexGroup.getIndexGroup(cfs);
+        return group == null ? Version.current(keyspace) : group.version();
     }
 
     public AbstractType<?> keyValidator()
@@ -237,7 +244,7 @@ public class IndexContext
 
     public PrimaryKey.Factory keyFactory()
     {
-        return primaryKeyFactory;
+        return version().onDiskFormat().newPrimaryKeyFactory(clusteringComparator);
     }
 
     public ClusteringComparator comparator()
@@ -279,9 +286,18 @@ public class IndexContext
         return cfs.getPartitioner();
     }
 
+    /**
+     * @return the memtable index of the provided memtable, created with the version of the memtable. Only a memtable
+     * from before the index was added can have a version that can't write it; its index is created with the latest
+     * version, and the initial build of the index flushes that memtable from its rows.
+     */
     public MemtableIndex initializeMemtableIndex(Memtable memtable)
     {
-        return liveMemtables.computeIfAbsent(memtable, mt -> MemtableIndex.createIndex(this, mt));
+        return liveMemtables.computeIfAbsent(memtable, mt -> {
+            StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+            Version version = group == null ? Version.current(keyspace) : group.memtableVersion(mt);
+            return MemtableIndex.createIndex(this, mt, version.canWrite(this) ? version : Version.LATEST);
+        });
     }
 
     public void index(DecoratedKey key, Row row, Memtable mt, OpOrder.Group opGroup)
@@ -416,16 +432,16 @@ public class IndexContext
 
     public void update(DecoratedKey key, Row oldRow, Row newRow, Memtable memtable, OpOrder.Group opGroup)
     {
-        if (version.equals(Version.AA))
+        MemtableIndex target = liveMemtables.get(memtable);
+        if (target == null)
+            return;
+
+        if (target.version().equals(Version.AA))
         {
             // AA cannot handle updates because it indexes partition keys instead of fully qualified primary keys.
             index(key, newRow, memtable, opGroup);
             return;
         }
-
-        MemtableIndex target = liveMemtables.get(memtable);
-        if (target == null)
-            return;
 
         // Use 0 for nowInSecs to get the value(s) from the oldRow regardless of its liveness status. To get to this point,
         // C* has already determined this is the current represntation of the oldRow in the memtable, and that means
@@ -471,8 +487,13 @@ public class IndexContext
     // 2. or includes everything minus the keys matching the expression
     // if the column type values cannot be truncated, i.e., matching the keys is always precise.
     // (not matching precisely will lead to false negatives)
+    // 3. or includes everything if the expression's value is an empty value that the index doesn't store, which
+    // matches no indexed value (see Expression#hasUnindexedEmptyValue).
     //
     // keys k such that row(k) not contains v = (all keys) \ (keys k such that row(k) contains v)
+    //
+    // For an index on a static column, all keys are the keys of the static rows of all partitions, which match the
+    // whole partitions, including those with only a static row and those without one.
     //
     // Note that rows in other indexes are not matched, so this can return false positives,
     // but they are not a problem as post-filtering would get rid of them.
@@ -481,7 +502,9 @@ public class IndexContext
     private KeyRangeIterator getNonEqIterator(QueryContext context, Collection<MemtableIndex> memtables, Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
         KeyRangeIterator allKeys = scanMemtable(keyRange, memtables);
-        if (TypeUtil.supportsRounding(expression.validator) || !version.onDiskFormat().indexFeatureSet().isRowAware())
+        if (TypeUtil.supportsRounding(expression.validator)
+            || hasPartitionAwareIndex(memtables)
+            || expression.hasUnindexedEmptyValue())
         {
             return allKeys;
         }
@@ -491,6 +514,16 @@ public class IndexContext
             KeyRangeIterator matchedKeys = searchMemtable(context, memtables, negExpression, keyRange);
             return KeyRangeAntiJoinIterator.create(allKeys, matchedKeys);
         }
+    }
+
+    private static boolean hasPartitionAwareIndex(Collection<MemtableIndex> memtables)
+    {
+        for (MemtableIndex memtable : memtables)
+        {
+            if (!memtable.version().onDiskFormat().indexFeatureSet().isRowAware())
+                return true;
+        }
+        return false;
     }
 
     public KeyRangeIterator searchMemtable(QueryContext context, Collection<MemtableIndex> memtables, Expression expression, AbstractBounds<PartitionPosition> keyRange)
@@ -535,7 +568,7 @@ public class IndexContext
             for (MemtableIndex memtableIndex : memtables)
             {
                 Memtable memtable = memtableIndex.getMemtable();
-                KeyRangeIterator memtableIterator = new MemtableKeyRangeIterator(memtable, primaryKeyFactory, keyRange);
+                KeyRangeIterator memtableIterator = new MemtableKeyRangeIterator(memtable, memtableIndex.keyFactory(), keyRange, getDefinition().isStatic());
                 builder.add(memtableIterator);
             }
 
@@ -664,7 +697,7 @@ public class IndexContext
      */
     public int openPerIndexFiles()
     {
-        return viewManager.getView().size() * version.onDiskFormat().openFilesPerIndex(this);
+        return viewManager.getView().size() * version().onDiskFormat().openFilesPerIndex(this);
     }
 
     public void prepareSSTablesForRebuild(Collection<SSTableReader> sstablesToRebuild)
@@ -727,9 +760,9 @@ public class IndexContext
      * Whether this index supports the {@code LIKE} operators: prefix ({@code 'abc%'}), suffix ({@code '%abc'}),
      * contains ({@code '%abc%'}) and generic patterns with the {@code %} and {@code _} wildcards.
      * <p>
-     * These are supported on the indexes of plain {@code text}/{@code ascii} columns whose terms are the values
-     * (see {@link #hasValuesAsTerms()}): the prefixes map to contiguous scans of the terms dictionary and the other
-     * patterns to automaton intersections with it.
+     * These are supported on the indexes of plain {@code text}/{@code ascii} columns without an analyzer, whose terms
+     * are the values (see {@link #hasValuesAsTerms()}): the prefixes map to contiguous scans of the terms dictionary
+     * and the other patterns to automaton intersections with it.
      * <p>
      * Collections are not supported, frozen (the term is the whole serialized collection) or not: {@code LIKE}
      * is a restriction on the value of a column, and CQL defines no element-wise semantics for it, as it does for
@@ -950,6 +983,55 @@ public class IndexContext
         }
     }
 
+    /**
+     * Refuses an equality, IN, {@code <=}, CONTAINS or CONTAINS KEY on an empty value that the index doesn't index (see
+     * {@link Expression#hasUnindexedEmptyValue()}): the index would find none of the rows holding it, which filtering
+     * returns.
+     */
+    public void validateEmptyValues(RowFilter.FilterElement element)
+    {
+        if (!TypeUtil.skipsEmptyValue(getValidator()))
+            return;
+
+        for (RowFilter.Expression expression : element.expressions())
+        {
+            if (!expression.isUserDefined()
+                && expression.column().equals(column)
+                && supports(expression.operator())
+                && hasEmptyValue(expression))
+                throw new InvalidRequestException(String.format(UNINDEXED_EMPTY_VALUE_ERROR_MESSAGE, getIndexName(), column.name, ColumnIdentifier.maybeQuote(getIndexName())));
+        }
+        for (RowFilter.FilterElement child : element.children())
+            validateEmptyValues(child);
+    }
+
+    private static boolean hasEmptyValue(RowFilter.Expression expression)
+    {
+        ByteBuffer value = expression.getIndexValue();
+        switch (expression.operator())
+        {
+            case EQ:
+            case LTE:
+            case CONTAINS:
+            case CONTAINS_KEY:
+                return !value.hasRemaining();
+            case IN:
+                // as in Operation#buildExpression
+                int size = ListSerializer.readCollectionSize(value, ByteBufferAccessor.instance);
+                int offset = ListSerializer.sizeOfCollectionSize();
+                for (int i = 0; i < size; i++)
+                {
+                    ByteBuffer element = ListSerializer.readValue(value, ByteBufferAccessor.instance, offset);
+                    if (element != null && !element.hasRemaining())
+                        return true;
+                    offset += ListSerializer.sizeOfValue(element, ByteBufferAccessor.instance);
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
     public boolean equals(Object obj)
     {
         if (obj == this)
@@ -1088,7 +1170,8 @@ public class IndexContext
 
     public IndexFeatureSet indexFeatureSet()
     {
-        IndexFeatureSet.Accumulator accumulator = new IndexFeatureSet.Accumulator(version);
+        IndexFeatureSet.Accumulator accumulator = new IndexFeatureSet.Accumulator(version());
+        liveMemtables.values().forEach(memtableIndex -> accumulator.accumulate(memtableIndex.version().onDiskFormat().indexFeatureSet()));
         getView().getIndexes().stream().map(SSTableIndex::indexFeatureSet).forEach(set -> accumulator.accumulate(set));
         return accumulator.complete();
     }

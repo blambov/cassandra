@@ -34,7 +34,6 @@ import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.BloomFilter;
-import org.apache.cassandra.utils.BloomFilterSerializer;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
 
@@ -75,7 +74,7 @@ public class FilterComponent
 
         try (FileInputStreamPlus stream = descriptor.fileFor(Components.FILTER).newInputStream())
         {
-            return BloomFilterSerializer.forVersion(descriptor.version.hasOldBfFormat()).deserialize(stream);
+            return FilterFactory.deserialize(stream, descriptor.version.hasOldBfFormat());
         }
         catch (IOException ex)
         {

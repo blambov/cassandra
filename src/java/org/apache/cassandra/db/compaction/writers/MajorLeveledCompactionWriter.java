@@ -113,6 +113,7 @@ public class MajorLeveledCompactionWriter extends CompactionAwareWriter
                          .setPendingRepair(pendingRepair)
                          .setTransientSSTable(isTransient)
                          .setTableMetadataRef(realm.metadataRef())
+                         .setFilterSources(nonExpiredSSTables)
                          .setMetadataCollector(new MetadataCollector(txn.originals(), realm.metadata().comparator, currentLevel))
                          .setSerializationHeader(SerializationHeader.make(realm.metadata(), txn.originals()))
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
