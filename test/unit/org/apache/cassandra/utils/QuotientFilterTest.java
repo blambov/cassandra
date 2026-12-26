@@ -48,6 +48,7 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.io.util.DataInputPlus.DataInputStreamPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.obs.MemoryLimiter;
@@ -372,50 +373,160 @@ public class QuotientFilterTest
             long[] given = union(some,
                                  Arrays.stream(some).map(t -> t ^ random.nextInt(1 << 20)).toArray(),
                                  random.longs(1 + random.nextInt(20)).toArray());
+            mergeWithGivenKeys(random, files, sources, given);
+        }
+    }
 
-            TreeSet<Long> expected = new TreeSet<>();
-            Set<Long> added = new HashSet<>();
-            long from = QuotientFilter.truncate(given[0]);
-            long to = QuotientFilter.truncate(given[given.length - 1]);
-            for (long token : truncated(sources))
-                if (token >= from && token <= to)
-                    expected.add(token);
-            try (QuotientFilterBuilder builder = new QuotientFilterBuilder(0.01, memoryLimiter, true, QuotientFilterMerger.open(files)))
+    private void mergeWithGivenKeys(Random random, List<File> files, long[] sources, long[] given) throws IOException
+    {
+        TreeSet<Long> expected = new TreeSet<>();
+        Set<Long> added = new HashSet<>();
+        long from = QuotientFilter.truncate(given[0]);
+        long to = QuotientFilter.truncate(given[given.length - 1]);
+        for (long token : truncated(sources))
+            if (token >= from && token <= to)
+                expected.add(token);
+        try (QuotientFilterBuilder builder = new QuotientFilterBuilder(0.01, memoryLimiter, true, QuotientFilterMerger.open(files)))
+        {
+            for (long token : given)
             {
-                for (long token : given)
+                long truncated = QuotientFilter.truncate(token);
+                if (random.nextInt(3) > 0)
                 {
-                    long truncated = QuotientFilter.truncate(token);
-                    if (random.nextInt(3) > 0)
-                    {
-                        builder.add(key(token));
-                        added.add(truncated);
-                        expected.add(truncated);
-                    }
-                    else
-                    {
-                        builder.skip(key(token));
-                        if (!added.contains(truncated))
-                            expected.remove(truncated);
-                    }
-                    if (random.nextInt(given.length) < 3)
-                        assertThat(builder.tokenCount()).isEqualTo(expected.headSet(truncated, true).size());
+                    builder.add(key(token));
+                    added.add(truncated);
+                    expected.add(truncated);
                 }
-                // nothing changes if a key is given that is not the last one
-                long count = builder.tokenCount();
-                builder.addThrough(key(given[random.nextInt(given.length)]));
-                assertThat(builder.tokenCount()).isBetween(count, count + 1);
-                if (builder.tokenCount() > count)
-                    expected.add(to);
-
-                long[] tokens = expected.stream().mapToLong(Long::longValue).toArray();
-                assertThat(builder.tokenCount()).isEqualTo(tokens.length);
-                try (QuotientFilterBuilder built = build(tokens, 0.01);
-                     IFilter copy = builder.sharedCopy())
+                else
                 {
-                    assertContainsAll(copy, tokens);
-                    assertThat(Arrays.equals(serialize(builder), serialize(built))).isTrue();
+                    builder.skip(key(token));
+                    if (!added.contains(truncated))
+                        expected.remove(truncated);
+                }
+                if (random.nextInt(given.length) < 3)
+                    assertThat(builder.tokenCount()).isEqualTo(expected.headSet(truncated, true).size());
+            }
+            // nothing changes if a key is given that is not the last one
+            long count = builder.tokenCount();
+            builder.addThrough(key(given[random.nextInt(given.length)]));
+            assertThat(builder.tokenCount()).isBetween(count, count + 1);
+            if (builder.tokenCount() > count)
+                expected.add(to);
+
+            long[] tokens = expected.stream().mapToLong(Long::longValue).toArray();
+            assertThat(builder.tokenCount()).isEqualTo(tokens.length);
+            try (IFilter copy = builder.sharedCopy())
+            {
+                assertContainsAll(copy, tokens);
+            }
+            assertThat(Arrays.equals(tokens(file(serialize(builder))), tokens)).isTrue();
+        }
+    }
+
+    /** Where only one source has tokens its lanes can be taken as they are, next to ones that cannot. */
+    @Test
+    public void mergeOfSeparateAndCommonRanges() throws IOException
+    {
+        Random random = new Random(3);
+        long[] tokens = randomTokens(3, 8 * LANE);
+        for (int round = 0; round < 40; ++round)
+        {
+            LongStream.Builder[] builders = new LongStream.Builder[1 + random.nextInt(4)];
+            Arrays.setAll(builders, i -> LongStream.builder());
+            LongStream.Builder all = LongStream.builder();
+            for (int from = 0, to; from < tokens.length; from = to)
+            {
+                to = Math.min(tokens.length, from + 1 + random.nextInt(4 * LANE));
+                // a range that no source has, or one, or two that have the same tokens or share them
+                int kind = random.nextInt(8);
+                LongStream.Builder source = builders[random.nextInt(builders.length)];
+                LongStream.Builder other = builders[random.nextInt(builders.length)];
+                for (int i = from; i < to && kind > 0; ++i)
+                {
+                    all.add(tokens[i]);
+                    (kind >= 3 && kind <= 5 && random.nextBoolean() ? other : source).add(tokens[i]);
+                    if (kind == 2 && other != source)
+                        other.add(tokens[i]);
                 }
             }
+
+            List<File> files = new ArrayList<>();
+            // Few keys are given, or no lane would be whole. Some are next to the end of a lane.
+            long[] given = union(random.longs(random.nextInt(3)).toArray(), new long[]{ tokens[random.nextInt(tokens.length)] });
+            for (LongStream.Builder builder : builders)
+            {
+                long[] source = builder.build().toArray();
+                files.add(file(source, random.nextInt(8) > 0 ? 0.01 : 0.1));
+                int laneEnds = source.length / LANE;
+                if (laneEnds > 0 && random.nextBoolean())
+                    given = union(given, new long[]{ source[(1 + random.nextInt(laneEnds)) * LANE - 1 - random.nextInt(1000)] });
+            }
+            mergeWithGivenKeys(random, files, all.build().toArray(), given);
+        }
+    }
+
+    /** Also the source of a later merge can have such lanes. */
+    @Test
+    public void lanesOfSeparateRangesAreKept() throws IOException
+    {
+        long[] tokens = randomTokens(1, 6 * LANE);
+        int split = 2 * LANE + LANE / 4;
+        List<File> files = List.of(file(Arrays.copyOfRange(tokens, split, tokens.length), 0.01), file(Arrays.copyOf(tokens, split), 0.01));
+
+        // If none was taken as it is, there would be no short lane before the last one.
+        byte[] merged = mergeAll(files, tokens, 0.01);
+        assertThat(laneSizes(merged)).containsExactly(LANE, LANE, LANE / 4, LANE, LANE, LANE, 3 * LANE / 4);
+        assertThat(Arrays.equals(mergeAll(List.of(file(merged)), tokens, 0.01), merged)).isTrue();
+        try (IFilter filter = deserialize(merged))
+        {
+            assertFalsePositiveRate(filter, 0.01);
+        }
+
+        // They have the wrong size for another false positive rate.
+        for (double fpChance : new double[]{ 0.1, 0.001 })
+        {
+            byte[] other = mergeAll(files, tokens, fpChance);
+            assertThat(laneSizes(other)).containsExactly(LANE, LANE, LANE, LANE, LANE, LANE);
+            try (IFilter filter = deserialize(other))
+            {
+                assertFalsePositiveRate(filter, fpChance);
+            }
+        }
+
+        // What comes after the range of an sstable is not read: damage there does not matter.
+        List<File> withOthers = new ArrayList<>(files);
+        for (int i = 0; i < 3; ++i)
+        {
+            byte[] bytes = Files.readAllBytes(file(LongStream.range(0, LANE).map(j -> (j - LANE) * UNIT).toArray(), 0.01).toPath());
+            withOthers.add(file(flip(bytes, bytes.length / 4)));
+        }
+        long[] below = Arrays.stream(tokens).filter(token -> token < -LANE * UNIT).toArray();
+        assertThat(below.length).isGreaterThan(2 * LANE);
+        mergeAll(withOthers, below, 0.01);
+
+        // Many short lanes would make a filter slow.
+        List<File> pieces = new ArrayList<>();
+        for (int i = 0; i < 16; ++i)
+            pieces.add(file(Arrays.copyOfRange(tokens, i * LANE / 4, (i + 1) * LANE / 4), 0.01));
+        assertThat(laneSizes(mergeAll(pieces, Arrays.copyOf(tokens, 4 * LANE), 0.01))).containsExactly(LANE, LANE, LANE, LANE);
+    }
+
+    private byte[] mergeAll(List<File> files, long[] tokens, double fpChance) throws IOException
+    {
+        try (QuotientFilterBuilder builder = merge(fpChance, tokens[0], tokens[tokens.length - 1], files))
+        {
+            byte[] merged = serialize(builder);
+            assertThat(Arrays.equals(tokens(file(merged)), truncated(tokens))).isTrue();
+            return merged;
+        }
+    }
+
+    private static int[] laneSizes(byte[] filter) throws IOException
+    {
+        try (DataInputStreamPlus in = Util.DataInputStreamPlusImpl.wrap(new ByteArrayInputStream(filter)))
+        {
+            assertThat(in.readInt()).isEqualTo(QuotientFilter.SERIALIZATION_MARKER);
+            return Arrays.stream(new QuotientFilter.Header(in).entries).mapToInt(entry -> entry.lane.count).toArray();
         }
     }
 
@@ -553,6 +664,20 @@ public class QuotientFilterTest
             }
         }
 
+        // In lanes that would be taken as they are, and in their extensions.
+        int manyBodyLength;
+        try (IFilter read = deserialize(manyBytes))
+        {
+            manyBodyLength = serialize(read).length;
+        }
+        for (int position : new int[]{ manyBodyLength / 2, (manyBodyLength + manyBytes.length) / 2 })
+        {
+            try (QuotientFilterBuilder merged = merge(0.01, many[0], many[3 * LANE - 1], List.of(file(flip(manyBytes, position)))))
+            {
+                assertAbandoned(merged);
+            }
+        }
+
         // Damage that is found while merging: in a lane and in the extension.
         for (byte[] damaged : List.of(flip(bytes, bodyLength - 20), flip(bytes, bodyLength + 20)))
         {
@@ -597,26 +722,43 @@ public class QuotientFilterTest
             allMemoryIsReleased();
         }
 
-        // enough for the filter, but not for the extension
-        memoryLimiter = limiter(size + size / 4);
-        byte[] bytes;
-        try (QuotientFilterBuilder builder = build(tokens, 0.01))
+        memoryLimiter = limiter(Long.MAX_VALUE);
+        List<File> source = List.of(file(tokens, 0.01));
+        memoryLimiter = limiter(size / 2);
+        try (QuotientFilterBuilder builder = merge(0.01, tokens[0], tokens[tokens.length - 1], source))
         {
-            assertThat(builder.isMergeable()).isFalse();
-            bytes = serialize(builder);
-            assertThat(QuotientFilterMerger.open(List.of(file(bytes)))).isNull();
-            try (IFilter copy = builder.sharedCopy())
-            {
-                assertContainsAll(copy, tokens);
-                assertThat(copy.fileSize(false)).isEqualTo(bytes.length);
-            }
+            assertAbandoned(builder);
+            assertThat(FilterFactory.metrics.oomErrors()).isEqualTo(errors + 2);
+            allMemoryIsReleased();
         }
-        assertThat(FilterFactory.metrics.oomErrors()).isEqualTo(errors + 1);
 
         // An sstable can be read without its filter, so this must not be an exception.
-        memoryLimiter = limiter(size / 2);
-        assertThat(deserialize(bytes)).isSameAs(FilterFactory.AlwaysPresent);
-        assertThat(FilterFactory.metrics.oomErrors()).isEqualTo(errors + 2);
+        assertThat(deserialize(Files.readAllBytes(source.get(0).toPath()))).isSameAs(FilterFactory.AlwaysPresent);
+        assertThat(FilterFactory.metrics.oomErrors()).isEqualTo(errors + 3);
+        allMemoryIsReleased();
+
+        // Enough for the filter, but not for the extension. The memory runs out with a lane or with its extension.
+        for (long limit : new long[]{ size + size / 4, size + size / 2 })
+        {
+            for (boolean merging : new boolean[]{ false, true })
+            {
+                memoryLimiter = limiter(limit);
+                try (QuotientFilterBuilder builder = merging ? merge(0.01, tokens[0], tokens[tokens.length - 1], source)
+                                                             : build(tokens, 0.01))
+                {
+                    assertThat(builder.isMergeable()).isFalse();
+                    File file = file(serialize(builder));
+                    assertThat(QuotientFilterMerger.open(List.of(file))).isNull();
+                    try (IFilter copy = builder.sharedCopy())
+                    {
+                        assertContainsAll(copy, tokens);
+                        assertThat(copy.fileSize(false)).isEqualTo(file.length());
+                    }
+                }
+                allMemoryIsReleased();
+            }
+        }
+        assertThat(FilterFactory.metrics.oomErrors()).isEqualTo(errors + 3);
     }
 
     @Test

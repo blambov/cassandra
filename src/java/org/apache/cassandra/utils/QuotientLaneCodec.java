@@ -22,6 +22,7 @@ import java.util.Arrays;
 
 import org.apache.cassandra.io.util.Memory;
 import org.apache.cassandra.utils.QuotientFilter.Lane;
+import org.apache.cassandra.utils.QuotientFilterBuilder.Dimensions;
 
 /**
  * Converts between ordered tokens and the lanes of {@link QuotientFilter}s. The bits of a lane are collected in arrays, one
@@ -48,26 +49,23 @@ class QuotientLaneCodec
     /**
      * Prepares a lane, to be written by {@link #writeLane} and {@link #writeExtension}.
      *
-     * @param tokens           different tokens in their order, truncated to the precision of filters
-     * @param slots            the number of slots to divide the range of the tokens among
-     * @param maxRemainderBits the number of bits of the remainders, unless the range is so small that they need fewer
+     * @param tokens different tokens in their order, truncated to the precision of filters
      * @return the lane without its memory, or null if the tokens are distributed too unevenly to be in the same lane
      */
-    Lane encode(long[] tokens, int from, int to, int slots, int maxRemainderBits)
+    Lane encode(long[] tokens, int from, int to, Dimensions dimensions)
     {
         int count = to - from;
         long first = tokens[from];
         long last = tokens[to - 1];
-        long units = ((last - first) >>> QuotientFilter.UNIT_SHIFT) + 1;
-        long slotWidth = divideUp(units, slots);
-        int remainderBits = Math.min(maxRemainderBits, Math.max(1, QuotientFilter.ceilLog2(slotWidth)));
-        long cellWidth = divideUp(slotWidth, 1L << remainderBits);
+        long slotWidth = dimensions.slotWidth;
+        long cellWidth = dimensions.cellWidth;
+        int remainderBits = dimensions.remainderBits;
 
         long slotReciprocal = QuotientFilter.reciprocal(slotWidth);
         int slotLog = QuotientFilter.ceilLog2(slotWidth);
         long cellReciprocal = QuotientFilter.reciprocal(cellWidth);
         int extensionBits = QuotientFilter.ceilLog2(cellWidth);
-        clear(slots / BLOCK_SLOTS + Lane.MAX_OFFSET / BLOCK_SLOTS + 2, remainderBits, (long) count * extensionBits);
+        clear(dimensions.slots / BLOCK_SLOTS + Lane.MAX_OFFSET / BLOCK_SLOTS + 2, remainderBits, (long) count * extensionBits);
 
         // The first token is the start of the first cell, so all its numbers are 0.
         occupied[0] = 1;
@@ -135,11 +133,6 @@ class QuotientLaneCodec
     {
         for (int block = after + 1; block <= to; ++block)
             offsets[block] = Math.max(0, slot + 1 - block * BLOCK_SLOTS);
-    }
-
-    private static long divideUp(long value, long divisor)
-    {
-        return (value + divisor - 1) / divisor;
     }
 
     /** The word that has the bit with the given index, which is also the block of a slot. */

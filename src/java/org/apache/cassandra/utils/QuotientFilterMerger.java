@@ -33,11 +33,13 @@ import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.Memory;
 import org.apache.cassandra.utils.QuotientFilter.LaneEntry;
 
 /**
  * The union of the tokens of serialized {@link QuotientFilter}s, truncated to the precision of filters, in their order.
- * It is read from the files a lane at a time, so the memory that a merge needs depends only on the number of files.
+ * It is read from the files a lane at a time, so the memory that a merge needs depends only on the number of files. Where
+ * only one of the files has tokens, its lanes can be taken as they are.
  * <p>
  * The union has everything that any of the sstables has, including partitions that a compaction drops, unless whoever
  * uses it knows what they are (see {@link QuotientFilterBuilder#skip}).
@@ -49,14 +51,12 @@ public abstract class QuotientFilterMerger implements Closeable
     private static final int MERGED_BLOCK_TOKENS = 1024;
 
     /** The tokens to be returned next, from the index {@code next} to the index {@code count}. */
-    final long[] block;
+    long[] block = new long[0];
     int next;
     int count;
 
-    private QuotientFilterMerger(int blockTokens)
-    {
-        this.block = new long[blockTokens];
-    }
+    /** The next token when {@link #moveBelow} was last done, thus not greater than any that remains. */
+    private long lowerBound = Long.MIN_VALUE;
 
     /**
      * Opens the given filter files for merging.
@@ -121,12 +121,19 @@ public abstract class QuotientFilterMerger implements Closeable
         return next < count || readBlock();
     }
 
-    /** The next token. Only valid after {@link #hasNext} has returned true, as {@link #next}. */
-    final long peek()
-    {
-        return block[next];
-    }
+    /**
+     * @return the next token, which can be told without reading it, or {@link Long#MAX_VALUE} if there is none. That is not a
+     *         truncated token.
+     */
+    abstract long peek();
 
+    /**
+     * @return the file whose next lane has the next tokens of the union, and all of them up to the lane's last one, which is
+     *         smaller than the given token. Null if there is no such lane, or if a part of it was already read.
+     */
+    abstract Source nextLaneBelow(long token);
+
+    /** Only valid after {@link #hasNext} has returned true. */
     final long next()
     {
         return block[next++];
@@ -142,7 +149,7 @@ public abstract class QuotientFilterMerger implements Closeable
             next = count;
             skipBlocks(token);
         }
-        while (hasNext() && peek() < token)
+        while (peek() < token && hasNext())
             ++next;
     }
 
@@ -151,18 +158,28 @@ public abstract class QuotientFilterMerger implements Closeable
      */
     final void moveBelow(long token, QuotientFilterBuilder to)
     {
-        while (hasNext() && peek() < token)
+        // Finding the next token can take a look at every file, which is too much for each of the keys before it.
+        while (lowerBound < token && (lowerBound = peek()) < token)
         {
-            int end = count;
-            if (block[count - 1] >= token)
-            {
-                end = Arrays.binarySearch(block, next, count, token);
-                if (end < 0)
-                    end = -1 - end;
-            }
+            Source source = nextLaneBelow(token);
+            if (source != null && to.appendLane(source))
+                continue;
+
+            if (next == count)
+                readBlock();
+            int end = indexOf(token);
             to.append(block, next, end);
             next = end;
         }
+    }
+
+    /** The index in the block of the first remaining token that is not smaller than the given one, or the end of the block. */
+    final int indexOf(long token)
+    {
+        if (block[count - 1] < token)
+            return count;
+        int index = Arrays.binarySearch(block, next, count, token);
+        return index < 0 ? -1 - index : index;
     }
 
     /**
@@ -170,7 +187,7 @@ public abstract class QuotientFilterMerger implements Closeable
      */
     final void skip(long token)
     {
-        if (hasNext() && peek() == token)
+        if (lowerBound <= token && peek() == token && hasNext())
             ++next;
     }
 
@@ -184,7 +201,6 @@ public abstract class QuotientFilterMerger implements Closeable
 
         Union(QuotientFilterMerger left, QuotientFilterMerger right)
         {
-            super(MERGED_BLOCK_TOKENS);
             this.left = left;
             this.right = right;
         }
@@ -194,20 +210,40 @@ public abstract class QuotientFilterMerger implements Closeable
         {
             next = 0;
             count = 0;
-            while (count < block.length)
-            {
-                boolean hasLeft = left.hasNext();
-                boolean hasRight = right.hasNext();
-                if (hasLeft && hasRight)
-                    mergeBlocks();
-                else if (hasLeft)
-                    copyBlock(left);
-                else if (hasRight)
-                    copyBlock(right);
-                else
-                    break;
-            }
-            return count > 0;
+            long nextLeft = left.peek();
+            long nextRight = right.peek();
+            QuotientFilterMerger lower = nextLeft < nextRight ? left : right;
+            QuotientFilterMerger upper = lower == left ? right : left;
+            if (!lower.hasNext())
+                return false;
+
+            if (block.length == 0)
+                block = new long[MERGED_BLOCK_TOKENS];
+            // The other side is not read before its next token is, even if the block does not get full: that may never be
+            // needed, or be the first one of a lane that can be taken as a whole.
+            int end = upper.next < upper.count ? lower.next : lower.indexOf(Math.max(nextLeft, nextRight));
+            if (end > lower.next)
+                copyBlock(lower, end);
+            else if (upper.hasNext())
+                mergeBlocks();
+            return true;
+        }
+
+        @Override
+        long peek()
+        {
+            return next < count ? block[next] : Math.min(left.peek(), right.peek());
+        }
+
+        @Override
+        Source nextLaneBelow(long token)
+        {
+            if (next < count)
+                return null;
+            long nextLeft = left.peek();
+            long nextRight = right.peek();
+            return nextLeft < nextRight ? left.nextLaneBelow(Math.min(token, nextRight))
+                                        : right.nextLaneBelow(Math.min(token, nextLeft));
         }
 
         private void mergeBlocks()
@@ -218,7 +254,7 @@ public abstract class QuotientFilterMerger implements Closeable
             int r = right.next;
             int leftCount = left.count;
             int rightCount = right.count;
-            int to = count;
+            int to = 0;
             while (l < leftCount && r < rightCount && to < block.length)
             {
                 long leftToken = leftBlock[l];
@@ -233,12 +269,11 @@ public abstract class QuotientFilterMerger implements Closeable
             count = to;
         }
 
-        private void copyBlock(QuotientFilterMerger from)
+        private void copyBlock(QuotientFilterMerger from, int end)
         {
-            int length = Math.min(from.count - from.next, block.length - count);
-            System.arraycopy(from.block, from.next, block, count, length);
-            from.next += length;
-            count += length;
+            count = Math.min(end - from.next, block.length);
+            System.arraycopy(from.block, from.next, block, 0, count);
+            from.next += count;
         }
 
         @Override
@@ -257,11 +292,13 @@ public abstract class QuotientFilterMerger implements Closeable
     }
 
     /** The tokens of one file. */
-    private static class Source extends QuotientFilterMerger
+    static class Source extends QuotientFilterMerger
     {
         private final File file;
-        private final FileChannel channel;
+        /** Null until a lane is read. */
+        private FileChannel channel;
         private final LaneEntry[] entries;
+        private final int maxLaneTokens;
         private int nextLane;
         /** The position in the file of the next lane, and of the extension of that lane. */
         private long lanePosition;
@@ -269,13 +306,12 @@ public abstract class QuotientFilterMerger implements Closeable
         /** Shared by the sources of a merge. */
         private final QuotientLaneCodec codec;
 
-        private Source(File file, FileChannel channel, QuotientFilter.Header header, int maxLaneTokens, QuotientLaneCodec codec)
+        private Source(File file, QuotientFilter.Header header, int maxLaneTokens, QuotientLaneCodec codec)
         {
-            super(maxLaneTokens);
             this.file = file;
-            this.channel = channel;
             this.codec = codec;
             this.entries = header.entries;
+            this.maxLaneTokens = maxLaneTokens;
             this.lanePosition = header.lanesPosition();
             this.extensionPosition = header.extensionsPosition();
         }
@@ -300,7 +336,7 @@ public abstract class QuotientFilterMerger implements Closeable
             int maxLaneTokens = 0;
             for (LaneEntry entry : header.entries)
                 maxLaneTokens = Math.max(maxLaneTokens, entry.lane.count);
-            return new Source(file, file.newReadChannel(), header, maxLaneTokens, codec);
+            return new Source(file, header, maxLaneTokens, codec);
         }
 
         @Override
@@ -308,6 +344,49 @@ public abstract class QuotientFilterMerger implements Closeable
         {
             while (nextLane < entries.length && entries[nextLane].lane.last < token)
                 skipLane();
+        }
+
+        @Override
+        long peek()
+        {
+            if (next < count)
+                return block[next];
+            return nextLane < entries.length ? entries[nextLane].lane.first : Long.MAX_VALUE;
+        }
+
+        @Override
+        Source nextLaneBelow(long token)
+        {
+            return next == count && nextLane < entries.length && entries[nextLane].lane.last < token ? this : null;
+        }
+
+        /** The dimensions of the next lane. */
+        QuotientFilter.Lane nextLane()
+        {
+            return entries[nextLane].lane;
+        }
+
+        /**
+         * Reads the next lane as it is stored, and moves past it.
+         *
+         * @param memory    receives the lane, and must have its {@link QuotientFilter.Lane#byteSize}
+         * @param extension receives the extension, and must have its {@link QuotientFilter.Lane#extensionByteSize}, or null if
+         *                  that is not needed
+         */
+        void takeNextLane(Memory memory, Memory extension)
+        {
+            LaneEntry entry = entries[nextLane];
+            try
+            {
+                read(lanePosition, QuotientFilter.asByteBuffer(memory), entry.checksum);
+                if (extension != null)
+                    read(extensionPosition, QuotientFilter.asByteBuffer(extension), entry.extensionChecksum);
+            }
+            catch (IOException e)
+            {
+                throw new CorruptSSTableException(e, file);
+            }
+            skipLane();
         }
 
         private void skipLane()
@@ -325,12 +404,14 @@ public abstract class QuotientFilterMerger implements Closeable
             if (nextLane == entries.length)
                 return false;
 
+            if (block.length == 0)
+                block = new long[maxLaneTokens];
             LaneEntry entry = entries[nextLane];
             try
             {
                 codec.decode(entry.lane,
-                             read(lanePosition, entry.lane.byteSize(), entry.checksum),
-                             read(extensionPosition, entry.lane.extensionByteSize(), entry.extensionChecksum),
+                             read(lanePosition, allocate(entry.lane.byteSize()), entry.checksum),
+                             read(extensionPosition, allocate(entry.lane.extensionByteSize()), entry.extensionChecksum),
                              block);
             }
             catch (IOException e)
@@ -343,15 +424,27 @@ public abstract class QuotientFilterMerger implements Closeable
             return true;
         }
 
-        private ByteBuffer read(long position, long size, int checksum) throws IOException
+        private static ByteBuffer allocate(long size)
         {
-            ByteBuffer bytes = ByteBuffer.allocate(Math.toIntExact(size)).order(ByteOrder.LITTLE_ENDIAN);
+            return ByteBuffer.allocate(Math.toIntExact(size)).order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        /**
+         * Fills the buffer.
+         *
+         * @return the buffer, ready to be read
+         */
+        private ByteBuffer read(long position, ByteBuffer bytes, int checksum) throws IOException
+        {
+            if (channel == null)
+                channel = file.newReadChannel();
             while (bytes.hasRemaining())
                 if (channel.read(bytes, position + bytes.position()) < 0)
                     throw new EOFException();
-            if (size > 0 && QuotientFilter.checksum(bytes.array()) != checksum)
+            bytes.flip();
+            if (bytes.hasRemaining() && QuotientFilter.checksum(bytes.duplicate()) != checksum)
                 throw new IOException("Invalid checksum of quotient filter lane");
-            return bytes.flip();
+            return bytes;
         }
 
         @Override

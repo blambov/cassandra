@@ -18,6 +18,7 @@ package org.apache.cassandra.utils;
 
 import java.io.IOException;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.zip.CRC32;
 
@@ -65,7 +66,10 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
      */
     static final int SERIALIZATION_MARKER = 0xFF514601;
 
-    /** The number of tokens in a lane, except the last one and ones that had to be split. */
+    /**
+     * The number of tokens in a lane, except the last one, ones that had to be split, ones that were taken from a merged
+     * filter, which can have half as many, and ones before these.
+     */
     static final int LANE_TOKENS = 1 << 16;
 
     /** The number of leading bits of tokens that are kept for merging. */
@@ -332,9 +336,19 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
 
     static int checksum(Memory memory)
     {
+        return checksum(asByteBuffer(memory));
+    }
+
+    static int checksum(ByteBuffer bytes)
+    {
         CRC32 crc = new CRC32();
-        crc.update(memory.asByteBuffer(0, Math.toIntExact(memory.size())));
+        crc.update(bytes);
         return (int) crc.getValue();
+    }
+
+    static ByteBuffer asByteBuffer(Memory memory)
+    {
+        return memory.asByteBuffer(0, Math.toIntExact(memory.size()));
     }
 
     /** What precedes the lanes in the serialized form. */

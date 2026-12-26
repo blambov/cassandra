@@ -109,8 +109,9 @@ public class QuotientFilterBuilder implements IFilter
     {
         long fullLanes = numElements / QuotientFilter.LANE_TOKENS;
         int rest = (int) (numElements % QuotientFilter.LANE_TOKENS);
-        return fullLanes * new Dimensions(QuotientFilter.LANE_TOKENS, fpChance).byteSize()
-               + (rest > 0 ? new Dimensions(rest, fpChance).byteSize() : 0);
+        long units = 1L << QuotientFilter.PRECISION;
+        return fullLanes * new Dimensions(QuotientFilter.LANE_TOKENS, units, fpChance).byteSize()
+               + (rest > 0 ? new Dimensions(rest, units, fpChance).byteSize() : 0);
     }
 
     @VisibleForTesting
@@ -217,6 +218,46 @@ public class QuotientFilterBuilder implements IFilter
     }
 
     /**
+     * Adds the next lane of a merged filter as it is, if this filter can have such a lane: if it was made for the same false
+     * positive rate, and is not so short that there could be too many lanes.
+     *
+     * @param source a filter of which the next lane has all tokens that are to be added next, which are not smaller than any
+     *               that were added before. It is moved past the lane if this is added.
+     * @return false if the lane was not added, so its tokens have to be
+     */
+    boolean appendLane(QuotientFilterMerger.Source source)
+    {
+        Lane lane = source.nextLane();
+        if (failed
+            || lane.count < QuotientFilter.LANE_TOKENS / 2
+            || hasTokens && lane.first == lastToken
+            || !Dimensions.of(lane.count, lane.first, lane.last, fpChance).areOf(lane))
+            return false;
+
+        if (buffered > 0)
+            completeLanes(0, buffered);
+        buffered = 0;
+        if (failed)
+            return false;
+
+        try
+        {
+            Memory memory = allocateLane(lanes, lane.byteSize());
+            source.takeNextLane(memory, allocateExtension(lane, lanes.count));
+            lanes.add(lane.withMemory(memory));
+            checkSize();
+        }
+        catch (MemoryLimiter.ReachedMemoryLimitException | OutOfMemoryError e)
+        {
+            fail(e);
+            return false;
+        }
+        lastToken = lane.last;
+        hasTokens = true;
+        return true;
+    }
+
+    /**
      * Makes room for at least one more token in the buffer.
      *
      * @return false if the filter could not be created
@@ -249,13 +290,18 @@ public class QuotientFilterBuilder implements IFilter
         try
         {
             encode(from, to, lanes, true);
-            if (lanes.bytes() / Long.BYTES > Integer.MAX_VALUE)
-                throw new BloomFilterTooLargeException(lanes.bytes());
+            checkSize();
         }
         catch (MemoryLimiter.ReachedMemoryLimitException | OutOfMemoryError e)
         {
             fail(e);
         }
+    }
+
+    private void checkSize()
+    {
+        if (lanes.bytes() / Long.BYTES > Integer.MAX_VALUE)
+            throw new BloomFilterTooLargeException(lanes.bytes());
     }
 
     private void fail(Throwable e)
@@ -289,17 +335,22 @@ public class QuotientFilterBuilder implements IFilter
         extensions = null;
     }
 
-    /** The size of a lane without the space for runs that are pushed beyond the last slot. */
-    private static class Dimensions
+    /** The size of a lane without the space for runs that are pushed beyond the last slot, and what it is divided into. */
+    static class Dimensions
     {
         final int slots;
         final int remainderBits;
+        /** As in {@link Lane}. */
+        final long slotWidth;
+        final long cellWidth;
 
         /**
          * Finds the smallest lane with the given false positive rate, which is the number of tokens divided by the number of
          * cells.
+         *
+         * @param units the length of the range of the tokens at the precision of filters
          */
-        Dimensions(int count, double fpChance)
+        Dimensions(int count, long units, double fpChance)
         {
             double cells = count / fpChance;
             int minSlots = roundUpToBlock(count / TARGET_LOAD);
@@ -310,8 +361,24 @@ public class QuotientFilterBuilder implements IFilter
             // More slots with shorter remainders can take less space than slots at the target load.
             int moreSlots = roundUpToBlock(Math.scalb(cells, 1 - bits));
             boolean shorter = bits > 1 && byteSize(moreSlots, bits - 1) < byteSize(minSlots, bits);
+            if (shorter)
+                --bits;
             this.slots = shorter ? moreSlots : minSlots;
-            this.remainderBits = shorter ? bits - 1 : bits;
+            this.slotWidth = divideUp(units, slots);
+            // The remainders of a small range can need fewer bits.
+            this.remainderBits = Math.min(bits, Math.max(1, QuotientFilter.ceilLog2(slotWidth)));
+            this.cellWidth = divideUp(slotWidth, 1L << remainderBits);
+        }
+
+        /** The dimensions for the tokens of a range that has them at both ends. */
+        static Dimensions of(int count, long first, long last, double fpChance)
+        {
+            return new Dimensions(count, ((last - first) >>> QuotientFilter.UNIT_SHIFT) + 1, fpChance);
+        }
+
+        private static long divideUp(long value, long divisor)
+        {
+            return (value + divisor - 1) / divisor;
         }
 
         private static int roundUpToBlock(double slots)
@@ -328,6 +395,11 @@ public class QuotientFilterBuilder implements IFilter
         {
             return byteSize(slots, remainderBits);
         }
+
+        boolean areOf(Lane lane)
+        {
+            return lane.slotWidth == slotWidth && lane.cellWidth == cellWidth && lane.remainderBits == remainderBits;
+        }
     }
 
     /**
@@ -336,8 +408,7 @@ public class QuotientFilterBuilder implements IFilter
      */
     private void encode(int from, int to, LaneList target, boolean withExtension) throws MemoryLimiter.ReachedMemoryLimitException
     {
-        Dimensions dimensions = new Dimensions(to - from, fpChance);
-        Lane lane = codec.encode(buffer, from, to, dimensions.slots, dimensions.remainderBits);
+        Lane lane = codec.encode(buffer, from, to, Dimensions.of(to - from, buffer[from], buffer[to - 1], fpChance));
         if (lane == null)
         {
             int middle = (from + to) >>> 1;
@@ -348,8 +419,9 @@ public class QuotientFilterBuilder implements IFilter
 
         Memory memory = allocateLane(target, lane.byteSize());
         codec.writeLane(lane, memory);
-        if (withExtension)
-            addExtension(lane, target.count);
+        Memory extension = withExtension ? allocateExtension(lane, target.count) : null;
+        if (extension != null)
+            codec.writeExtension(lane, extension);
         target.add(lane.withMemory(memory));
     }
 
@@ -376,30 +448,32 @@ public class QuotientFilterBuilder implements IFilter
         releaseExtensions();
     }
 
-    private void addExtension(Lane lane, int index)
+    /**
+     * @return the memory for the extension of the lane with the given index, or null if it has none, or if there is no memory
+     *         for the extensions
+     */
+    private Memory allocateExtension(Lane lane, int index)
     {
         if (extensions == null)
-            return;
+            return null;
 
         long size = lane.extensionByteSize();
         if (index == extensions.length)
             extensions = Arrays.copyOf(extensions, index * 2);
         if (size == 0)
-            return;
+            return null;
 
-        Memory extension;
         try
         {
-            extension = QuotientFilter.allocate(size, memoryLimiter, failOnExceedingLimit);
+            extensions[index] = QuotientFilter.allocate(size, memoryLimiter, failOnExceedingLimit);
+            extensionBytes += size;
+            return extensions[index];
         }
         catch (MemoryLimiter.ReachedMemoryLimitException | OutOfMemoryError e)
         {
             abandonExtensions(e);
-            return;
+            return null;
         }
-        extensions[index] = extension;
-        extensionBytes += size;
-        codec.writeExtension(lane, extension);
     }
 
     /**
