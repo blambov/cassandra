@@ -82,6 +82,11 @@ their components in bytes (`Components:`). For sstables of the trie format it al
 file are used for, in bytes per row (`Data file breakdown`). `TrieDataFileBreakdown` in the benchmarks' directory
 makes this list: it visits every node of the trie in the file and counts each byte once, as part of a path, of a node
 with content, or of the content itself, and what no node covers is the padding the writer left between pages.
+It also prints which pages of the data file the reads of its rows touch (`Pages read`), with every row read once: the
+number of pages of 4 KiB that a walk from the root to a row and through everything below it reads from, the number of
+runs of adjacent pages that these make, and how many of them a read does not find when the pages that the most reads
+touch are kept in memory, for several sizes of what is kept. `TrieDataFilePages` in the same directory works this out
+from the files, and can be run on its own on the data files that it is given as arguments.
 
 Not measured: reads that go to the disk (the data is small enough to stay cached), compressed tables, reads of
 deleted data or of more than one sstable, rows with large columns, how fast rows with more than one column are read
@@ -172,6 +177,13 @@ ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p cou
 ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1000 -p separateRanges=true -p sstableFormat=bti -wi 3 -i 5 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
 ```
 
+The same data written with nothing placed to fit pages, for the sizes and the pages that reads touch, which are to be
+compared with the ones of the runs above; any of the other runs can be made with this option as well:
+
+```bash
+ant microbench -Dbenchmark.name=instance.ReadAllBench -Djmh.args="-p flush=YES -p count=4000000 -p rowsPerPartition=1,1000,1000000 -p sstableFormat=trie -wi 0 -i 1 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.trie_sstable_straddles_pages=true'"
+```
+
 What the options are for:
 
 - `-jvmArgsAppend` gives its options to the JVM of each trial. The `microbench` target runs with a heap of 1 GB, which
@@ -186,6 +198,10 @@ What the options are for:
   `partitions`), and giving it one value stops JMH from running everything once for each of its default ones.
 - To measure with another disk access mode, add `-Dcassandra.settings.disk_access_mode=mmap` (or `standard`) to the
   appended JVM options.
+- `-Dcassandra.trie_sstable_straddles_pages=true` writes the tries across pages ("Construction across pages" in
+  `OnDiskTrie.md`), both what is flushed and what is compacted. The sstables of the two layouts are read alike.
+- `-Dcassandra.skip_sync=true` leaves out the sync of the files that are written, which most of the variation of short
+  compactions comes from. It is for comparing two versions of the code, not two formats.
 
 Reading the results: all times are milliseconds per operation, lower is better. The error JMH reports comes from the
 variation between the iterations of one trial. The variation between two trials of the same benchmark is larger:
@@ -199,6 +215,151 @@ compared closer than about 20%. To see what a change does, measure the code befo
 trials, and compare entries by their ratios to `bti`, which come from the same run, rather than by their times.
 
 ## Results
+
+### 2026-12-26: filters made of the tokens that the sources keep, and a layout across pages
+
+The format as of "Copy pieces of stored tries that are in two buffers of their file". What changed since the entry
+below:
+
+- An sstable that has a bloom filter also keeps the tokens of its partitions, in their order, in a component of its
+  own that is not loaded ("Make the filters of compacted trie sstables of the tokens of their sources"). The filter
+  of what a compaction writes is made of these lists: the ones of the sources are merged and cut to the range of the
+  result, and the tokens of partitions that the compaction dropped are left out. The tokens of the partitions that
+  are copied are no longer read from the nodes that lead to them. The filter is made of parts of 65,536 tokens that
+  follow each other, each a bloom filter of its own, so it is filled one part at a time and its size is what the
+  number of tokens in the result asks for.
+- The writer of the tries can place nothing to fit a page (`-Dcassandra.trie_sstable_straddles_pages=true`, off by
+  default): the branches that are no bigger than a page are written one after the other in the order that they would
+  have with their node, wherever the pages end ("Construction across pages" in `OnDiskTrie.md`).
+- A compaction that reads its sources through buffers of a page finds the pieces to copy that are in two of them. It
+  walked them before. (The files are mapped in the runs below, which this does not change.)
+
+Setup as in the entry below: JMH called directly, the data files memory-mapped, `-wi 3 -i 8`, and without the sync of
+the files (`-Dcassandra.skip_sync=true`) unless said otherwise. The times are medians, with the least and the
+greatest of the iterations.
+
+#### The filter
+
+Compactions of four sstables of 1,000,000 rows each into one, ms:
+
+| partitions × rows | each sstable has | before | after | without a filter |
+|---|---|---|---|---|
+| 4,000,000 × 1 | partitions of all tokens | 973 (915 to 1079) | 804 (787 to 833) | 617 (615 to 645) |
+| 4,000,000 × 1 | a range of tokens (`separateRanges`) | 530 (493 to 583) | 331 (314 to 360) | 186 (176 to 204) |
+
+Earlier trials gave the same: the code before had medians of 959, 982 and 984 ms for the first line and 553, 522 and
+518 for the second, and this one 801 and 339 in one trial.
+
+The filter thus costs the first compaction 47 ns per partition over the same one without a filter, where it was 89,
+and the second 36 where it was 86. What a token costs in isolation, for 4,000,000 tokens of four sources, in ns:
+
+| | |
+|---|---|
+| reading the lists of the sources and merging them, tokens interleaved | 9.0 |
+| the same, a range of tokens each | 4.0 |
+| the estimator of the number of keys | 6.3 |
+| the bits of the filter, for a chance of 0.01 | 19 |
+| writing the list | 9.0 |
+
+The bits took 25 ns before when nothing else was done and 58 within the compaction, where the filter's blocks were
+fetched from memory for every token; the block of a token is now in the part that is being filled, which fits the
+caches. The tokens had to be read from the nodes that lead to the partitions, which took 15 ns.
+
+The list takes 5.7 bytes per partition for 4,000,000 partitions (22,656,546 bytes, next to 5,501,044 of the filter and
+218,150,674 of data): the distance between two tokens takes 42 bits on average, and the encoding adds about 3. It
+shrinks by a bit for every doubling of the number of partitions. For partitions of 1,000 rows it is 0.03% of the data.
+
+The filter passes what the one before did: 5.8%, 0.65% and 0.09% of the tokens that are not there for chances of 0.1,
+0.01 and 0.001, with 6, 11 and 16 bits per token, at 4,000,000 tokens as at 30,000. This does not change with the number
+of compactions that the tokens have been through: the lists have all bits of the tokens, and a filter is always made
+of the ones that its sstable has.
+
+#### The layout across pages
+
+Flushed sstables of 4,000,000 rows (2,000,000 for the ones with five columns), written with branches kept within pages
+and across pages. A read of a row is counted as the pages of 4 KiB that a walk from the root to the row and everything
+below it touch (`Pages read` of the trials, new with this entry); "in a row" is the number of runs of adjacent pages
+that these make. The last two columns are for a cache that keeps the 0.2% and the 5% of the pages that the most reads
+touch: how many pages a read does not find in it.
+
+| partitions × rows, columns | layout | data file, bytes | bytes per row | pages per read | in a row | not found, 0.2% kept | not found, 5% kept |
+|---|---|---|---|---|---|---|---|
+| 4,000,000 × 1, 1 | within pages | 268,443,426 | 67.1 | 3.01 | 2.99 | 1.01 | 0.94 |
+| | across pages | 209,295,350 | 52.3 | 3.54 | 2.99 | 1.43 | 1.33 |
+| 4,000 × 1,000, 1 | within pages | 104,354,570 | 26.1 | 3.72 | 3.69 | 2.34 | 1.47 |
+| | across pages | 100,656,682 | 25.2 | 3.98 | 3.47 | 2.45 | 1.48 |
+| 4 × 1,000,000, 1 | within pages | 128,158,002 | 32.0 | 3.74 | 3.73 | 1.19 | 0.95 |
+| | across pages | 94,011,715 | 23.5 | 4.84 | 3.74 | 1.30 | 1.14 |
+| 2,000,000 × 1, 5 | within pages | 262,881,058 | 131.4 | 3.04 | 3.03 | 1.05 | 0.94 |
+| | across pages | 201,202,376 | 100.6 | 3.54 | 3.02 | 1.43 | 1.31 |
+| 2,000 × 1,000, 5 | within pages | 246,063,882 | 123.0 | 3.44 | 3.40 | 1.43 | 0.94 |
+| | across pages | 146,176,436 | 73.1 | 3.91 | 3.35 | 1.75 | 1.31 |
+
+- The files are 22%, 4%, 27%, 23% and 41% smaller: what is left out is the padding.
+- What has to be kept for a read to find everything but the branch that it ends in does not grow: for the first shape
+  78 pages leave 1.05 to be read within pages, and 103 leave 1.43 across pages, which nothing but keeping a good part
+  of the file makes less. What is left to read is thus up to a half of a page more, and that is next to the page
+  that is read anyway: the number of places in the file that a read goes to is the same or less. For partitions of
+  1,000 rows of one column, whose upper levels are a larger part of the file, the two layouts leave the same from
+  0.5% on.
+- A look-up of a random key in a trie of 2,000,000 keys that is in memory and mapped takes the same: 1.12 µs with
+  either layout (one thread, the two files in turns). Read a page at a time from the page cache of the operating
+  system, all levels of the trie included, it takes 9.4 µs across pages and 7.5 within.
+- The flushes took the same: 10.1 and 10.2 s for the first shape, 4.5 and 4.5, 3.6 and 3.5, 8.4 and 8.5, 5.5 and 5.3
+  for the others.
+
+Compactions of sstables that were written with the same layout as the result, ms, medians, with the ones of earlier
+trials in brackets:
+
+| partitions × rows | each sstable has | filter | within pages | across pages |
+|---|---|---|---|---|
+| 4,000,000 × 1 | partitions of all tokens | yes | 804 | 765 |
+| 4,000,000 × 1 | partitions of all tokens | no | 617 (653, 618) | 594 (611, 612) |
+| 4,000,000 × 1 | a range of tokens | yes | 331 | 296 |
+| 4,000 × 1,000 | a run of the rows of every partition | yes | 222 (246, 226) | 194 (203, 195) |
+| 4,000 × 1,000 | partitions of all tokens (`separatePartitions`) | yes | 161 (182, 157) | 151 (176, 155) |
+| 1,000,000 × 1 | the same rows (`overlap=1`) | yes | 6304 (6800, 6164) | 6566 (6805, 6615) |
+
+Where the sstables have the same rows, every node is walked and made anew. In a profile of that, the merge of the
+sources takes 71 to 75% of the time and the writer 17 to 20%, with either layout: 7 to 9% for the content, 6% to write
+the nodes, and 4% to calculate their sizes. The sizes are all that a writer has to know only because of the pages, so
+no layout can make this much faster.
+
+A variant that writes the largest child that fits what is left of a page first, as the layout within pages does, and
+lets one cross the page end only where none fits, was tried as well. Its reads touch fewer pages (3.32 per read of the
+first shape, 1.26 with the upper levels kept), its files have the same size, and its compactions take as long as the
+ones within pages: the children of a node are not in their order then, and what is copied is in more pieces. Not kept.
+
+#### Against `bti`
+
+With the sync of the files, as in the entry below, ms. Every trial writes a few GB, and after half an hour of them the
+disk was slower to sync: the trie format then took 689 and 673 ms for the ranges of tokens and 1201 and 316 for the
+partitions of all tokens in the fourth line. Its trials of these two lines were therefore made again an hour later, as
+were all of the last line, during whose first ones another program was running.
+
+| partitions × rows | each sstable has | trie, within pages | trie, across pages | bti, cursors | bti / within | bti / across | bti / trie in the entry below |
+|---|---|---|---|---|---|---|---|
+| 4,000,000 × 1 | partitions of all tokens | 1017 (965 to 1625) | 875 (864 to 951) | 7238 (7036 to 7310) | 7.1 | 8.3 | 6.3 |
+| 4,000,000 × 1 | a range of tokens | 471 (459 to 512) | 408 (390 to 2414) | 7742 (7679 to 8081) | 16 | 19 | 7.9 |
+| 4,000 × 1,000 | a run of the rows of every partition | 301 (279 to 351) | 266 (258 to 287) | 3468 (3420 to 3687) | 12 | 13 | 11 |
+| 4,000 × 1,000 | partitions of all tokens | 277 (207 to 322) | 202 (190 to 215) | 3301 (3299 to 3414) | 12 | 16 | 15 |
+| 1,000,000 × 1 | the same rows | 6764 (5985 to 8527) | 6594 (5935 to 8731) | 3008 (2889 to 3495) | 0.44 | 0.46 | 0.46 |
+
+#### Observations
+
+- The filter costs a compaction that copies partitions 47 ns each where the tokens of the sstables interleave and 36
+  where they do not, about a half of what it did, and the whole compaction of single-row partitions takes 17% and 38%
+  less. About a half of what is left are the bits of the filter, and the rest the lists and the estimator.
+- The price is a component that is a tenth of the data where partitions are as small as they get. It is not read by
+  anything but compactions and an sstable that is opened without its filter.
+- What writing across pages gives is size: the compactions that copy take 4 to 13% less as well, as there is less to
+  copy, in longer pieces. It does not make a trie faster to build where there is nothing to copy: hardly any of that
+  time goes to the layout.
+- What it costs is a part of a page per read that has nothing but the upper levels in memory, next to the page that
+  is read anyway.
+- Not done: where one sstable alone has all the tokens of a part of the filter, the part and its stretch of the list
+  could be copied as they are, which would leave little of the cost of the filter for ranges of tokens. Not measured:
+  reads from a disk with either layout.
 
 ### 2026-12-25: nodes made from the nodes of several sources
 
