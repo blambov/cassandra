@@ -216,6 +216,92 @@ trials, and compare entries by their ratios to `bti`, which come from the same r
 
 ## Results
 
+### 2026-12-26: quotient filters that are merged
+
+The format as of "Take whole lanes of quotient filters where only one source has tokens". What changed since the entry
+below:
+
+- The filter of a trie sstable is a quotient filter, which is in the order of the tokens ("Make the filters of trie
+  sstables quotient filters"). Its file has the first 48 bits of every token: the ones that the chance of a false
+  positive asks for are loaded, the rest are an extension that only compactions read. The filter of what a compaction
+  writes is merged from the ones of its sources, cut to the range of the result and without the partitions that were
+  dropped. The component with the lists of tokens is gone, and so are the bloom filters that were made of them.
+- Where only one source has tokens, the lanes of 65,536 tokens that a filter consists of are copied as they are stored
+  ("Take whole lanes of quotient filters where only one source has tokens").
+- The estimator of the number of keys is no longer given the tokens of the partitions that are copied: it is the union
+  of the ones of the sources.
+
+Setup as in the entry below. The code of that entry ("before") and this one ("after") were run in turns.
+
+#### Compactions
+
+Of four sstables of 1,000,000 rows each into one, without the sync of the files, ms:
+
+| partitions × rows | each sstable has | before | after | without a filter |
+|---|---|---|---|---|
+| 4,000,000 × 1 | partitions of all tokens | 799 (781 to 866) | 761 (734 to 930) | 629 (622 to 731) |
+| 4,000,000 × 1 | a range of tokens (`separateRanges`) | 320 (307 to 344) | 209 (197 to 368) | 177 (175 to 197) |
+| 4,000 × 1,000 | a run of the rows of every partition | 215 (207 to 284) | 231 (202 to 278) | |
+| 4,000 × 1,000 | partitions of all tokens (`separatePartitions`) | 157 (146 to 209) | 153 (146 to 184) | |
+| 1,000,000 × 1 | the same rows (`overlap=1`) | 6177 (6006 to 6708) | 6290 (5919 to 7083) | |
+
+The first two lines are of two trials each before and after. The filter thus costs the first compaction 33 ns per
+partition over the same one without a filter, where it was 42, and the second 8 where it was 36.
+
+In isolation (`PartitionKeyFilterBench`, 4,000,000 tokens, a chance of 0.01), it takes 25 ns per token to merge the
+filters of four sources whose tokens interleave, and 27 to make a filter of keys that are in order. A bloom filter
+takes 72.
+
+#### The filter
+
+For 4,000,000 partitions and a chance of 0.01, next to the bloom filter that `bti` has:
+
+| | before | after | bloom filter |
+|---|---|---|---|
+| in files, bytes | 28,157,590 | 14,579,264 | 5,000,016 |
+| in files, bits per partition | 56.3 | 29.2 | 10.0 |
+| in memory, bits per partition | 11.0 | 10.2 | 10.0 |
+| passes, of the keys that are not there | 0.65% | 0.70% | 0.95% |
+
+Look-ups on one thread, ns:
+
+| keys in the filter | key | before | after | bloom filter |
+|---|---|---|---|---|
+| 100,000 | not there | 24 | 43 | 56 |
+| 100,000 | there | 25 | 50 | 54 |
+| 10,000,000 | not there | 80 | 118 to 127 | 111 |
+| 10,000,000 | there | 95 | 132 to 143 | 121 |
+
+#### Against `bti`
+
+With the sync of the files, ms:
+
+| partitions × rows | each sstable has | trie | bti, cursors | bti / trie | bti / trie in the entry below |
+|---|---|---|---|---|---|
+| 4,000,000 × 1 | partitions of all tokens | 888 (865 to 1008) | 6892 (6490 to 7700) | 7.8 | 7.1 |
+| 4,000,000 × 1 | a range of tokens | 352 (337 to 577) | 6539 (6363 to 8005) | 19 | 16 |
+| 4,000 × 1,000 | a run of the rows of every partition | 282 (264 to 417) | 3164 (2954 to 3373) | 11 | 12 |
+| 4,000 × 1,000 | partitions of all tokens | 199 (196 to 206) | 3210 (3049 to 4240) | 16 | 12 |
+
+The trials of the trie format were made after the disk had rested for six minutes. In ones that were made in turns with
+the ones of `bti`, it took 916, 686, 273 and 208 ms.
+
+#### Observations
+
+- What was not done in the entry below is what makes the difference: where every sstable has a range of tokens, the
+  filter is copied like the data, and the compaction takes a third less. Where the tokens interleave it takes 5% less:
+  merging the filters costs little less than merging the lists and making bloom filters of them did.
+- The filter takes half of the space that it took with the lists, in one component instead of two.
+- Looking up a key takes longer than it did, by 20 to 25 ns where the filter fits the caches and by about 40 where it
+  does not, which is about as long as in a bloom filter. A look-up in a trie of 2,000,000 keys that is in memory takes
+  1.1 µs.
+- The extension, 19 bits per partition, is kept in memory from when the filter is made to when it is saved, which is as
+  soon as the last partition is written. The lists were written as they were merged. Where the limit of the memory of
+  filters (`cassandra.bf.max_memory_mb`) does not allow for the extension, the filter is saved without it, and the next
+  compaction walks all partitions and makes a filter of their keys.
+- A compaction whose results can end at any partition, such as the ones of the leveled strategy, walks all partitions,
+  and does not gain from this.
+
 ### 2026-12-26: filters made of the tokens that the sources keep, and a layout across pages
 
 The format as of "Copy pieces of stored tries that are in two buffers of their file". What changed since the entry
