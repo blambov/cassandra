@@ -1142,7 +1142,7 @@ public enum CassandraRelevantProperties
     SSTABLE_COMPRESSION_SELECTOR_CLASS("cassandra.sstable.compression.selector.class", DefaultCompressionSelector.class.getName()),
     /**
      * The type of partition key filter to create for sstables, "bloom" or "quotient". Existing filter files of both types
-     * are readable regardless of this setting.
+     * are readable regardless of this setting. Sstables of the trie format have quotient filters with either.
      */
     SSTABLE_FILTER_TYPE("cassandra.sstable.filter_type", "bloom"),
     SSTABLE_FORMAT_DEFAULT("cassandra.sstable.format.default"),

@@ -66,8 +66,9 @@ import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.SSTableReadsListener.SelectionReason;
 import org.apache.cassandra.io.sstable.SSTableReadsListener.SkippingReason;
-import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.PartitionTrieSource;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileDataInput;
@@ -78,6 +79,8 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
+import org.apache.cassandra.utils.QuotientFilter;
+import org.apache.cassandra.utils.QuotientFilterBuilder;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.memory.HeapCloner;
 
@@ -661,24 +664,16 @@ public class TrieTableReader extends SSTableReaderWithFilter implements Partitio
     }
 
     @Override
-    protected IFilter loadFilter() throws IOException
-    {
-        return TrieFormat.filterLoader(getPartitioner()).load(descriptor);
-    }
-
-    @Override
     protected long computeExpectedBloomFilterMemorySize()
     {
         double chance = metadata().params.bloomFilterFpChance;
-        if (TokenFilter.isUsedWith(getPartitioner()))
-            chance = TokenFilter.chanceToMakeFor(chance);
-        return FilterFactory.getFilterOffHeapSize(estimatedKeys(), chance);
+        return QuotientFilter.supports(getPartitioner()) && FilterComponent.shouldUseBloomFilter(chance)
+               ? QuotientFilterBuilder.offHeapSize(estimatedKeys(), chance)
+               : FilterFactory.getFilterOffHeapSize(estimatedKeys(), chance);
     }
 
     // Clones
 
-    /// The filter must be one that this format uses for the table, i.e. one of tokens where [TokenFilter] is used,
-    /// or one that passes everything.
     @Override
     public TrieTableReader cloneAndReplace(IFilter filter)
     {

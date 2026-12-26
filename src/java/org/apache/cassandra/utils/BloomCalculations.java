@@ -108,8 +108,8 @@ public class BloomCalculations
      */
     public static class BloomSpecification
     {
-        public final int K; // number of hash functions.
-        public final int bucketsPerElement;
+        final int K; // number of hash functions.
+        final int bucketsPerElement;
 
         public BloomSpecification(int k, int bucketsPerElement)
         {

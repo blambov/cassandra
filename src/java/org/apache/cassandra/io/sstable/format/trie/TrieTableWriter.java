@@ -72,13 +72,10 @@ import org.apache.cassandra.db.tries.OnDiskNodeWriter;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.IPartitioner;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
-import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
-import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.StorageHandler;
@@ -94,19 +91,21 @@ import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
-import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.utils.BloomFilter;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.QuotientFilter;
+import org.apache.cassandra.utils.QuotientFilterBuilder;
+import org.apache.cassandra.utils.QuotientFilterMerger;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.cassandra.utils.concurrent.Transactional;
 
 import static com.google.common.base.Preconditions.checkNotNull;
@@ -364,19 +363,10 @@ public class TrieTableWriter extends SSTableWriter
             first = key;
     }
 
-    /// Gives the key of a partition to the filter and to the estimator of the number of keys. Where the filter is
-    /// one of tokens, both are given the token, which is all that is known of the partitions that are taken in the
-    /// form that they are stored in, and the estimator must be given the same for a partition by every sstable
-    /// that has it.
     private void addKey(DecoratedKey key)
     {
-        if (filterWriter.ofTokens())
-            filterWriter.present(key.getToken().getLongValue());
-        else
-        {
-            metadataCollector.addKey(key.getKey());
-            filterWriter.keys.add(key);
-        }
+        metadataCollector.addKey(key.getKey());
+        filterWriter.filter().add(key);
     }
 
     /// The checks that the writers of the row formats make of a key (see `SortedTableWriter#verifyPartition`).
@@ -775,9 +765,9 @@ public class TrieTableWriter extends SSTableWriter
             if (TrieBackedPartition.isPartitionBoundary(content))
             {
                 --partitionsReached;
-                // Nothing is left of the partition. A source can still have its token, see FilterWriter.
+                // Nothing is left of the partition, whose sources still have it in their filters.
                 if (content instanceof PartitionTrieSections.Marker)
-                    filterWriter.dropped(((PartitionTrieSections.Marker) content).key().getToken());
+                    filterWriter.dropped(((PartitionTrieSections.Marker) content).key());
             }
             serializer.dropped(content);
         }
@@ -815,8 +805,7 @@ public class TrieTableWriter extends SSTableWriter
             else
             {
                 storedPartitionsSize += length;
-                // Whole partitions, whose keys are not seen. A filter of tokens has theirs from the lists of the
-                // sources (see FilterWriter).
+                // Whole partitions, whose keys are not seen. The filter has them from the ones of the sources.
                 if (first == null)
                     firstKeyUnknown = true;
                 lastKeyUnknown = true;
@@ -824,12 +813,7 @@ public class TrieTableWriter extends SSTableWriter
                 // node, ahead of the partitions that it finds below the node's other children.
                 if (node >= 0)
                     lastKeyBehindTaken = true;
-                // A partition with the token that the walk is under can have been dropped, and take the token out,
-                // which is then to stay for what is taken here. What is taken where the walk is not under a token
-                // yet is all that there is with its tokens, and can be ahead of partitions with lower ones.
-                int walkDepth = node >= 0 ? pathLength - 1 : pathLength;
-                if (walkDepth >= TokenFilter.TOKEN_END && filterWriter.ofTokens())
-                    filterWriter.present(TokenFilter.token(path));
+                filterWriter.storedTaken(path, node >= 0 ? pathLength - 1 : pathLength);
             }
             serializer.storedTaken(source, node, path, pathLength, length);
         }
@@ -965,10 +949,10 @@ public class TrieTableWriter extends SSTableWriter
     ///
     /// What the sections present in the form that it is stored in is taken in that form (see
     /// [OnDiskDeletionAwareTrieWriter]), and does not pass through the collectors: see [#collectStored] for what
-    /// the statistics are given in its place. Whole partitions are only taken if the sstable has no filter to make
-    /// of their keys: none at all, or one of their tokens ([TokenFilter]), which is made of the tokens that the
-    /// sstables which they are taken from have kept ([StoredTokens]). If one of these sstables has not, as it was
-    /// written when the table had no filter, the walk goes into every partition.
+    /// the statistics are given in its place. Whole partitions are only taken if the sstable needs no keys for its
+    /// filter: because it has none, or because all sstables that they are taken from have filters that can be merged
+    /// ([QuotientFilterMerger]). If one of these does not, e.g. as it was written when the table had no filter, the
+    /// walk goes into every partition. So it does if the section can end before any of them.
     @Override
     public void append(PartitionTrieSections partitions, PartitionTrieSections.SectionEnd end)
     {
@@ -995,19 +979,17 @@ public class TrieTableWriter extends SSTableWriter
         double rowsPerByte = storedSourcesSize > 0 ? (double) storedSourcesRows / storedSourcesSize : 0;
         double cellsPerByte = storedSourcesSize > 0 ? (double) storedSourcesCells / storedSourcesSize : 0;
 
-        // A filter of keys is made of the keys of all partitions, which the ones that are taken whole do not give.
-        // One of tokens is made of the tokens that the sources of what can be taken have kept, if all of them have.
-        // The first partition of a section is walked, so no token of the section is before its token.
-        StoredTokens.Tokens sourceTokens = filterWriter.ofTokens() ? sourceTokens(storedSources, partitions.nextKey().getToken()) : null;
-        PartitionTrieSections.SectionEnd sectionEnd = !filterWriter.hasFilter() || sourceTokens != null
-                                                      ? end
-                                                      : end::endsBefore;
+        // No section ends before its first partition. If this has to be shown nevertheless, so have all others.
+        DecoratedKey nextKey = partitions.nextKey();
+        byte[] nextPath = ByteSourceInverse.readBytes(nextKey.asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION));
+        boolean needsKeys = end.needsPartitionsUnder(nextPath, nextPath.length)
+                            || !filterWriter.mergeFilters(storedSources, nextKey);
+        PartitionTrieSections.SectionEnd sectionEnd = needsKeys ? end::endsBefore : end;
 
         sectionsBeingWritten = partitions;
         ContentCollector collector;
         try
         {
-            filterWriter.startSection(sourceTokens);
             PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers(TrieFormat.storedForm(descriptor.version, header.columns()));
             collector = new ContentCollector(serializers.live(), () -> false, rowsPerByte, cellsPerByte);
             OnDiskDeletionAwareTrieWriter.write(partitions.nextSection(sectionEnd),
@@ -1020,16 +1002,10 @@ public class TrieTableWriter extends SSTableWriter
             boolean hasStored = partitions.sectionHasStored();
             if (firstKeyUnknown || lastKeyUnknown)
                 readUnknownKeys();
-            // The tokens of the sources up to the one of the last partition are the ones of this section that
-            // have not been told otherwise.
             if (last != null)
-                filterWriter.endSection(last.getToken());
+                filterWriter.sectionEnded(last);
             if (hasStored)
-            {
-                // Different partitions can have one token, so this can be a few less than the partitions taken whole.
-                long storedTokens = sourceTokens != null ? Math.max(1, filterWriter.tokens() - partitionsAppended) : -1;
-                collectStored(storedSources, storedSourcesSize, collector.storedPartitionsSize, storedTokens, rowsPerByte, cellsPerByte);
-            }
+                collectStored(storedSources, storedSourcesSize, collector.storedPartitionsSize, rowsPerByte, cellsPerByte);
         }
         catch (IOException e)
         {
@@ -1044,65 +1020,30 @@ public class TrieTableWriter extends SSTableWriter
         finally
         {
             sectionsBeingWritten = null;
-            filterWriter.leaveSection();
-            FileUtils.closeQuietly(sourceTokens);
         }
 
         if (first != null)
         {
             metadataCollector.updateClusteringValuesByBoundOrBoundary(ClusteringBound.TOP);
             metadataCollector.updateClusteringValuesByBoundOrBoundary(ClusteringBound.BOTTOM);
+            completeFilter();
         }
+        else
+            filterWriter.restart();
         trieWriting.wholeTrieWritten(first != null);
-    }
-
-    /// The tokens of the given sstables from the given one on, which the filter is made of where partitions of these
-    /// sstables are taken in the form that they are stored in, without their keys being seen. Null if one of the
-    /// sstables has none, as it was written without a filter, or if they cannot be read: whole partitions are then
-    /// not taken. (The compaction fails if some of them turn out to be damaged further on, as it does for any other
-    /// component. One that is deleted is done without.)
-    private StoredTokens.Tokens sourceTokens(Collection<SSTableReader> sources, Token first)
-    {
-        List<StoredTokens.Source> opened = new ArrayList<>(sources.size());
-        StoredTokens.Tokens tokens = null;
-        try
-        {
-            for (SSTableReader source : sources)
-            {
-                File file = source.descriptor.fileFor(TrieFormat.Components.TOKENS);
-                if (!file.exists())
-                    return null;
-                opened.add(new StoredTokens.Source(file));
-            }
-            StoredTokens.Tokens union = StoredTokens.Tokens.union(opened);
-            union.seek(first.getLongValue());
-            tokens = union;
-        }
-        catch (IOException | CorruptSSTableException | FSReadError e)
-        {
-            logger.warn("Could not read the tokens of the sources of {}; partitions will not be taken whole", descriptor, e);
-        }
-        finally
-        {
-            if (tokens == null)
-                opened.forEach(StoredTokens.Source::close);
-        }
-        return tokens;
     }
 
     /// Gives the collector of the statistics what stands for the content that was taken in the form that its source
     /// stores it in, which the collector was not given: the bounds of the times of the sstables that it can come
     /// from, whatever of them was taken, and for the partitions that were taken whole, whose size was
     /// `storedPartitionsSize` in all, the share of the rows and cells of these sstables that this size is of
-    /// theirs. The partitions are counted by their tokens if the filter has them (`storedPartitionTokens`, which is
-    /// negative if not). Otherwise they are the same share of the ones of these sstables, and the estimator of the
-    /// number of keys is given all keys of these sstables. (The rows and cells that were taken as parts of
-    /// partitions are counted with their partitions.)
+    /// theirs, and all keys of these sstables for the estimator of the number of keys. The partitions are counted by
+    /// what the filter has, and are the same share as the rows if there is no filter that can tell. (The rows and
+    /// cells that were taken as parts of partitions are counted with their partitions.)
     ///
-    /// Without a filter of tokens the number of keys can thus be overestimated, by no more than these sstables
-    /// have, and the other counts are only as good as the content of these sstables is uniform.
-    private void collectStored(Collection<SSTableReader> sources, long sourcesSize, long storedPartitionsSize, long storedPartitionTokens,
-                               double rowsPerByte, double cellsPerByte)
+    /// The estimator can thus have more keys than the sstable, by no more than these sstables have, and the other
+    /// counts are only as good as the content of these sstables is uniform.
+    private void collectStored(Collection<SSTableReader> sources, long sourcesSize, long storedPartitionsSize, double rowsPerByte, double cellsPerByte)
     {
         long sourcesKeys = 0;
         for (SSTableReader source : sources)
@@ -1113,16 +1054,16 @@ public class TrieTableWriter extends SSTableWriter
         if (storedPartitionsSize <= 0 || sourcesSize <= 0)
             return;
 
-        long partitions = storedPartitionTokens >= 0
-                          ? storedPartitionTokens
-                          : Math.max(1, Math.round((double) sourcesKeys * storedPartitionsSize / sourcesSize));
+        // Different partitions can have one token, so this can be a few less than there are.
+        long filterTokens = filterWriter.mergedTokens();
+        long partitions = Math.max(1, filterTokens >= 0
+                                      ? filterTokens - partitionsAppended
+                                      : Math.round((double) sourcesKeys * storedPartitionsSize / sourcesSize));
         metadataCollector.addUncollectedPartitions(partitions,
                                                    storedPartitionsSize,
                                                    Math.round(storedPartitionsSize * rowsPerByte),
                                                    Math.round(storedPartitionsSize * cellsPerByte));
         partitionsAppended += partitions;
-        if (storedPartitionTokens >= 0)
-            return;
 
         for (SSTableReader source : sources)
         {
@@ -1232,6 +1173,12 @@ public class TrieTableWriter extends SSTableWriter
     // Completion
 
     @Override
+    protected void completeFilter()
+    {
+        filterWriter.complete();
+    }
+
+    @Override
     protected SSTableWriter.TransactionalProxy txnProxy()
     {
         // In the order of this list, the trie is completed before the data file is, and is stopped before the data
@@ -1272,7 +1219,6 @@ public class TrieTableWriter extends SSTableWriter
         FileHandle dataFile = null;
         try
         {
-            // before the metadata are put together: the estimator of the number of keys gets the last tokens with it
             filter = filterWriter.filter().sharedCopy();
             TrieTableReader.Builder builder = unbuildTo(new TrieTableReader.Builder(descriptor), true).setMaxDataAge(maxDataAge)
                                                                                                      .setSerializationHeader(header)
@@ -1465,223 +1411,154 @@ public class TrieTableWriter extends SSTableWriter
         }
     }
 
-    /// The bloom filter of the partitions of the sstable, saved when the writer is prepared for commit: one of
-    /// their tokens where the format uses such filters (see [TokenFilter]), and of their keys otherwise.
+    /// The filter of the partitions of the sstable: a quotient filter if the partitioner is one that they can be used
+    /// with, and a bloom filter otherwise.
     ///
-    /// A filter of tokens is made of tokens that come in their order, and with it the list of these tokens that the
-    /// sstable keeps ([StoredTokens]). The partitions that are appended, flushed or walked give theirs in that
-    /// order. The ones that a compaction takes from its sources in the form that they are stored in do not: their
-    /// tokens are among the ones that the sources have kept, of which the writer of a section of a compaction
-    /// takes the ones of its section ([#startSection], [StoredTokens.Section]).
+    /// The partitions that are appended, flushed or walked add their keys. The ones that a compaction takes from its
+    /// sources in the form that they are stored in do not show them, and are among what the filters of these sources
+    /// have between the keys that are added ([QuotientFilterBuilder]).
     private final class FilterWriter extends Transactional.AbstractTransactional implements Transactional
     {
-        /// The filter if it is one of keys, or what passes everything if the sstable has no filter; null if it is
-        /// one of tokens.
-        final IFilter keys;
-        /// What makes the filter if it is one of tokens.
-        private TokenFilter.Builder tokenBuilder;
-        private StoredTokens.Writer tokenWriter;
-        private final double chance;
-        private final boolean failOnMemoryLimit;
-        /// The filter of tokens, once it is made.
-        private IFilter built;
+        /// The length of the beginning of the path of a partition that gives all that quotient filters keep of its
+        /// token: the separator that precedes the first component of a key, and the first bytes of the token.
+        private static final int TOKEN_END = 1 + QuotientFilter.PRECISION / Byte.SIZE;
 
-        /// The tokens of the section of a compaction that is being written, null if no section is or if the filter
-        /// is given all of its tokens.
-        private StoredTokens.Section section;
+        private final TableMetadata metadata;
+        private final OperationType operationType;
+        private final long keyCount;
+        private final boolean hasFilter;
+        /// The filter, null until something is to be added to it.
+        private IFilter filter;
+        /// The same if it is made of the filters of other sstables too, null if not.
+        private QuotientFilterBuilder merged;
+        private boolean completed;
 
         FilterWriter(Builder builder)
         {
-            TableMetadata metadata = builder.getTableMetadataRef().getLocal();
-            chance = metadata.params.bloomFilterFpChance;
-            failOnMemoryLimit = !(builder.getOperationType() == OperationType.FLUSH && BloomFilter.ignoreMemoryLimitOnFlush());
+            metadata = builder.getTableMetadataRef().getLocal();
+            operationType = builder.getOperationType();
+            keyCount = builder.getKeyCount();
             // The parameters of the table can have changed since the components were chosen.
-            if (!builder.getComponents().contains(Components.FILTER) || !FilterComponent.shouldUseBloomFilter(chance))
-                keys = FilterFactory.AlwaysPresent;
-            else if (TokenFilter.isUsedWith(metadata.partitioner))
-            {
-                keys = null;
-                newTokenBuilder();
-            }
-            else
-                keys = FilterFactory.getFilterForWrite(builder.getKeyCount(), chance, builder.getOperationType(), metadata.partitioner, null);
+            hasFilter = builder.getComponents().contains(Components.FILTER)
+                        && FilterComponent.shouldUseBloomFilter(metadata.params.bloomFilterFpChance);
         }
 
-        private void newTokenBuilder()
-        {
-            if (components().contains(TrieFormat.Components.TOKENS))
-                tokenWriter = new StoredTokens.Writer(descriptor.fileFor(TrieFormat.Components.TOKENS));
-            tokenBuilder = new TokenFilter.Builder(chance, failOnMemoryLimit, this::lane);
-        }
-
-        /// Takes the tokens of a lane of the filter, which are the next tokens of the sstable in their order: the
-        /// estimator of the number of keys is given them, a lane at a time, and they are written down.
-        private void lane(long[] lane, int count) throws IOException
-        {
-            for (int i = 0; i < count; ++i)
-                metadataCollector.addKeyHash(TokenFilter.estimatorHash(lane[i]));
-            if (tokenWriter != null)
-                tokenWriter.lane(lane, count);
-        }
-
-        /// Whether the sstable has a filter.
-        boolean hasFilter()
-        {
-            return keys != FilterFactory.AlwaysPresent;
-        }
-
-        /// Whether the filter is one of tokens.
-        boolean ofTokens()
-        {
-            return keys == null;
-        }
-
-        /// The number of different tokens that a filter of tokens has been given.
-        long tokens()
-        {
-            return tokenBuilder.tokens();
-        }
-
-        private FSWriteError failed(IOException e)
-        {
-            return new FSWriteError(e, descriptor.fileFor(TrieFormat.Components.TOKENS));
-        }
-
-        /// Gives a filter of tokens the token of something that the sstable has, which must be no less than any that
-        /// it was given before.
-        void present(long token)
-        {
-            try
-            {
-                if (section != null)
-                    section.present(token);
-                else
-                    tokenBuilder.add(token);
-            }
-            catch (IOException e)
-            {
-                throw failed(e);
-            }
-        }
-
-        /// Tells that nothing was left of a partition with the given token that was walked. Without sources to
-        /// take tokens from this does nothing: the token was not given.
-        void dropped(Token token)
-        {
-            if (section == null)
-                return;
-            try
-            {
-                section.dropped(token.getLongValue());
-            }
-            catch (IOException e)
-            {
-                throw failed(e);
-            }
-        }
-
-        /// Starts a section of a compaction whose partitions can be taken from sources with the given tokens, the
-        /// first of which is no less than the one of the first partition of the section. Null if whole partitions
-        /// are not taken, or no tokens are needed for them.
-        void startSection(StoredTokens.Tokens sourceTokens)
-        {
-            section = sourceTokens != null ? new StoredTokens.Section(sourceTokens, tokenBuilder) : null;
-        }
-
-        /// Ends the section: the tokens of the sources up to the given one, which is the one of the last partition
-        /// of the section, are its tokens, but for the ones that were dropped.
-        void endSection(Token last)
-        {
-            if (section == null)
-                return;
-            try
-            {
-                section.end(last.getLongValue());
-            }
-            catch (IOException e)
-            {
-                throw failed(e);
-            }
-        }
-
-        /// Lets go of the tokens of the sources, whether or not the section was ended: it is not if nothing is left
-        /// of any of its partitions, and then has no tokens.
-        void leaveSection()
-        {
-            section = null;
-        }
-
-        /// Forgets the tokens that a filter of tokens was given, which are to be given again from the first.
-        void restart()
-        {
-            if (!ofTokens())
-                return;
-            try
-            {
-                tokenBuilder.close();
-                if (tokenWriter != null)
-                    tokenWriter.restart();
-                tokenWriter = null;
-                newTokenBuilder();
-            }
-            catch (IOException e)
-            {
-                throw failed(e);
-            }
-        }
-
-        /// The filter of the sstable, after which it can be given nothing more.
         IFilter filter()
         {
-            if (keys != null)
-                return keys;
-            if (built != null)
-                return built;
-            try
+            if (filter == null)
+                filter = newFilter();
+            return filter;
+        }
+
+        private IFilter newFilter()
+        {
+            double chance = metadata.params.bloomFilterFpChance;
+            if (!hasFilter)
+                return FilterFactory.AlwaysPresent;
+            if (QuotientFilter.supports(metadata.partitioner))
+                return FilterFactory.getQuotientFilterForWrite(chance, operationType, null);
+            return FilterFactory.getFilterForWrite(keyCount, chance, operationType, metadata.partitioner, null);
+        }
+
+        /// Prepares for partitions of the given sstables to be taken without their keys. Returns false if the filter
+        /// needs these, as it cannot be made of the ones of the sstables. Nothing can have been added before.
+        ///
+        /// What the filters of the sstables have before the first token that is given is left out. The first partition
+        /// of a section is always walked, so this is what belongs to earlier sections.
+        ///
+        /// @param firstKey the first partition of the section
+        boolean mergeFilters(Collection<SSTableReader> sources, DecoratedKey firstKey)
+        {
+            if (!hasFilter)
+                return true;
+            if (!QuotientFilter.supports(metadata.partitioner))
+                return false;
+
+            checkState(filter == null, "The filter of %s has been started", descriptor);
+            List<File> files = new ArrayList<>(sources.size());
+            for (SSTableReader source : sources)
+                if (source.getLast().compareTo(firstKey) >= 0)
+                    files.add(source.descriptor.fileFor(Components.FILTER));
+            QuotientFilterMerger merger = QuotientFilterMerger.open(files);
+            if (merger == null)
+                return false;
+
+            filter = merged = FilterFactory.getQuotientFilterForWrite(metadata.params.bloomFilterFpChance, operationType, merger);
+            return true;
+        }
+
+        /// The number of different tokens in the filter, as far as it keeps them, if it is made of the filters of
+        /// other sstables. Negative if not, or if it could not be made.
+        long mergedTokens()
+        {
+            return merged != null ? merged.tokenCount() : -1;
+        }
+
+        /// Tells that nothing was left of a partition that was walked.
+        void dropped(DecoratedKey key)
+        {
+            if (merged != null)
+                merged.skip(key);
+        }
+
+        /// Tells that whole partitions were taken from a source in the form that they are stored in, when the walk had
+        /// come to the given depth of the path.
+        void storedTaken(byte[] path, int depth)
+        {
+            // A partition with the token that the walk is under can have been dropped, which must not take the token
+            // from what is taken here. What is taken where the walk is not under a token yet is all that there is with
+            // its tokens, and can be ahead of partitions with lower ones.
+            if (merged == null || depth < TOKEN_END)
+                return;
+            long token = 0;
+            for (int i = 1; i < TOKEN_END; ++i)
+                token = (token << Byte.SIZE) | (path[i] & 0xFF);
+            // The first bit is flipped in paths to make the bytes compare as the signed values do.
+            merged.add((token << (Long.SIZE - QuotientFilter.PRECISION)) ^ Long.MIN_VALUE);
+        }
+
+        /// Tells that a section of a compaction is complete, and what its last partition is.
+        void sectionEnded(DecoratedKey last)
+        {
+            if (merged != null)
+                merged.addThrough(last);
+        }
+
+        /// Forgets the keys that were added and the filters that were to be merged.
+        void restart()
+        {
+            if (filter != null)
+                filter.close();
+            filter = null;
+            merged = null;
+        }
+
+        /// Saves the filter, to which nothing can be added after this.
+        void complete()
+        {
+            if (completed)
+                return;
+
+            IFilter filter = filter();
+            filter.complete();
+            if (components().contains(Components.FILTER))
             {
-                built = tokenBuilder.build();
-                if (built == null)
+                try
                 {
-                    logger.error("Failed to create the bloom filter of {} with {} tokens: ({}) - " +
-                                 "continuing but this will have severe performance implications. Consider increasing FP chance " +
-                                 "(bloom_filter_fp_chance) or increasing system ram space or " +
-                                 "lowering number of sstables through compaction",
-                                 descriptor, tokenBuilder.tokens(), tokenBuilder.failure().getMessage());
-                    FilterFactory.metrics.incrementOOMError();
-                    built = FilterFactory.AlwaysPresent;
+                    FilterComponent.save(filter, descriptor, true);
                 }
-                return built;
+                catch (IOException ex)
+                {
+                    throw new FSWriteError(ex, descriptor.fileFor(Components.FILTER));
+                }
             }
-            catch (IOException e)
-            {
-                throw failed(e);
-            }
+            completed = true;
         }
 
         @Override
         protected void doPrepare()
         {
-            IFilter filter = filter();
-            try
-            {
-                if (tokenWriter != null)
-                    tokenWriter.finish();
-            }
-            catch (IOException e)
-            {
-                throw failed(e);
-            }
-
-            if (!components().contains(Components.FILTER))
-                return;
-            try
-            {
-                FilterComponent.save(filter, descriptor, true);
-            }
-            catch (IOException ex)
-            {
-                throw new FSWriteError(ex, descriptor.fileFor(Components.FILTER));
-            }
+            complete();
         }
 
         @Override
@@ -1699,15 +1576,7 @@ public class TrieTableWriter extends SSTableWriter
         @Override
         protected Throwable doPostCleanup(Throwable accumulate)
         {
-            if (tokenBuilder != null)
-                tokenBuilder.close();
-            if (tokenWriter != null)
-                tokenWriter.close();
-            if (keys != null)
-                accumulate = keys.close(accumulate);
-            if (built != null)
-                accumulate = built.close(accumulate);
-            return accumulate;
+            return filter != null ? filter.close(accumulate) : accumulate;
         }
     }
 
@@ -1731,14 +1600,8 @@ public class TrieTableWriter extends SSTableWriter
             Set<Component> components = new HashSet<>(getComponents());
             if (components.remove(Components.COMPRESSION_INFO))
                 components.add(Components.CRC);
-            TableMetadata metadata = getTableMetadataRef().getLocal();
-            if (FilterComponent.shouldUseBloomFilter(metadata.params.bloomFilterFpChance))
-            {
+            if (FilterComponent.shouldUseBloomFilter(getTableMetadataRef().getLocal().params.bloomFilterFpChance))
                 components.add(Components.FILTER);
-                // What the filter is made of, for the compactions of the sstable to make theirs of.
-                if (TokenFilter.isUsedWith(metadata.partitioner))
-                    components.add(TrieFormat.Components.TOKENS);
-            }
             return setComponents(components);
         }
 

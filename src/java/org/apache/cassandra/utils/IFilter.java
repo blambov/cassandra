@@ -52,6 +52,15 @@ public interface IFilter extends SharedCloseable
 
     long serializedSize(boolean oldSerializationFormat);
 
+    /**
+     * The size of the file that the filter was read from or saved to. It can have more than {@link #serialize} writes, if
+     * filters do not keep everything that they save.
+     */
+    default long fileSize(boolean oldSerializationFormat)
+    {
+        return serializedSize(oldSerializationFormat);
+    }
+
     void serialize(DataOutputStreamPlus out, boolean oldSerializationFormat) throws IOException;
 
     void close();

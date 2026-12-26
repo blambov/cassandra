@@ -68,7 +68,7 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
     static final int LANE_TOKENS = 1 << 16;
 
     /** The number of leading bits of tokens that are kept for merging. */
-    static final int PRECISION = 48;
+    public static final int PRECISION = 48;
     static final int UNIT_SHIFT = Long.SIZE - PRECISION;
 
     static final int HEADER_BYTES = 4 * Integer.BYTES + Long.BYTES;
@@ -80,14 +80,17 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
 
     private final Lane[] lanes;
     private final long[] firstTokens;
+    private final boolean mergeable;
 
     /**
+     * @param mergeable whether the file of the filter has the extension
      * @param resources what owns the memory of the lanes, to be closed with the last copy of the filter
      */
-    QuotientFilter(Lane[] lanes, AutoCloseable... resources)
+    QuotientFilter(Lane[] lanes, boolean mergeable, AutoCloseable... resources)
     {
         super(resources);
         this.lanes = lanes;
+        this.mergeable = mergeable;
         this.firstTokens = new long[lanes.length];
         for (int i = 0; i < lanes.length; ++i)
             firstTokens[i] = lanes[i].first;
@@ -97,6 +100,7 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
     {
         super(copy);
         this.lanes = copy.lanes;
+        this.mergeable = copy.mergeable;
         this.firstTokens = copy.firstTokens;
     }
 
@@ -196,6 +200,16 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
     public long serializedSize(boolean oldSerializationFormat)
     {
         return serializedSize(lanes, lanes.length, null);
+    }
+
+    @Override
+    public long fileSize(boolean oldSerializationFormat)
+    {
+        long size = serializedSize(oldSerializationFormat);
+        if (mergeable)
+            for (Lane lane : lanes)
+                size += lane.extensionByteSize();
+        return size;
     }
 
     /**
@@ -430,7 +444,7 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
             lanes.close();
             throw t;
         }
-        return new QuotientFilter(lanes.toArray(), lanes);
+        return new QuotientFilter(lanes.toArray(), header.hasExtension, lanes);
     }
 
     /** Lanes and the ownership of their memory. */

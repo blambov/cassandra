@@ -319,7 +319,7 @@ public abstract class SSTableReaderWithFilter extends SSTableReader
 
     public long getFilterSerializedSize()
     {
-        return filter.serializedSize(descriptor.version.hasOldBfFormat());
+        return filter.fileSize(descriptor.version.hasOldBfFormat());
     }
 
     public long getFilterOffHeapSize()

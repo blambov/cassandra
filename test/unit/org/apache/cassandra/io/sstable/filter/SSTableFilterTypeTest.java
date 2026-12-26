@@ -160,6 +160,7 @@ public class SSTableFilterTypeTest extends CQLTester
                 assertThat(length).isGreaterThan(filter.serializedSize(false));
             else
                 assertThat(length).isEqualTo(filter.serializedSize(false));
+            assertThat(length).isEqualTo(((SSTableReaderWithFilter) sstable).getFilterSerializedSize());
 
             try (IFilter loaded = FilterComponent.load(sstable.descriptor))
             {

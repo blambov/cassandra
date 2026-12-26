@@ -44,7 +44,6 @@ import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.filter.BloomFilterMetrics;
 import org.apache.cassandra.io.sstable.format.AbstractSSTableFormat;
-import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderLoadingBuilder;
@@ -95,13 +94,13 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 /// ### Components
 ///
 /// - Data: the trie. Its root is the last thing in the file.
-/// - Statistics, Filter, Digest, CRC and TOC, as in the other formats. The filter is a bloom filter of the tokens of
-///   the partitions if the tokens of the partitioner are longs ([TokenFilter]), and one of their keys otherwise.
-/// - Tokens, where the filter is one of tokens: the tokens of the partitions in their order ([StoredTokens]). The
-///   filter of what a compaction writes is made of the tokens of its sources, so that the partitions which it takes
-///   from them in the form that they are stored in need not show their keys. A filter that is missing or damaged
-///   when an sstable is opened is made again of them, unless filters are loaded lazily, and so is one for another
-///   chance of a false positive than the table asks for if the node is set to recreate those.
+/// - Statistics, Filter, Digest, CRC and TOC, as in the other formats. The filter is always a quotient filter if the
+///   partitioner is one that these can be used with ([QuotientFilter]), and a bloom filter otherwise. The quotient
+///   filter of what a compaction writes is made of the ones of its sources, so that the partitions which it takes from
+///   them in the form that they are stored in need not show their keys. A filter that is missing or damaged is not
+///   made again when the sstable is opened. A compaction that cannot open the filter of one of its sources walks all
+///   partitions, and makes a filter of their keys. If it finds the damage later than that, its result has no filter,
+///   and the next compaction does this.
 ///
 /// There is no index component: the trie is its own index.
 public class TrieFormat extends AbstractSSTableFormat<TrieTableReader, TrieTableWriter>
@@ -116,29 +115,19 @@ public class TrieFormat extends AbstractSSTableFormat<TrieTableReader, TrieTable
 
     public static class Components extends SSTableFormat.Components
     {
-        public static class Types extends SSTableFormat.Components.Types
-        {
-            /// The tokens of the partitions, which the filters of what compactions write are made of, see
-            /// [StoredTokens].
-            public static final Component.Type TOKENS = Component.Type.createSingleton("TOKENS", "Tokens.db", true, TrieFormat.class);
-        }
-
-        public static final Component TOKENS = Types.TOKENS.getSingleton();
-
         private static final Set<Component> REQUIRED_COMPONENTS = ImmutableSet.of(DATA, STATS);
 
         private static final Set<Component> PRIMARY_COMPONENTS = ImmutableSet.of(DATA);
 
         private static final Set<Component> MUTABLE_COMPONENTS = ImmutableSet.of(STATS);
 
-        private static final Set<Component> UPLOAD_COMPONENTS = ImmutableSet.of(DATA, TOKENS, STATS);
+        private static final Set<Component> UPLOAD_COMPONENTS = ImmutableSet.of(DATA, FILTER, STATS);
 
-        private static final Set<Component> BATCH_COMPONENTS = ImmutableSet.of(DATA, FILTER, TOKENS, STATS);
+        private static final Set<Component> BATCH_COMPONENTS = ImmutableSet.of(DATA, FILTER, STATS);
 
         private static final Set<Component> ALL_COMPONENTS = ImmutableSet.of(DATA,
                                                                              STATS,
                                                                              FILTER,
-                                                                             TOKENS,
                                                                              DIGEST,
                                                                              DIGEST_CRC32C,
                                                                              DIGEST_CRC64NVME,
@@ -156,13 +145,6 @@ public class TrieFormat extends AbstractSSTableFormat<TrieTableReader, TrieTable
     public static boolean is(SSTableFormat<?, ?> format)
     {
         return format.name().equals(NAME);
-    }
-
-    /// What reads the filter component of the sstables of tables with the given partitioner: a filter of tokens
-    /// ([TokenFilter]) where the format uses these, and a filter of keys as in the other formats otherwise.
-    static FilterComponent.Loader filterLoader(IPartitioner partitioner)
-    {
-        return TokenFilter.isUsedWith(partitioner) ? TokenFilter::loadComponent : FilterComponent::load;
     }
 
     public static TrieFormat getInstance()

@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -47,6 +48,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.apache.cassandra.io.sstable.format.*;
@@ -1795,6 +1797,27 @@ public class SSTableReaderTest
 
             // in this case the cardinality is not available, so we fallback to the index summary
             assertEquals(50, SSTableReader.getApproximateKeyCount(sstables));
+        }
+    }
+
+    /** An sstable without its index may not be able to tell its number of keys, which must not limit the estimate then. */
+    @Test
+    public void testGetApproximateKeyCountWithoutIndex()
+    {
+        ColumnFamilyStore store = discardSSTables(KEYSPACE1, CF_STANDARD);
+        SSTableReader sstable = getNewSSTable(store);
+        Set<Component> components = new HashSet<>(sstable.descriptor.discoverComponents());
+        components.removeAll(ImmutableSet.of(Components.PRIMARY_INDEX, Components.SUMMARY,
+                                             BtiFormat.Components.PARTITION_INDEX, BtiFormat.Components.ROW_INDEX));
+        SSTableReader withoutIndex = SSTableReader.openNoValidation(sstable.descriptor, components, store);
+        try
+        {
+            assertEquals(50, SSTableReader.getApproximateKeyCount(Collections.singletonList(withoutIndex)));
+            assertEquals(50, SSTableReader.getApproximateKeyCount(Arrays.asList(sstable, withoutIndex)));
+        }
+        finally
+        {
+            withoutIndex.selfRef().close();
         }
     }
 

@@ -94,7 +94,7 @@ import org.apache.cassandra.utils.Throwables;
 /// number their columns as the result does ([#canCopyBranches]). What is copied can be a part of a partition, e.g. a
 /// run of rows that the other sources have nothing among, or any number of whole partitions; the latter only if the
 /// writer has no use for their keys, and if no writer switch can fall among them. A writer of trie sstables needs
-/// their keys for a bloom filter of keys, and not for the one of tokens that it makes where the tokens are longs.
+/// their keys for its filter, unless this can be made of the filters of the sources.
 ///
 /// What is copied is not walked: it is not counted among the rows and partitions that the compaction reports, and
 /// its statistics in the result are made from the ones of its sstable (see

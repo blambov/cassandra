@@ -21,13 +21,16 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.LongStream;
 
 import org.junit.After;
 import org.junit.Before;
@@ -131,6 +134,19 @@ public class QuotientFilterTest
     private static long[] truncated(long[] tokens)
     {
         return Arrays.stream(tokens).map(QuotientFilter::truncate).distinct().toArray();
+    }
+
+    /** The truncated tokens that a mergeable filter file has. */
+    public static long[] tokens(File file)
+    {
+        List<Long> tokens = new ArrayList<>();
+        try (QuotientFilterMerger merger = QuotientFilterMerger.open(List.of(file)))
+        {
+            assertThat(merger).as("%s", file).isNotNull();
+            while (merger.hasNext())
+                tokens.add(merger.next());
+        }
+        return tokens.stream().mapToLong(Long::longValue).toArray();
     }
 
     private File file(byte[] content) throws IOException
@@ -261,11 +277,17 @@ public class QuotientFilterTest
                 byte[] bytes;
                 try (QuotientFilterBuilder builder = build(tokens, fpChance))
                 {
+                    assertThat(builder.isMergeable()).isTrue();
                     bytes = serialize(builder);
+                    try (IFilter copy = builder.sharedCopy())
+                    {
+                        assertThat(copy.fileSize(false)).isEqualTo(bytes.length);
+                    }
                 }
 
                 try (IFilter read = deserialize(bytes))
                 {
+                    assertThat(read.fileSize(false)).isEqualTo(bytes.length);
                     assertContainsAll(read, tokens);
                     // outside the range of tokens there are no false positives
                     long first = QuotientFilter.truncate(tokens[0]);
@@ -276,13 +298,7 @@ public class QuotientFilterTest
                         assertThat(read.isPresent(key(last + 1))).isFalse();
                 }
 
-                List<Long> content = new ArrayList<>();
-                try (QuotientFilterMerger merger = QuotientFilterMerger.open(List.of(file(bytes))))
-                {
-                    while (merger.hasNext())
-                        content.add(merger.next());
-                }
-                assertThat(content.stream().mapToLong(Long::longValue).toArray()).isEqualTo(truncated(tokens));
+                assertThat(tokens(file(bytes))).isEqualTo(truncated(tokens));
             }
         }
     }
@@ -328,6 +344,103 @@ public class QuotientFilterTest
             assertThat(merged.isMerging()).isTrue();
             assertThat(Arrays.equals(serialize(merged), serialize(built))).isTrue();
             assertContainsAll(copy, expected);
+        }
+    }
+
+    /**
+     * What compaction does with keys that it writes one by one, and with ones of which it leaves nothing. The keys can be
+     * among the ones of the sources or not.
+     */
+    @Test
+    public void mergedFilterHasAddedKeysAndNoSkippedOnes() throws IOException
+    {
+        List<long[]> distributions = distributions();
+        Random random = new Random(2);
+        for (int round = 0; round < 60; ++round)
+        {
+            List<File> files = new ArrayList<>();
+            long[] sources = {};
+            for (int i = random.nextInt(4); i >= 0; --i)
+            {
+                long[] tokens = distributions.get(random.nextInt(distributions.size()));
+                files.add(file(tokens, 0.01));
+                sources = union(sources, tokens);
+            }
+            // from some keys far from each other to most of the ones that there are
+            int share = 1 << random.nextInt(14);
+            long[] some = Arrays.stream(sources).filter(t -> random.nextInt(share) == 0).toArray();
+            long[] given = union(some,
+                                 Arrays.stream(some).map(t -> t ^ random.nextInt(1 << 20)).toArray(),
+                                 random.longs(1 + random.nextInt(20)).toArray());
+
+            TreeSet<Long> expected = new TreeSet<>();
+            Set<Long> added = new HashSet<>();
+            long from = QuotientFilter.truncate(given[0]);
+            long to = QuotientFilter.truncate(given[given.length - 1]);
+            for (long token : truncated(sources))
+                if (token >= from && token <= to)
+                    expected.add(token);
+            try (QuotientFilterBuilder builder = new QuotientFilterBuilder(0.01, memoryLimiter, true, QuotientFilterMerger.open(files)))
+            {
+                for (long token : given)
+                {
+                    long truncated = QuotientFilter.truncate(token);
+                    if (random.nextInt(3) > 0)
+                    {
+                        builder.add(key(token));
+                        added.add(truncated);
+                        expected.add(truncated);
+                    }
+                    else
+                    {
+                        builder.skip(key(token));
+                        if (!added.contains(truncated))
+                            expected.remove(truncated);
+                    }
+                    if (random.nextInt(given.length) < 3)
+                        assertThat(builder.tokenCount()).isEqualTo(expected.headSet(truncated, true).size());
+                }
+                // nothing changes if a key is given that is not the last one
+                long count = builder.tokenCount();
+                builder.addThrough(key(given[random.nextInt(given.length)]));
+                assertThat(builder.tokenCount()).isBetween(count, count + 1);
+                if (builder.tokenCount() > count)
+                    expected.add(to);
+
+                long[] tokens = expected.stream().mapToLong(Long::longValue).toArray();
+                assertThat(builder.tokenCount()).isEqualTo(tokens.length);
+                try (QuotientFilterBuilder built = build(tokens, 0.01);
+                     IFilter copy = builder.sharedCopy())
+                {
+                    assertContainsAll(copy, tokens);
+                    assertThat(Arrays.equals(serialize(builder), serialize(built))).isTrue();
+                }
+            }
+        }
+    }
+
+    /** The end of what is written is known by its last key, which can be one that was added or skipped before. */
+    @Test
+    public void mergeThroughLastKey() throws IOException
+    {
+        long[] tokens = LongStream.range(0, 100).map(i -> i * UNIT).toArray();
+        List<File> files = List.of(file(tokens, 0.01));
+        try (QuotientFilterBuilder builder = new QuotientFilterBuilder(0.01, memoryLimiter, true, QuotientFilterMerger.open(files)))
+        {
+            builder.addThrough(key(10 * UNIT));
+            assertThat(builder.tokenCount()).isEqualTo(1);
+            builder.addThrough(key(20 * UNIT + 5));
+            assertThat(builder.tokenCount()).isEqualTo(11);
+            builder.skip(key(30 * UNIT));
+            assertThat(builder.tokenCount()).isEqualTo(20);
+            builder.addThrough(key(29 * UNIT));
+            assertThat(builder.tokenCount()).isEqualTo(20);
+            assertThat(builder.isPresent(key(29 * UNIT))).isTrue();
+            assertThat(builder.isPresent(key(30 * UNIT))).isFalse();
+            // a key that has the token of the skipped one, as far as the filter can tell
+            builder.addThrough(key(30 * UNIT + 5));
+            assertThat(builder.tokenCount()).isEqualTo(21);
+            assertThat(builder.isPresent(key(30 * UNIT))).isTrue();
         }
     }
 
@@ -420,6 +533,26 @@ public class QuotientFilterTest
         for (int length : new int[]{ 3, 4, 20, 60, bodyLength - 1 })
             assertThatThrownBy(() -> deserialize(Arrays.copyOf(bytes, length))).isInstanceOf(IOException.class);
 
+        // Damage that is found after a part of the filter was made.
+        long[] many = randomTokens(2, 3 * LANE);
+        byte[] manyBytes = Files.readAllBytes(file(many, 0.01).toPath());
+        List<File> damagedAtEnd = List.of(file(flip(manyBytes, manyBytes.length - 20)));
+        try (QuotientFilterBuilder merged = new QuotientFilterBuilder(0.01, memoryLimiter, true, QuotientFilterMerger.open(damagedAtEnd)))
+        {
+            merged.add(key(many[0]));
+            merged.skip(key(many[2 * LANE - 1]));
+            assertThat(merged.tokenCount()).isEqualTo(2 * LANE - 1);
+            try (IFilter before = merged.sharedCopy())
+            {
+                merged.add(key(many[3 * LANE - 1]));
+                assertThat(merged.tokenCount()).isEqualTo(-1);
+                merged.skip(key(many[3 * LANE - 1]));
+                merged.addThrough(key(many[3 * LANE - 1]));
+                assertAbandoned(merged);
+                assertContainsAll(before, Arrays.copyOf(many, 2 * LANE - 1));
+            }
+        }
+
         // Damage that is found while merging: in a lane and in the extension.
         for (byte[] damaged : List.of(flip(bytes, bodyLength - 20), flip(bytes, bodyLength + 20)))
         {
@@ -440,6 +573,7 @@ public class QuotientFilterTest
 
     private static void assertAbandoned(QuotientFilterBuilder builder)
     {
+        assertThat(builder.isMergeable()).isFalse();
         assertThat(builder.sharedCopy()).isSameAs(FilterFactory.AlwaysPresent);
         assertThat(builder.isSerializable()).isFalse();
         assertThat(builder.isInformative()).isFalse();
@@ -457,23 +591,32 @@ public class QuotientFilterTest
         memoryLimiter = limiter(size / 2);
         try (QuotientFilterBuilder builder = build(tokens, 0.01))
         {
-            builder.complete();
             assertAbandoned(builder);
             assertThat(FilterFactory.metrics.oomErrors()).isEqualTo(errors + 1);
+            // other filters can use the memory
+            allMemoryIsReleased();
         }
 
         // enough for the filter, but not for the extension
         memoryLimiter = limiter(size + size / 4);
+        byte[] bytes;
         try (QuotientFilterBuilder builder = build(tokens, 0.01))
         {
-            File file = file(serialize(builder));
-            assertThat(QuotientFilterMerger.open(List.of(file))).isNull();
+            assertThat(builder.isMergeable()).isFalse();
+            bytes = serialize(builder);
+            assertThat(QuotientFilterMerger.open(List.of(file(bytes)))).isNull();
             try (IFilter copy = builder.sharedCopy())
             {
                 assertContainsAll(copy, tokens);
+                assertThat(copy.fileSize(false)).isEqualTo(bytes.length);
             }
         }
         assertThat(FilterFactory.metrics.oomErrors()).isEqualTo(errors + 1);
+
+        // An sstable can be read without its filter, so this must not be an exception.
+        memoryLimiter = limiter(size / 2);
+        assertThat(deserialize(bytes)).isSameAs(FilterFactory.AlwaysPresent);
+        assertThat(FilterFactory.metrics.oomErrors()).isEqualTo(errors + 2);
     }
 
     @Test
@@ -481,14 +624,15 @@ public class QuotientFilterTest
     {
         try (QuotientFilterBuilder builder = builder(0.01))
         {
-            builder.add(key(10));
-            builder.add(key(10));
-            assertThatThrownBy(() -> builder.add(key(9))).isInstanceOf(IllegalArgumentException.class);
-            builder.add(key(11));
+            builder.add(key(10 * UNIT));
+            builder.add(key(10 * UNIT));
+            assertThatThrownBy(() -> builder.add(key(9 * UNIT))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> builder.skip(key(9 * UNIT))).isInstanceOf(IllegalArgumentException.class);
+            builder.add(key(11 * UNIT));
             builder.complete();
             builder.complete();
-            assertThatThrownBy(() -> builder.add(key(12))).isInstanceOf(IllegalStateException.class);
-            assertThat(builder.isPresent(key(10))).isTrue();
+            assertThatThrownBy(() -> builder.add(key(12 * UNIT))).isInstanceOf(IllegalStateException.class);
+            assertThat(builder.isPresent(key(10 * UNIT))).isTrue();
         }
     }
 

@@ -764,8 +764,8 @@ most to take is asked first: where the content above has yet to settle what it g
 The serializer is told of everything that is taken (`storedTaken`), with its path and the cursor that has it. The
 children of a position are told when the walk reaches the position, before any of its other children is walked,
 whichever of them come first in the trie. It is not told what the keys in what was taken are: a consumer that needs
-them has to have them from elsewhere, as the writer of trie sstables has the tokens of the partitions for its
-filter from the lists of them that its sources keep.
+them has to have them from elsewhere, as the writer of trie sstables has what its filter needs from the filters of
+its sources.
 
 ## Range and deletion-aware tries
 

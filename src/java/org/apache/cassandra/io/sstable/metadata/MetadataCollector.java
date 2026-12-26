@@ -212,16 +212,7 @@ public class MetadataCollector implements PartitionStatisticsCollector
 
     public MetadataCollector addKey(ByteBuffer key)
     {
-        return addKeyHash(MurmurHash.hash2_64(key, key.position(), key.remaining(), 0));
-    }
-
-    /**
-     * As {@link #addKey}, for a writer that has a hash of the key and not the key. The sstables of a table should
-     * all be given the same hash for a key: the number of keys in several of them is estimated from what they were
-     * given, and a key that they have under two hashes counts twice.
-     */
-    public MetadataCollector addKeyHash(long hashed)
-    {
+        long hashed = MurmurHash.hash2_64(key, key.position(), key.remaining(), 0);
         cardinality.offerHashed(hashed);
         totalTombstones = 0;
         return this;
@@ -415,7 +406,8 @@ public class MetadataCollector implements PartitionStatisticsCollector
 
     /**
      * Adds the keys that the given estimator has counted to the ones counted here, for a writer that copies
-     * partitions without giving their keys to this collector. Returns false if the two cannot be combined.
+     * partitions without giving their keys to this collector. The keys can include ones that are not written.
+     * Returns false if the two cannot be combined.
      */
     public boolean mergeCardinality(ICardinality other)
     {

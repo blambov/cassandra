@@ -59,7 +59,8 @@ public class FilterFactory
     /**
      * The type of the filters made for new sstables and for rebuilt filter components, selected by
      * {@link CassandraRelevantProperties#SSTABLE_FILTER_TYPE}. Filters of both types can be read at any time. Tables with a
-     * partitioner that quotient filters do not support always use Bloom filters.
+     * partitioner that quotient filters do not support always use Bloom filters. Otherwise sstables of the trie format always
+     * use quotient filters.
      */
     public enum FilterType
     {
@@ -127,8 +128,8 @@ public class FilterFactory
      * Creates a filter of the selected type for a new sstable, whose keys must be added in their order.
      *
      * @param sources the filter files of the sstables that all of the new sstable's keys come from, or null if there are
-     *                none. If all of them can be merged, the filter is made of them. The keys added to it then only specify the
-     *                range to merge, and it is enough to add the first and the last one.
+     *                none. If all of them can be merged, the filter is made of them, and it is enough to add the first and the
+     *                last key.
      */
     public static IFilter getFilterForWrite(long numElements,
                                             double maxFalsePosProbability,
@@ -138,6 +139,19 @@ public class FilterFactory
     {
         return createFilter(numElements, maxFalsePosProbability, partitioner, sources, BloomFilter.memoryLimiter,
                             failOnExceedingLimit(operationType));
+    }
+
+    /**
+     * Creates a quotient filter for a new sstable of a format that does not leave the type to be selected.
+     *
+     * @param sources the filters of sstables that keys of the new sstable come from, which the filter is made of in addition to
+     *                the added keys (see {@link QuotientFilterBuilder}), or null if there are none
+     */
+    public static QuotientFilterBuilder getQuotientFilterForWrite(double maxFalsePosProbability,
+                                                                  OperationType operationType,
+                                                                  @Nullable QuotientFilterMerger sources)
+    {
+        return new QuotientFilterBuilder(maxFalsePosProbability, BloomFilter.memoryLimiter, failOnExceedingLimit(operationType), sources);
     }
 
     @VisibleForTesting
@@ -198,6 +212,7 @@ public class FilterFactory
      * Reads a serialized filter of any type.
      *
      * @param oldBloomFilterFormat whether a Bloom filter is in the old serialization format
+     * @return the filter, or {@link #AlwaysPresent} if there is no memory for a quotient filter
      */
     public static IFilter deserialize(DataInputStreamPlus in, boolean oldBloomFilterFormat) throws IOException
     {
@@ -219,7 +234,10 @@ public class FilterFactory
         }
         catch (MemoryLimiter.ReachedMemoryLimitException | OutOfMemoryError e)
         {
-            throw new RuntimeException(BloomFilterSerializer.OUT_OF_MEMORY_MESSAGE, e);
+            logger.error("Failed to load quotient filter: ({}) - continuing but this will have severe performance implications. " +
+                         "Consider increasing FP chance (bloom_filter_fp_chance) or increasing system ram space", e.getMessage());
+            metrics.incrementOOMError();
+            return AlwaysPresent;
         }
     }
 

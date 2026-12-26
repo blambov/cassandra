@@ -35,9 +35,9 @@ import org.apache.cassandra.utils.concurrent.WrappedSharedCloseable;
 import org.apache.cassandra.utils.obs.MemoryLimiter;
 
 /**
- * Creates a {@link QuotientFilter} from the keys of an sstable, given in their order, or by merging the filters of the
- * sstables that the keys come from. In the latter case the given keys only determine the range to merge. It is enough to
- * give the first and the last one, before the filter is used.
+ * Creates a {@link QuotientFilter} from the keys of an sstable, given in their order, and from the filters of the sstables
+ * that keys come from, if there are any. What these have between two of the given keys becomes a part of the filter unless
+ * it is left out by {@link #skip}. It is thus enough to give the first and the last of the keys that these filters have.
  * <p>
  * Shared copies are filters of the keys given so far, which are not affected by later ones. Only the first call of
  * {@link #serialize} on this object writes the extension that makes the result mergeable. It then frees the extension,
@@ -56,16 +56,18 @@ public class QuotientFilterBuilder implements IFilter
     private final double fpChance;
     private final MemoryLimiter memoryLimiter;
     private final boolean failOnExceedingLimit;
-    /** Closed and null after completion. */
+    /** What the filter is made of in addition to the given keys. Closed and null after completion. */
     private QuotientFilterMerger merger;
     private final boolean merging;
 
     /** The completed lanes, shared with the filters returned by {@link #sharedCopy}. */
     private final LaneList lanes;
     private final SharedLanes sharedLanes;
-    /** The extensions of the completed lanes. Null if there was no memory for them. */
+    /** The extensions of the completed lanes. Null after serialization, or if there was no memory for them. */
     private Memory[] extensions = new Memory[1];
     private long extensionBytes;
+    /** Whether the serialized form has the extensions. */
+    private boolean mergeable = true;
 
     /** The truncated tokens that are not in a completed lane yet, without duplicates. */
     private long[] buffer = new long[64];
@@ -73,9 +75,8 @@ public class QuotientFilterBuilder implements IFilter
 
     private boolean hasTokens;
     private long lastToken;
-    /** The last key that was given, which is ahead of {@link #lastToken} if there is something to merge. */
+    /** The truncated token of the last key that was added or skipped. */
     private boolean hasKeys;
-    private long firstKeyToken;
     private long lastKeyToken;
 
     /** Set if the filter could not be created. It then has all keys. */
@@ -87,7 +88,8 @@ public class QuotientFilterBuilder implements IFilter
     private int[] remainders = new int[0];
 
     /**
-     * @param merger what the filter is to be made of, owned by this object, or null if it is to be made of the given keys
+     * @param merger the filters that the filter is made of in addition to the given keys, owned by this object, or null if
+     *               there are none
      */
     QuotientFilterBuilder(double fpChance, MemoryLimiter memoryLimiter, boolean failOnExceedingLimit, QuotientFilterMerger merger)
     {
@@ -104,7 +106,7 @@ public class QuotientFilterBuilder implements IFilter
     /**
      * @return the approximate size of a filter for the given number of keys
      */
-    static long offHeapSize(long numElements, double fpChance)
+    public static long offHeapSize(long numElements, double fpChance)
     {
         long fullLanes = numElements / QuotientFilter.LANE_TOKENS;
         int rest = (int) (numElements % QuotientFilter.LANE_TOKENS);
@@ -124,62 +126,123 @@ public class QuotientFilterBuilder implements IFilter
         add(QuotientFilter.token(key));
     }
 
-    void add(long token)
+    /**
+     * Adds a key with the given token, and everything that the merged filters have between the previous given key and this
+     * one. The first {@link QuotientFilter#PRECISION} bits of the token are enough.
+     */
+    public void add(long token)
+    {
+        long truncated = QuotientFilter.truncate(token);
+        merge(truncated, false);
+        append(truncated);
+    }
+
+    /**
+     * Adds everything that the merged filters have up to the given key, which must be in the new sstable. Does nothing if
+     * this was already done because a later key was given.
+     */
+    public void addThrough(FilterKey key)
+    {
+        long token = QuotientFilter.token(key);
+        if (!hasKeys || QuotientFilter.truncate(token) >= lastKeyToken)
+            add(token);
+    }
+
+    /**
+     * Leaves out what the merged filters have for the token of a key that is not in the new sstable, but not what they have
+     * between the previous given key and this one. This has no effect on other keys with the same token if they are added,
+     * no matter if that happens before or after this call.
+     */
+    public void skip(FilterKey key)
+    {
+        merge(QuotientFilter.truncate(QuotientFilter.token(key)), true);
+    }
+
+    /** Adds what the merged filters have below the truncated token of the next given key, and moves past that token if told. */
+    private void merge(long truncated, boolean skip)
     {
         if (completed)
             throw new IllegalStateException("The filter is already completed");
-        if (hasKeys && token < lastKeyToken)
-            throw new IllegalArgumentException("Token " + token + " added to a quotient filter after " + lastKeyToken);
+        if (hasKeys && truncated < lastKeyToken)
+            throw new IllegalArgumentException("Token " + truncated + " given to a quotient filter after " + lastKeyToken);
 
-        if (!merging)
-            append(QuotientFilter.truncate(token));
-        else if (!hasKeys)
-            firstKeyToken = token;
-
+        if (merger != null && !failed)
+        {
+            try
+            {
+                if (!hasKeys)
+                    merger.seek(truncated);
+                merger.moveBelow(truncated, this);
+                if (skip)
+                    merger.skip(truncated);
+            }
+            catch (CorruptSSTableException e)
+            {
+                // Compaction does not depend on the filter, and the damaged file goes away with it. Depending on its format,
+                // the new sstable gets a filter when it is loaded the next time, or when it is compacted.
+                logger.error("Cannot merge quotient filters - continuing without a filter but this will have severe " +
+                             "performance implications until the new sstable is reloaded or compacted", e);
+                abandon();
+            }
+        }
         hasKeys = true;
-        lastKeyToken = token;
-    }
-
-    /** Merges the tokens up to the last key. */
-    private void merge()
-    {
-        if (merger == null || !hasKeys || failed)
-            return;
-
-        try
-        {
-            if (!hasTokens)
-                merger.seek(QuotientFilter.truncate(firstKeyToken));
-            while (merger.hasNext() && merger.peek() <= lastKeyToken)
-                append(merger.next());
-        }
-        catch (CorruptSSTableException e)
-        {
-            // Compaction does not depend on the filter, and the damaged file goes away with it. The filter of the new
-            // sstable is rebuilt when it is loaded the next time.
-            logger.error("Cannot merge quotient filters - continuing without a filter but this will have severe " +
-                         "performance implications until the new sstable is reloaded", e);
-            abandon();
-        }
+        lastKeyToken = truncated;
     }
 
     private void append(long truncated)
     {
-        if (failed || hasTokens && truncated == lastToken)
+        if (failed || hasTokens && truncated == lastToken || !makeRoom())
             return;
+
+        buffer[buffered++] = truncated;
+        lastToken = truncated;
+        hasTokens = true;
+    }
+
+    /**
+     * Adds truncated tokens, which must be ordered and different, and not smaller than any that were added before.
+     */
+    void append(long[] tokens, int from, int to)
+    {
+        if (from < to && hasTokens && tokens[from] == lastToken)
+            ++from;
+        while (from < to && !failed && makeRoom())
+        {
+            int length = Math.min(to - from, buffer.length - buffered);
+            System.arraycopy(tokens, from, buffer, buffered, length);
+            buffered += length;
+            from += length;
+            lastToken = tokens[from - 1];
+            hasTokens = true;
+        }
+    }
+
+    /**
+     * Makes room for at least one more token in the buffer.
+     *
+     * @return false if the filter could not be created
+     */
+    private boolean makeRoom()
+    {
+        if (buffered < buffer.length)
+            return true;
 
         if (buffered == QuotientFilter.LANE_TOKENS)
         {
             completeLanes(0, buffered);
             buffered = 0;
-            if (failed)
-                return;
         }
-        if (buffered == buffer.length)
+        else
             buffer = Arrays.copyOf(buffer, buffered * 4);
-        buffer[buffered++] = truncated;
-        lastToken = truncated;
-        hasTokens = true;
+        return !failed;
+    }
+
+    /**
+     * @return the number of different truncated tokens in the filter, or -1 if it could not be created
+     */
+    public long tokenCount()
+    {
+        return failed ? -1 : QuotientFilter.tokenCount(lanes.lanes, lanes.count) + buffered;
     }
 
     private void completeLanes(int from, int to)
@@ -211,6 +274,8 @@ public class QuotientFilterBuilder implements IFilter
         failed = true;
         buffered = 0;
         releaseExtensions();
+        // The memory can be of use to other filters, and it can take a compaction long to close this one.
+        sharedLanes.close();
     }
 
     private void releaseExtensions()
@@ -348,6 +413,7 @@ public class QuotientFilterBuilder implements IFilter
     private void abandonExtensions(Throwable e)
     {
         logger.warn("No memory to make a quotient filter mergeable: {}", e.getMessage());
+        mergeable = false;
         releaseExtensions();
     }
 
@@ -389,7 +455,7 @@ public class QuotientFilterBuilder implements IFilter
     }
 
     /**
-     * Merges what remains, and releases everything that is only needed for adding keys, which is not possible any more.
+     * Releases everything that is only needed for adding keys, which is not possible any more.
      */
     @Override
     public void complete()
@@ -397,7 +463,6 @@ public class QuotientFilterBuilder implements IFilter
         if (completed)
             return;
 
-        merge();
         if (buffered > 0)
             completeLanes(0, buffered);
         completed = true;
@@ -411,7 +476,6 @@ public class QuotientFilterBuilder implements IFilter
     @Override
     public boolean isPresent(FilterKey key)
     {
-        merge();
         if (failed)
             return true;
 
@@ -430,7 +494,6 @@ public class QuotientFilterBuilder implements IFilter
     @Override
     public IFilter sharedCopy()
     {
-        merge();
         if (failed)
             return FilterFactory.AlwaysPresent;
 
@@ -449,7 +512,7 @@ public class QuotientFilterBuilder implements IFilter
         }
         Lane[] all = Arrays.copyOf(lanes.lanes, lanes.count + tail.count);
         System.arraycopy(tail.lanes, 0, all, lanes.count, tail.count);
-        return new QuotientFilter(all, sharedLanes.sharedCopy(), tail);
+        return new QuotientFilter(all, mergeable, sharedLanes.sharedCopy(), tail);
     }
 
     @Override
@@ -480,6 +543,15 @@ public class QuotientFilterBuilder implements IFilter
     {
         complete();
         return !failed;
+    }
+
+    /**
+     * Whether the result can be merged with other filters. If not, compactions of its sstable have to look at all keys.
+     */
+    public boolean isMergeable()
+    {
+        complete();
+        return mergeable && !failed;
     }
 
     /**

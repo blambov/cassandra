@@ -18,14 +18,16 @@ package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOError;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.Optional;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cache.ChunkCache;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.dht.IPartitioner;
-import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IOOptions;
 import org.apache.cassandra.io.sstable.KeyReader;
@@ -34,20 +36,23 @@ import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
-import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
+import org.apache.cassandra.utils.QuotientFilterBuilder;
+import org.apache.cassandra.utils.QuotientFilterMerger;
 import org.apache.cassandra.utils.Throwables;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static org.apache.cassandra.config.CassandraRelevantProperties.BF_RECREATE_ON_FP_CHANCE_CHANGE;
 
 /// Opens an existing sstable of the trie format: the statistics with the serialization header, the bloom filter and
 /// the data file. The first and last key come from the statistics.
@@ -77,44 +82,65 @@ public class TrieTableReaderLoadingBuilder extends SSTableReaderLoadingBuilder<T
         throw new UnsupportedOperationException("The keys of a trie sstable are read through its reader");
     }
 
-    /// Makes the filter of the sstable of the tokens that it keeps, and saves it; null if the table has no filter,
-    /// the sstable has not kept its tokens, or they cannot be read. An sstable whose filter cannot be saved is
-    /// opened with it all the same.
-    private IFilter filterOfStoredTokens(ValidationMetadata validationMetadata)
+    /// Whether the filter of the sstable is not loaded because the table now asks for another chance of a false positive
+    /// than it was made for, and the node is set to recreate such filters.
+    private boolean needsNewFilter(ValidationMetadata validationMetadata)
+    {
+        return BF_RECREATE_ON_FP_CHANCE_CHANGE.getBoolean()
+               && !FilterComponent.isFPChanceDiffNegligible(tableMetadataRef.getLocal().params.bloomFilterFpChance,
+                                                            validationMetadata.bloomFilterFPChance);
+    }
+
+    /// Makes the filter of the sstable for the chance of a false positive that the table asks for now, of the one that
+    /// it has, and saves it. Returns null if that is not possible.
+    private IFilter filterForNewChance(ValidationMetadata validationMetadata, DecoratedKey first, DecoratedKey last)
     {
         double chance = tableMetadataRef.getLocal().params.bloomFilterFpChance;
-        File tokens = descriptor.fileFor(TrieFormat.Components.TOKENS);
-        if (!FilterComponent.shouldUseBloomFilter(chance) || !tokens.exists())
+        File file = descriptor.fileFor(Components.FILTER);
+        QuotientFilterMerger current = QuotientFilterMerger.open(Collections.singletonList(file));
+        if (current == null)
             return null;
 
-        IFilter filter;
-        try
+        try (QuotientFilterBuilder filter = FilterFactory.getQuotientFilterForWrite(chance, OperationType.UNKNOWN, current))
         {
-            filter = TokenFilter.ofStoredTokens(tokens, chance);
-        }
-        catch (IOException | RuntimeException | FSError e)
-        {
-            logger.warn("The bloom filter of {} could not be made of its tokens, reads will not be filtered", descriptor, e);
-            return null;
-        }
+            filter.add(first);
+            filter.add(last);
+            // If there was no memory for all of it, compactions still need the filter that there is.
+            if (!filter.isMergeable())
+                return null;
 
-        try
-        {
-            FilterComponent.save(filter, descriptor, true);
-            if (validationMetadata != null && validationMetadata.bloomFilterFPChance != chance)
+            // The file that is replaced is all that there is to make the filter of.
+            File newFile = descriptor.tmpFileFor(Components.FILTER);
+            try (FileOutputStreamPlus out = newFile.newOutputStream(File.WriteMode.OVERWRITE))
             {
-                StatsComponent.load(descriptor, MetadataType.values())
-                              .with(validationMetadata.withBloomFilterFPChance(chance))
-                              .save(descriptor);
+                filter.serialize(out, descriptor.version.hasOldBfFormat());
+                out.sync();
             }
-            if (descriptor.fileFor(Components.FILTER).exists())
-                TOCComponent.maybeAdd(descriptor, Components.FILTER);
+            newFile.move(file);
+            StatsComponent.load(descriptor, MetadataType.values())
+                          .with(validationMetadata.withBloomFilterFPChance(chance))
+                          .save(descriptor);
+            return filter.sharedCopy();
         }
         catch (IOException | RuntimeException | IOError e)
         {
-            logger.warn("The bloom filter of {} was made of its tokens and could not be saved", descriptor, e);
+            logger.warn("The filter of {} could not be made again for a chance of {}", descriptor, chance, e);
+            return null;
         }
-        return filter;
+    }
+
+    /// Loads the filter of the sstable, made for another chance than the table asks for now, which is better than none.
+    private IFilter existingFilter()
+    {
+        try
+        {
+            return FilterComponent.load(descriptor);
+        }
+        catch (IOException e)
+        {
+            logger.warn("The filter of {} cannot be loaded, reads will not be filtered", descriptor, e);
+            return null;
+        }
     }
 
     @Override
@@ -133,18 +159,19 @@ public class TrieTableReaderLoadingBuilder extends SSTableReaderLoadingBuilder<T
             validatePartitioner(builder.getTableMetadataRef().getLocal(), validationMetadata);
 
             IPartitioner partitioner = tableMetadataRef.getLocal().partitioner;
-            // A filter of tokens that is missing or cannot be loaded is made again of the tokens that the sstable
-            // keeps, as is one that is not loaded because the table now asks for another chance than it was made
-            // for (see FilterComponent.maybeLoadBloomFilter for when that is). One of keys is not.
-            IFilter filter = online ? FilterComponent.maybeLoadBloomFilter(descriptor, components, tableMetadataRef.get(), validationMetadata,
-                                                                           TrieFormat.filterLoader(partitioner))
-                                    : null;
-            if (filter == null && online && TokenFilter.isUsedWith(partitioner))
-                filter = filterOfStoredTokens(validationMetadata);
-            builder.setFilter(filter != null ? filter : FilterFactory.AlwaysPresent);
+            DecoratedKey first = partitioner.decorateKey(statsMetadata.firstKey);
+            DecoratedKey last = partitioner.decorateKey(statsMetadata.lastKey);
+            builder.setFirst(first);
+            builder.setLast(last);
 
-            builder.setFirst(partitioner.decorateKey(statsMetadata.firstKey));
-            builder.setLast(partitioner.decorateKey(statsMetadata.lastKey));
+            IFilter filter = online ? FilterComponent.maybeLoadBloomFilter(descriptor, components, tableMetadataRef.get(), validationMetadata) : null;
+            if (filter == null && online && validationMetadata != null && needsNewFilter(validationMetadata))
+            {
+                filter = filterForNewChance(validationMetadata, first, last);
+                if (filter == null)
+                    filter = existingFilter();
+            }
+            builder.setFilter(filter != null ? filter : FilterFactory.AlwaysPresent);
 
             builder.setDataFile(dataFileBuilder(descriptor, ioOptions, chunkCache).complete());
         }

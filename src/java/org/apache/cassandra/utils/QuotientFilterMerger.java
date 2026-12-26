@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import org.slf4j.Logger;
@@ -38,8 +39,8 @@ import org.apache.cassandra.utils.QuotientFilter.LaneEntry;
  * The union of the tokens of serialized {@link QuotientFilter}s, truncated to the precision of filters, in their order.
  * It is read from the files a lane at a time, so the memory that a merge needs depends only on the number of files.
  * <p>
- * The union has everything that any of the sstables has, including partitions that a compaction drops. They cannot be
- * taken out, because a token of the filter can stand for more than one partition.
+ * The union has everything that any of the sstables has, including partitions that a compaction drops, unless whoever
+ * uses it knows what they are (see {@link QuotientFilterBuilder#skip}).
  */
 public abstract class QuotientFilterMerger implements Closeable
 {
@@ -141,6 +142,34 @@ public abstract class QuotientFilterMerger implements Closeable
             skipBlocks(token);
         }
         while (hasNext() && peek() < token)
+            ++next;
+    }
+
+    /**
+     * Adds all tokens that are smaller than the given one to a filter, and moves past them.
+     */
+    final void moveBelow(long token, QuotientFilterBuilder to)
+    {
+        while (hasNext() && peek() < token)
+        {
+            int end = count;
+            if (block[count - 1] >= token)
+            {
+                end = Arrays.binarySearch(block, next, count, token);
+                if (end < 0)
+                    end = -1 - end;
+            }
+            to.append(block, next, end);
+            next = end;
+        }
+    }
+
+    /**
+     * Moves past the given token if it is the next one.
+     */
+    final void skip(long token)
+    {
+        if (hasNext() && peek() == token)
             ++next;
     }
 

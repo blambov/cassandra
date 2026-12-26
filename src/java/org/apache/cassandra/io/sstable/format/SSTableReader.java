@@ -360,14 +360,18 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         if (cardinality != null && !failed)
             count = cardinality.cardinality();
 
-        // if something went wrong above or cardinality is not available, calculate using index summary
-        if (count < 0)
+        // If something went wrong above or cardinality is not available, calculate using index summary. This is also a limit
+        // for the cardinality, which can include keys that are not in the sstables (see MetadataCollector#mergeCardinality),
+        // unless there is an sstable that cannot tell, e.g. one that is repaired after its index was lost.
+        long keysInSSTables = 0;
+        boolean isLimit = true;
+        for (SSTableReader sstable : sstables)
         {
-            count = 0;
-            for (SSTableReader sstable : sstables)
-                count += sstable.estimatedKeys();
+            long keys = sstable.estimatedKeys();
+            keysInSSTables += keys;
+            isLimit &= keys > 0;
         }
-        return count;
+        return count < 0 || isLimit && keysInSSTables < count ? keysInSSTables : count;
     }
 
     /**
