@@ -34,6 +34,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ExecutorFactory;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.DecoratedKey;
@@ -197,7 +198,9 @@ public class TrieTableWriter extends SSTableWriter
 
     /// The node writer that lays out the trie of the data file. The spans that it records let a compaction take what
     /// only one of its sources has in the form that the source has it in, however much it is.
-    static final OnDiskNodeWriter.Type NODE_WRITER = OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS;
+    static final OnDiskNodeWriter.Type NODE_WRITER = CassandraRelevantProperties.TRIE_SSTABLE_STRADDLES_PAGES.getBoolean()
+                                                     ? OnDiskNodeWriter.Type.PAGE_STRADDLING_WITH_SPANS
+                                                     : OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS;
 
     private final SequentialWriter dataWriter;
     private final FilterWriter filterWriter;

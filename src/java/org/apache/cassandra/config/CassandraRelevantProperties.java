@@ -1283,6 +1283,12 @@ public enum CassandraRelevantProperties
      */
     TRIE_MEMTABLE_SHARD_LOCK_FAIRNESS("cassandra.trie.memtable.shard.lock.fairness", "false"),
 
+    /**
+     * Whether the tries of the sstables of the trie format are written without regard to the pages of their files:
+     * without adding padding, and with branches that are smaller than a page in two of them where one happens to end.
+     */
+    TRIE_SSTABLE_STRADDLES_PAGES("cassandra.trie_sstable_straddles_pages", "false"),
+
     TRIGGERS_DIR("cassandra.triggers_dir"),
     TRUNCATE_BALLOT_METADATA("cassandra.truncate_ballot_metadata"),
     /**

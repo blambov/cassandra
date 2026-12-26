@@ -122,6 +122,23 @@ import org.apache.cassandra.utils.Hex;
 /// recorded, by which what was made of the nodes of several tries is taken whole the next time, unless it ends one
 /// piece. The others are kept as their bytes and placed like the children that are buffered.
 ///
+/// ### Across pages
+///
+/// A writer can be made to place nothing to fit a page ([OnDiskNodeWriter.Type#PAGE_STRADDLING_WITH_SPANS]). It
+/// keeps and writes the same branches, each as one piece, and holds the nodes above them back in the same way, so
+/// what a reader finds close together is the same: the branches that are no bigger than a page, and above them the
+/// nodes of every level that their children were written away from. But when the children of a node are laid out
+/// they are written one after the other in the order that they are written in with their node, the descending one of
+/// their transitions, wherever the pages of the output end, and nothing is padded. What is taken from a stored trie
+/// is written where the output is as well.
+///
+/// The writer then leaves no bytes that are not nodes (a span that it takes from a trie that has some keeps the ones
+/// that are inside it), and the children of a node that are written together are next
+/// to each other in their order, so that the ones that a later writer takes from between others are few pieces. The
+/// price is that a branch which is no bigger than a page can be in two of them: the read of something in its first
+/// part then takes both, where it takes one from a writer that keeps branches within pages. The two are always
+/// next to each other.
+///
 /// ### Limits
 ///
 /// A node that is by itself larger than a page (a large payload, or a wide node when pages are small) cannot be kept
@@ -147,6 +164,8 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     static final int MAX_BUFFERED_DEPTH = 128;
 
     private final int maxBytesPerPage;
+    /// Whether nothing is placed to fit a page, see "Across pages" in the class documentation.
+    private final boolean straddlesPages;
     private final boolean foldChains;
     /// True if this writes tries nested in another, which are not written out when finished, see [#finish].
     private final boolean isNested;
@@ -209,8 +228,20 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
                               boolean recordSpans,
                               OnDiskNodeWriterPageAware<?> nestedIn)
     {
+        this(out, serializer, foldChains, recordSpans, nestedIn, false);
+    }
+
+    /// @param straddlesPages whether nothing is to be placed to fit a page
+    OnDiskNodeWriterPageAware(DataOutputPlus out,
+                              OnDiskTrieWriter.DataSerializer<T> serializer,
+                              boolean foldChains,
+                              boolean recordSpans,
+                              OnDiskNodeWriterPageAware<?> nestedIn,
+                              boolean straddlesPages)
+    {
         super(out, serializer);
         this.maxBytesPerPage = out.maxBytesInPage();
+        this.straddlesPages = straddlesPages;
         this.foldChains = foldChains;
         this.isNested = nestedIn != null;
         this.recordSpans = recordSpans && nestedIn == null;
@@ -492,7 +523,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             sourceEnd = Math.max(sourceEnd, positions[i]);
         long length = sourceEnd - sourceStart;
 
-        if (length >= (long) ALIGNED_SPAN_PAGES * maxBytesPerPage)
+        if (!straddlesPages && length >= (long) ALIGNED_SPAN_PAGES * maxBytesPerPage)
         {
             int offsetInPage = maxBytesPerPage - out.bytesLeftInPage();
             int padding = Math.floorMod((int) (sourceStart % maxBytesPerPage) - offsetInPage, maxBytesPerPage);
@@ -560,8 +591,9 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     /// A unit that is held is a node with the unit's bytes in the place of its children. In place, the units that
     /// are small are written in the order that the source has them in, so that the ones that are next to each other
     /// there go in one write, and none of them is made to cross a page: the output is padded when the next one does
-    /// not fit what remains of the page. The large ones are held: the layout places them better. A node that has
-    /// children written this way gets the rest of its children written out when it is completed, and a span node.
+    /// not fit what remains of the page. The large ones are held: the layout places them better. (If nothing is
+    /// placed to fit pages, all are written, and nothing is padded.) A node that has children written this way gets
+    /// the rest of its children written out when it is completed, and a span node.
     @Override
     void attachStoredUnits(Node<T> node, OnDiskCursor<?> source, byte[] transitions, long[] starts, long[] ends, int count, boolean inPlace, byte[] content) throws IOException
     {
@@ -605,7 +637,8 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     /// {@inheritDoc}
     ///
     /// In place, what follows the first transitions is written in the order of these transitions with the node
-    /// that lists them directly after it, all within a page: the child is then one piece, and is listed where it is.
+    /// that lists them directly after it, all within a page unless nothing is placed to fit pages: the child is then
+    /// one piece, and is listed where it is.
     @Override
     void attachStoredChains(Node<T> node, int transition, OnDiskCursor<?>[] sources, long[] starts, long[] ends, int[] heads, int count, boolean inPlace) throws IOException
     {
@@ -637,9 +670,9 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         OnDiskWriteNodeType listType = OnDiskWriteNodeType.selectChildrenType(afterFirst, count);
         long size = total + listType.sizeChildren(count);
 
-        if (inPlace && size <= maxBytesPerPage)
+        if (inPlace && (straddlesPages || size <= maxBytesPerPage))
         {
-            if (size > out.bytesLeftInPage())
+            if (!straddlesPages && size > out.bytesLeftInPage())
                 out.padToPageBoundary();
             if (scratchPositions.length < count)
             {
@@ -703,6 +736,11 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
                 unitBytes = new byte[maxBytesPerPage];
         }
         int contentSize = contentNode != null ? contentNode.length : 0;
+        if (straddlesPages)
+        {
+            writeStoredUnitsAcrossPages(source, starts, ends, count, contentNode, positions);
+            return;
+        }
         int inOrderLimit = maxBytesPerPage / UNITS_IN_ORDER_PER_PAGE;
         for (int i = 0; i < count; )
         {
@@ -755,6 +793,62 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             }
             if (out.position() - destination != end - start)
                 throw new IOException(String.format("Stored units of %d bytes took %d at position %x", end - start, out.position() - destination, destination));
+        }
+    }
+
+    /// Writes the stored forms of the given units to the output in the order given by `unitOrder`, which is the one
+    /// that their source has them in, each followed by the given node if there is one: one after the other,
+    /// wherever the pages of the output end. The ones that are next to each other in the source go in one write.
+    private void writeStoredUnitsAcrossPages(OnDiskCursor<?> source, long[] starts, long[] ends, int count, byte[] contentNode, long[] positions) throws IOException
+    {
+        int[] order = unitOrder;
+        int contentSize = contentNode != null ? contentNode.length : 0;
+        for (int i = 0; i < count; )
+        {
+            int unit = order[i];
+            long start = starts[unit];
+            long end = ends[unit];
+            long destination = out.position();
+            long expected;
+            if (contentNode == null)
+            {
+                int next = i + 1;
+                while (next < count && starts[order[next]] == end)
+                    end = ends[order[next++]];
+                source.copyStored(start, end, out);
+                for (; i < next; ++i)
+                    positions[order[i]] = ends[order[i]] + destination - start;
+                expected = end - start;
+            }
+            else if (end - start + contentSize > unitBytes.length)
+            {
+                source.copyStored(start, end, out);
+                out.write(contentNode);
+                positions[unit] = out.position();
+                ++i;
+                expected = end - start + contentSize;
+            }
+            else
+            {
+                // As many as fit the buffer, each with the node of the content after it.
+                int length = 0;
+                do
+                {
+                    unit = order[i];
+                    int unitLength = (int) (ends[unit] - starts[unit]);
+                    if (length + unitLength + contentSize > unitBytes.length)
+                        break;
+                    source.copyStoredBytes(starts[unit], ends[unit], unitBytes, length);
+                    System.arraycopy(contentNode, 0, unitBytes, length + unitLength, contentSize);
+                    length += unitLength + contentSize;
+                    positions[unit] = destination + length;
+                }
+                while (++i < count);
+                out.write(unitBytes, 0, length);
+                expected = length;
+            }
+            if (out.position() - destination != expected)
+                throw new IOException(String.format("Stored units of %d bytes took %d at position %x", expected, out.position() - destination, destination));
         }
     }
 
@@ -950,7 +1044,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             boolean marker = !piece && !span && !(nodeType instanceof OnDiskWriteNodeType.WithRelay);
             long size = nodeType.sizeChildren(count) + (span ? OnDiskWriteNodeType.SPAN_SIZE : marker ? 1 : 0) + node.payloadSize + chainSize;
             // The node is kept within a page if it can be, and crosses no more boundaries than it has to if not.
-            if (!padded && out.bytesLeftInPage() < (size - 1) % maxBytesPerPage + 1)
+            if (!padded && !straddlesPages && out.bytesLeftInPage() < (size - 1) % maxBytesPerPage + 1)
             {
                 out.padToPageBoundary();
                 padded = true;
@@ -1057,7 +1151,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     ///
     /// The root may already have been written when it was completed, if it is larger than a page by itself. Otherwise
     /// what remains of the trie is no bigger than a page, and is kept in one by moving to a new page if it does not fit
-    /// the current one.
+    /// the current one, unless nothing is placed to fit pages.
     ///
     /// A nested writer leaves the trie for the node it is going to be attached to, which will place it together with
     /// the rest of its branch.
@@ -1073,7 +1167,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         while (!root.isWritten())
         {
             long size = sizeAt(root, out.position());
-            if (size <= bytesLeft)
+            if (size <= (straddlesPages ? maxBytesPerPage : bytesLeft))
                 writeBranch(root, size, bytesLeft);
             else if (size <= maxBytesPerPage)
             {
@@ -1094,7 +1188,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     @Override
     <B> OnDiskNodeWriter<B> nested(OnDiskTrieWriter.DataSerializer<B> serializer)
     {
-        return new OnDiskNodeWriterPageAware<>(out, serializer, foldChains, false, this);
+        return new OnDiskNodeWriterPageAware<>(out, serializer, foldChains, false, this, straddlesPages);
     }
 
     @Override
@@ -1395,7 +1489,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
                     return;
             }
 
-            // Write all the children, each with all of its branch in one page.
+            // Write all the children, each with all of its branch as one piece.
             layoutChildren(layoutSetToReuse, alternateBranch, children);
             invalidateSize(node);
         }
@@ -1409,8 +1503,21 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             writeStartingNewPageIfBetter(node, nodeSize);
     }
 
+    /// Writes the given alternate branch and children of a node, the ones that are still unwritten, each with all of
+    /// its branch: into the pages of the output, the largest that fits first, or if nothing is placed to fit pages
+    /// one after the other in the order that they are written in with their node, which is the one they are given in.
     private void layoutChildren(TreeSet<Buffered> pending, Buffered alternateBranch, Buffered[] children) throws IOException
     {
+        if (straddlesPages)
+        {
+            // In the order in which they are written when they are written with their node.
+            writeAcrossPages(alternateBranch);
+            if (children != null)
+                for (Buffered child : children)
+                    writeAcrossPages(child);
+            return;
+        }
+
         if (pending == null)
             pending = new TreeSet<>(LARGEST_LAST);
 
@@ -1449,6 +1556,20 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         }
     }
 
+    /// Writes the branch of the given child at the current position, if it is still unwritten.
+    private void writeAcrossPages(Buffered child) throws IOException
+    {
+        while (child != null && !child.isWritten())
+        {
+            // A child that has outgrown the size of a branch since it was buffered is laid out first.
+            long size = sizeAt(child, out.position());
+            if (size > maxBytesPerPage)
+                layout(child, null);
+            else
+                writeBranch(child, size, out.bytesLeftInPage());
+        }
+    }
+
     /// Adds the given child to the set of nodes to lay out, if it is still unwritten.
     private void queue(TreeSet<Buffered> pending, Buffered child)
     {
@@ -1475,7 +1596,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     {
         int bytesLeft = out.bytesLeftInPage();
         long inLastPage = (size - 1) % maxBytesPerPage + 1;
-        if (bytesLeft < inLastPage)
+        if (!straddlesPages && bytesLeft < inLastPage)
         {
             out.padToPageBoundary();
             bytesLeft = maxBytesPerPage;
@@ -1498,12 +1619,13 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         if (spanRecorder != null)
             spanRecorder.lastNestedWriteEnd = out.position();
         // What is written within a page must take exactly the size that was calculated for it. What crosses page
-        // boundaries, i.e. a node that is larger than a page, can also be off if the output's positions are not
-        // continuous there. Such a node cannot be read back, so do not let it pass.
+        // boundaries, i.e. a node that is larger than a page or anything if nothing is placed to fit pages, can
+        // also be off if the output's positions are not continuous there. It cannot be read back then, so do not
+        // let it pass.
         if (written != size && size > bytesLeft)
-            throw new IOException(String.format("A node expected to take %d bytes at position %x took %d. " +
-                                                "A node larger than a page (%d bytes) can only be written to an " +
-                                                "output whose positions are continuous across page boundaries.",
+            throw new IOException(String.format("A branch expected to take %d bytes at position %x took %d. " +
+                                                "What crosses a page boundary (pages have %d bytes) can only be written " +
+                                                "to an output whose positions are continuous across page boundaries.",
                                                 size, start, written, maxBytesPerPage));
         assert written == size
             : String.format("Branch expected to take %d bytes at %x took %d", size, start, written);

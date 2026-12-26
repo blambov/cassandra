@@ -25,8 +25,11 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -43,11 +46,23 @@ import static org.junit.Assert.assertTrue;
 /// A writer of on-disk tries takes what a cursor has in stored form as it is stored, in place of walking it (see
 /// [BasicCursor#storedBranch]): a branch that is stored in one piece is copied as that piece, and the children of a
 /// node that were laid out away from it are copied as the span that they are in, if the trie was written with spans
-/// ([OnDiskNodeWriter.Type#PAGE_AWARE_WITH_SPANS]). What is written this way must read as what the walk would have
-/// written, wherever the cursor is in the source (inside chains, at nodes with content, under relays), whatever is
-/// taken (which the tests count), and however often what was copied is copied again.
+/// (by one of the types of node writers that the tests are run with). What is written this way must read as what the
+/// walk would have written, wherever the cursor is in the source (inside chains, at nodes with content, under relays),
+/// whatever is taken (which the tests count), and however often what was copied is copied again.
+@RunWith(Parameterized.class)
 public class OnDiskStoredBranchTest
 {
+    /// The types of node writers that record spans, with which the sources and the results are written.
+    @Parameterized.Parameters(name = "{0}")
+    public static List<Object[]> withSpans()
+    {
+        return List.of(new Object[]{ OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS },
+                       new Object[]{ OnDiskNodeWriter.Type.PAGE_STRADDLING_WITH_SPANS });
+    }
+
+    @Parameterized.Parameter
+    public OnDiskNodeWriter.Type withSpans;
+
     private static final int ITERATIONS = 60;
 
     /// The pages of the sources and of the results. The small ones have most nodes laid out, and thus most of the
@@ -249,6 +264,89 @@ public class OnDiskStoredBranchTest
         }
     }
 
+    /// An output that counts what looks like padding: a request for it, or a write of nothing but zeros, which no
+    /// node of these tests is.
+    private static final class CountingPads extends TrieUtil.PagedDataOutputBuffer
+    {
+        int pads;
+
+        CountingPads(int pageSize)
+        {
+            super(pageSize, (byte) 0);
+        }
+
+        @Override
+        public void padToPageBoundary() throws IOException
+        {
+            ++pads;
+            super.padToPageBoundary();
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException
+        {
+            boolean zeros = length > 0;
+            for (int i = 0; i < length && zeros; ++i)
+                zeros = bytes[offset + i] == 0;
+            if (zeros)
+                ++pads;
+            super.write(bytes, offset, length);
+        }
+    }
+
+    /// The writer that places nothing to fit a page pads nothing, whether it writes what it walks or takes what is
+    /// stored, and what it writes reads as the same trie as what the writer that keeps branches in pages does, and
+    /// is smaller.
+    @Test
+    public void testNothingPlacedToFitPages() throws IOException, TrieSpaceExhaustedException
+    {
+        Assume.assumeTrue(withSpans == OnDiskNodeWriter.Type.PAGE_STRADDLING_WITH_SPANS);
+        long bytes = 0;
+        long bytesInPages = 0;
+        long spans = 0;
+        for (int i = 0; i < ITERATIONS; ++i)
+        {
+            Random rand = new Random(8000 + i);
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand);
+            if (rand.nextBoolean())
+                addDeletionBranches(trie, rand, 1 + rand.nextInt(4));
+            for (int page : PAGE_SIZES)
+            {
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> written;
+                try (CountingPads out = new CountingPads(page))
+                {
+                    Live live = new Live(FORMAT, page);
+                    long root = OnDiskDeletionAwareTrieWriter.write(trie, live, OnDiskDeletionAwareTrieTest.MARKER, out, withSpans);
+                    assertEquals(0, out.pads);
+                    bytes += out.position();
+                    written = open(out.asNewBuffer(), root, live.storedFormat(), withSpans.childOrder(Direction.REVERSE));
+                }
+                assertTriesEqual(trie, written);
+
+                try (DataOutputBuffer inPages = output(page))
+                {
+                    OnDiskDeletionAwareTrieWriter.write(trie, new Live(FORMAT, page), OnDiskDeletionAwareTrieTest.MARKER, inPages,
+                                                        OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS);
+                    bytesInPages += inPages.position();
+                }
+
+                // what the stored trie has taken as it is stored
+                int otherPage = PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)];
+                try (CountingPads out = new CountingPads(otherPage))
+                {
+                    Live live = new Live(FORMAT, otherPage);
+                    long root = OnDiskDeletionAwareTrieWriter.write((BasicDeletionAwareTrie<LivePoint, DeletionMarker>) written, live,
+                                                                    OnDiskDeletionAwareTrieTest.MARKER, out, withSpans);
+                    assertEquals(0, out.pads);
+                    spans += live.spans;
+                    assertTriesEqual(trie, open(out.asNewBuffer(), root, live.storedFormat(), withSpans.childOrder(Direction.FORWARD)));
+                }
+            }
+        }
+        assertTrue(bytes + " bytes, " + bytesInPages + " in pages", bytes < bytesInPages * 19 / 20);
+        assertTrue("Spans copied: " + spans, spans > 100);
+    }
+
     /// A trie is copied whole, and the copy is copied again.
     @Test
     public void testCopy()
@@ -265,12 +363,12 @@ public class OnDiskStoredBranchTest
             for (int sourcePage : PAGE_SIZES)
             {
                 Live written = new Live(FORMAT, sourcePage);
-                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(expected, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, sourcePage, written);
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(expected, withSpans, sourcePage, written);
                 assertTriesEqual(expected, source);
                 for (int page : PAGE_SIZES)
                 {
                     Live live = new Live(FORMAT, page);
-                    OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> copy = copy(source, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, live);
+                    OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> copy = copy(source, withSpans, page, live);
                     assertTriesEqual(expected, copy);
                     pieces += live.pieces;
                     spans += live.spans;
@@ -278,7 +376,7 @@ public class OnDiskStoredBranchTest
                     points += written.serialized;
 
                     Live again = new Live(FORMAT, page);
-                    assertTriesEqual(expected, copy(copy, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, again));
+                    assertTriesEqual(expected, copy(copy, withSpans, page, again));
                     serializedAgain += again.serialized;
                 }
             }
@@ -321,7 +419,7 @@ public class OnDiskStoredBranchTest
                     if (s == 1 && rand.nextBoolean())
                         sources.add(inMemory.get(s));
                     else
-                        sources.add(write(inMemory.get(s), OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)],
+                        sources.add(write(inMemory.get(s), withSpans, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)],
                                           s == 2 ? "other" : FORMAT));
                 }
                 Live live = new Live(FORMAT, page);
@@ -329,7 +427,7 @@ public class OnDiskStoredBranchTest
                                                                                                          LivePoint::combineCollection,
                                                                                                          DeletionMarker::combineCollection,
                                                                                                          DeletionMarker::applyTo);
-                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> result = copy(merged, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, live);
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> result = copy(merged, withSpans, page, live);
                 assertTriesEqual(expected, result);
                 live.assertAccountsFor(result);
                 stored += live.pieces + live.spans;
@@ -338,7 +436,7 @@ public class OnDiskStoredBranchTest
 
                 // What a merge has made of the nodes of its sources is taken from its result like anything else.
                 Live again = new Live(FORMAT, page);
-                assertTriesEqual(expected, copy(result, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, again));
+                assertTriesEqual(expected, copy(result, withSpans, page, again));
                 serializedAgain += again.serialized;
 
                 // And so is what the merges of some of the sources have made of them, when these are merged in turn.
@@ -352,14 +450,14 @@ public class OnDiskStoredBranchTest
                                                                                                               LivePoint::combineCollection,
                                                                                                               DeletionMarker::combineCollection,
                                                                                                               DeletionMarker::applyTo);
-                    results.add(copy(ofSome, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, new Live(FORMAT, page)));
+                    results.add(copy(ofSome, withSpans, page, new Live(FORMAT, page)));
                 }
                 Live second = new Live(FORMAT, page);
                 OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> ofResults = copy(BasicDeletionAwareTrie.merge(results,
                                                                                                                   LivePoint::combineCollection,
                                                                                                                   DeletionMarker::combineCollection,
                                                                                                                   DeletionMarker::applyTo),
-                                                                                     OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, second);
+                                                                                     withSpans, page, second);
                 assertTriesEqual(expected, ofResults);
                 second.assertAccountsFor(ofResults);
                 unitsOfResults += second.units;
@@ -409,11 +507,11 @@ public class OnDiskStoredBranchTest
     /// Writes the merge of the given tries, each stored with pages of the given size, checks the result and what a
     /// copy of the result is, and returns the serializer that the merge was written with.
     @SafeVarargs
-    private static Live mergeStored(int sourcePage, int page, InMemoryDeletionAwareTrie<LivePoint, DeletionMarker>... tries)
+    private Live mergeStored(int sourcePage, int page, InMemoryDeletionAwareTrie<LivePoint, DeletionMarker>... tries)
     {
         List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources = new ArrayList<>();
         for (InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie : tries)
-            sources.add(write(trie, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, sourcePage, FORMAT));
+            sources.add(write(trie, withSpans, sourcePage, FORMAT));
         DeletionAwareTrie<LivePoint, DeletionMarker> expected = DeletionAwareTrie.merge(Arrays.asList(tries),
                                                                                         LivePoint::combineCollection,
                                                                                         DeletionMarker::combineCollection,
@@ -424,12 +522,12 @@ public class OnDiskStoredBranchTest
                                                                                                       LivePoint::combineCollection,
                                                                                                       DeletionMarker::combineCollection,
                                                                                                       DeletionMarker::applyTo),
-                                                                         OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, live);
+                                                                         withSpans, page, live);
         assertTriesEqual(expected, result);
         live.assertAccountsFor(result);
         checkMarkers(result, false, new long[5]);
         Live again = new Live(FORMAT, page);
-        OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> copied = copy(result, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, again);
+        OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> copied = copy(result, withSpans, page, again);
         assertTriesEqual(expected, copied);
         again.assertAccountsFor(copied);
         checkMarkers(copied, false, new long[5]);
@@ -517,7 +615,7 @@ public class OnDiskStoredBranchTest
             InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand);
             for (int page : PAGE_SIZES)
             {
-                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, FORMAT);
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, withSpans, page, FORMAT);
                 for (int r = 0; r < 4; ++r)
                 {
                     ByteComparable left = rand.nextInt(4) == 0 ? null : bound(rand);
@@ -530,9 +628,9 @@ public class OnDiskStoredBranchTest
                     }
                     // A view walks the paths of its bounds, also where they lead to nothing, which a writer leaves
                     // out: what is copied is compared with what is written of the same view by walking it.
-                    DeletionAwareTrie<LivePoint, DeletionMarker> expected = copy(trie.subtrie(left, right), OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, new Live(null, page));
+                    DeletionAwareTrie<LivePoint, DeletionMarker> expected = copy(trie.subtrie(left, right), withSpans, page, new Live(null, page));
                     Live live = new Live(FORMAT, page);
-                    assertTriesEqual(expected, copy(source.subtrie(left, right), OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, live));
+                    assertTriesEqual(expected, copy(source.subtrie(left, right), withSpans, page, live));
                     stored += live.pieces + live.spans;
                 }
             }
@@ -679,11 +777,11 @@ public class OnDiskStoredBranchTest
         }
     }
 
-    private static OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> writeWithContext(BasicDeletionAwareTrie<LivePoint, DeletionMarker> trie, int pageSize, ContextLive live)
+    private OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> writeWithContext(BasicDeletionAwareTrie<LivePoint, DeletionMarker> trie, int pageSize, ContextLive live)
     {
         try (DataOutputBuffer out = output(pageSize))
         {
-            long root = OnDiskDeletionAwareTrieWriter.write(trie, live, OnDiskDeletionAwareTrieTest.MARKER, out, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS);
+            long root = OnDiskDeletionAwareTrieWriter.write(trie, live, OnDiskDeletionAwareTrieTest.MARKER, out, withSpans);
             assertTrue(live.above.isEmpty());
             return OnDiskDeletionAwareTrie.open(out.asNewBuffer(), new ContextLive(live.storedFormat(), 0), OnDiskDeletionAwareTrieTest.MARKER, VERSION,
                                                 OnDiskCursor.ChildOrder.FIRST_CLOSEST, root);
@@ -769,14 +867,14 @@ public class OnDiskStoredBranchTest
 
             for (int page : PAGE_SIZES)
             {
-                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, FORMAT);
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, withSpans, page, FORMAT);
                 assertTriesEqual(trie, source);
                 Live live = new Live(FORMAT, page);
-                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> copy = copy(source, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, live);
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> copy = copy(source, withSpans, page, live);
                 // The walk that takes branches presents the deletions together with the live content, and does not
                 // write what leads to nothing, thus the two are compared as what a walk of each writes.
-                assertTriesEqual(copy(source, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, new Live(null, page)), copy);
-                assertTriesEqual(copy, copy(copy, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, new Live(FORMAT, page)));
+                assertTriesEqual(copy(source, withSpans, page, new Live(null, page)), copy);
+                assertTriesEqual(copy, copy(copy, withSpans, page, new Live(FORMAT, page)));
                 stored += live.pieces + live.spans;
             }
         }
@@ -802,16 +900,16 @@ public class OnDiskStoredBranchTest
             {
                 InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand, 1 + rand.nextInt(1500), 4, 2 + rand.nextInt(40), true);
                 addDeletionBranches(trie, rand, rand.nextInt(4));
-                sources.add(write(trie, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)], FORMAT));
+                sources.add(write(trie, withSpans, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)], FORMAT));
             }
             BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(sources,
                                                                                                      LivePoint::combineCollection,
                                                                                                      DeletionMarker::combineCollection,
                                                                                                      DeletionMarker::applyTo);
             Live live = new Live(FORMAT, page);
-            OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> taking = copy(merged, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, live);
+            OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> taking = copy(merged, withSpans, page, live);
             live.assertAccountsFor(taking);
-            assertTriesEqual(copy(merged, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, page, new Live(null, page)), taking);
+            assertTriesEqual(copy(merged, withSpans, page, new Live(null, page)), taking);
             stored += live.pieces + live.spans + live.units;
 
             OnDiskCursor<?>[] found = new OnDiskCursor<?>[count];
@@ -989,15 +1087,15 @@ public class OnDiskStoredBranchTest
     {
         Random rand = new Random(1);
         InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand, 3000, 3, 256, false);
-        OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, 256, FORMAT);
+        OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, withSpans, 256, FORMAT);
 
         Live other = new Live("other", 256);
-        assertTriesEqual(trie, copy(source, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, 256, other));
+        assertTriesEqual(trie, copy(source, withSpans, 256, other));
         assertEquals(0, other.pieces + other.spans);
         assertEquals(3000, other.serialized, 100);
 
         Live none = new Live(null, 256);
-        assertTriesEqual(trie, copy(source, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, 256, none));
+        assertTriesEqual(trie, copy(source, withSpans, 256, none));
         assertEquals(0, none.pieces + none.spans);
 
         Live noSpans = new Live(FORMAT, 256);

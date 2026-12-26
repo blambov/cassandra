@@ -133,6 +133,25 @@ public abstract class OnDiskNodeWriter<T>
             {
                 return OnDiskCursor.ChildOrder.FIRST_CLOSEST;
             }
+        },
+
+        /// As [#PAGE_AWARE_WITH_SPANS], with nothing placed to fit a page: the branches that are no bigger than one
+        /// are written one after the other in the descending order of their transitions, across page boundaries and
+        /// without padding (see "Across pages" in [OnDiskNodeWriterPageAware]). The output must have positions that are
+        /// continuous across page boundaries.
+        PAGE_STRADDLING_WITH_SPANS
+        {
+            @Override
+            public <T> OnDiskNodeWriter<T> create(DataOutputPlus out, OnDiskTrieWriter.DataSerializer<T> serializer)
+            {
+                return new OnDiskNodeWriterPageAware<>(out, serializer, true, true, null, true);
+            }
+
+            @Override
+            public OnDiskCursor.ChildOrder childOrder(Direction walkDirection)
+            {
+                return OnDiskCursor.ChildOrder.FIRST_CLOSEST;
+            }
         };
 
         /// Create a node writer of this type for a trie with the given type of content.

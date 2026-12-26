@@ -1099,6 +1099,14 @@ public class TrieUtil
         return new OnDiskWriterKind("PAGE_AWARE_" + pageSize + "_FORWARD", OnDiskNodeWriter.Type.PAGE_AWARE, pageSize, Direction.FORWARD);
     }
 
+    /// The writer that places nothing to fit the pages, which differs from the page-aware one in what it does when
+    /// a branch is larger than a page, and thus with small pages.
+    public static OnDiskWriterKind pageStraddling(int pageSize, Direction walkDirection)
+    {
+        return new OnDiskWriterKind("PAGE_STRADDLING_" + pageSize + (walkDirection.isForward() ? "_FORWARD" : ""),
+                                    OnDiskNodeWriter.Type.PAGE_STRADDLING_WITH_SPANS, pageSize, walkDirection);
+    }
+
     /// The writer kinds to run on-disk trie tests with. The small page sizes make even small tries span many pages;
     /// the smallest is below the size of many single nodes.
     public static final List<OnDiskWriterKind> ON_DISK_WRITER_KINDS = List.of(IMMEDIATE,
@@ -1107,7 +1115,10 @@ public class TrieUtil
                                                                               pageAware(256),
                                                                               pageAware(64),
                                                                               pageAware(32),
-                                                                              pageAwareForward(64));
+                                                                              pageAwareForward(64),
+                                                                              pageStraddling(256, Direction.REVERSE),
+                                                                              pageStraddling(32, Direction.REVERSE),
+                                                                              pageStraddling(64, Direction.FORWARD));
 
     /// Serializes the trie in memory with the given kind of writer and returns a trie that reads it back.
     public static <T> OnDiskTrie<T> onDiskRoundtrip(Trie<T> trie, boolean isOrdered, OnDiskTrieWriter.DataSerializer<T> serializer, OnDiskCursor.DataDeserializer<T> deserializer, OnDiskWriterKind kind)
@@ -1144,11 +1155,13 @@ public class TrieUtil
                                                                                       pageAwareForward(4096),
                                                                                       pageAwareForward(256),
                                                                                       pageAwareForward(64),
-                                                                                      pageAwareForward(32));
+                                                                                      pageAwareForward(32),
+                                                                                      pageStraddling(64, Direction.FORWARD));
 
     /// A smaller set of writer kinds for the heavier tests: the immediate writer, and the page-aware one with the
     /// pages of a file and with ones small enough for every test trie to span several.
-    public static final List<OnDiskWriterKind> MAIN_ON_DISK_WRITER_KINDS = List.of(IMMEDIATE, IMMEDIATE_FORWARD, pageAware(4096), pageAware(64), pageAwareForward(64));
+    public static final List<OnDiskWriterKind> MAIN_ON_DISK_WRITER_KINDS = List.of(IMMEDIATE, IMMEDIATE_FORWARD, pageAware(4096), pageAware(64), pageAwareForward(64),
+                                                                                   pageStraddling(64, Direction.REVERSE));
 
     /// The writer kinds as the parameters of a parameterized test.
     public static List<Object[]> asParameters(List<OnDiskWriterKind> kinds)

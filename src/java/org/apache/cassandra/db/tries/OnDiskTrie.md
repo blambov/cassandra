@@ -593,6 +593,34 @@ deletion branch.
 Spans, and the branches that are written as a whole, are what lets the content of one trie be copied into another
 without being read: see "Copying stored branches" below.
 
+#### Construction across pages
+
+What makes a lookup cheap is that the nodes above the branches that are smaller than a page are few, and close to each
+other: they are what is worth keeping in memory, and with them in memory a lookup only reads the one branch that it
+ends in. This does not need the branches to be within pages. The page-aware construction can be made to give that up
+(`PAGE_STRADDLING_WITH_SPANS`): it keeps nodes in memory and lays the children of a node out when its branch has
+become bigger than a page as above, so the same branches are written as a whole and the nodes above them are held back
+and written together in the same way; but it writes the children one after the other in the order that they have when
+they are written with their node, i.e. from the one that the node lists last to the first, wherever the pages end, and
+never pads.
+
+- What the writer makes of the nodes it is given has nothing between them, and the space it takes does not depend on how
+  the sizes of the branches relate to the page size. What branches of a little over a half or a third of a page leave
+  empty when they are kept within pages is up to a half of the file. (A span that is copied from a trie with padding
+  has the padding that is inside it.)
+- A branch that is no bigger than a page is in one page or in two that follow each other. A lookup that ends in such a
+  branch has to read both if the part that it looks for is in the first.
+- The children of a node that are written together are next to each other, in their order. A writer that takes some of
+  them from this trie finds fewer and longer pieces to copy.
+
+The immediate construction, by comparison, writes every node directly after the last of its children. A node above the
+small branches is then in a page with a part of one of these, which it shares at most with nodes that it is the closest
+child of, so keeping these nodes in memory takes nearly a page for each.
+
+Wherever else this document says that something is padded, or is placed so that it stays within a page, this is not done
+in this construction, neither for branches, nodes and the root nor for what is copied from another trie. Like a node
+that is larger than a page, everything it writes needs file positions that are continuous across page boundaries.
+
 ## Consuming
 
 Consuming a trie is by creating an `OnDiskTrie` over a given file, which in turn will create an `OnDiskCursor` to 
