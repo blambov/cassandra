@@ -663,7 +663,7 @@ public class TrieTableReader extends SSTableReaderWithFilter implements Partitio
     @Override
     protected IFilter loadFilter() throws IOException
     {
-        return TokenFilter.over(super.loadFilter(), getPartitioner());
+        return TrieFormat.filterLoader(getPartitioner()).load(descriptor);
     }
 
     @Override

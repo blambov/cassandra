@@ -735,10 +735,9 @@ most to take is asked first: where the content above has yet to settle what it g
 
 The serializer is told of everything that is taken (`storedTaken`), with its path and the cursor that has it. The
 children of a position are told when the walk reaches the position, before any of its other children is walked,
-whichever of them come first in the trie. A consumer that needs the beginnings of the keys in what was taken, e.g.
-to give them to a filter, gets them from that cursor: where the rest of a key is one chain it is read as it is
-(`OnDiskCursor.storedPathBelow`), and otherwise the paths are read from the nodes down to a given depth, and nothing
-below them (`OnDiskCursor.forEachPathBelow`).
+whichever of them come first in the trie. It is not told what the keys in what was taken are: a consumer that needs
+them has to have them from elsewhere, as the writer of trie sstables has the tokens of the partitions for its
+filter from the lists of them that its sources keep.
 
 ## Range and deletion-aware tries
 

@@ -16,11 +16,16 @@
 
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.io.IOError;
 import java.io.IOException;
 import java.util.Optional;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IOOptions;
 import org.apache.cassandra.io.sstable.KeyReader;
@@ -29,10 +34,12 @@ import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
 import org.apache.cassandra.io.storage.StorageProvider;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.metrics.TableMetrics;
@@ -46,6 +53,8 @@ import static com.google.common.base.Preconditions.checkArgument;
 /// the data file. The first and last key come from the statistics.
 public class TrieTableReaderLoadingBuilder extends SSTableReaderLoadingBuilder<TrieTableReader, TrieTableReader.Builder>
 {
+    private static final Logger logger = LoggerFactory.getLogger(TrieTableReaderLoadingBuilder.class);
+
     public TrieTableReaderLoadingBuilder(SSTable.Builder<?, ?> builder)
     {
         super(builder);
@@ -68,6 +77,46 @@ public class TrieTableReaderLoadingBuilder extends SSTableReaderLoadingBuilder<T
         throw new UnsupportedOperationException("The keys of a trie sstable are read through its reader");
     }
 
+    /// Makes the filter of the sstable of the tokens that it keeps, and saves it; null if the table has no filter,
+    /// the sstable has not kept its tokens, or they cannot be read. An sstable whose filter cannot be saved is
+    /// opened with it all the same.
+    private IFilter filterOfStoredTokens(ValidationMetadata validationMetadata)
+    {
+        double chance = tableMetadataRef.getLocal().params.bloomFilterFpChance;
+        File tokens = descriptor.fileFor(TrieFormat.Components.TOKENS);
+        if (!FilterComponent.shouldUseBloomFilter(chance) || !tokens.exists())
+            return null;
+
+        IFilter filter;
+        try
+        {
+            filter = TokenFilter.ofStoredTokens(tokens, chance);
+        }
+        catch (IOException | RuntimeException | FSError e)
+        {
+            logger.warn("The bloom filter of {} could not be made of its tokens, reads will not be filtered", descriptor, e);
+            return null;
+        }
+
+        try
+        {
+            FilterComponent.save(filter, descriptor, true);
+            if (validationMetadata != null && validationMetadata.bloomFilterFPChance != chance)
+            {
+                StatsComponent.load(descriptor, MetadataType.values())
+                              .with(validationMetadata.withBloomFilterFPChance(chance))
+                              .save(descriptor);
+            }
+            if (descriptor.fileFor(Components.FILTER).exists())
+                TOCComponent.maybeAdd(descriptor, Components.FILTER);
+        }
+        catch (IOException | RuntimeException | IOError e)
+        {
+            logger.warn("The bloom filter of {} was made of its tokens and could not be saved", descriptor, e);
+        }
+        return filter;
+    }
+
     @Override
     protected void openComponents(TrieTableReader.Builder builder, SSTable.Owner owner, boolean validate, boolean online) throws IOException
     {
@@ -84,10 +133,15 @@ public class TrieTableReaderLoadingBuilder extends SSTableReaderLoadingBuilder<T
             validatePartitioner(builder.getTableMetadataRef().getLocal(), validationMetadata);
 
             IPartitioner partitioner = tableMetadataRef.getLocal().partitioner;
-            // A filter that is missing or cannot be loaded is not rebuilt.
-            IFilter filter = online ? FilterComponent.maybeLoadBloomFilter(descriptor, components, tableMetadataRef.get(), validationMetadata)
+            // A filter of tokens that is missing or cannot be loaded is made again of the tokens that the sstable
+            // keeps, as is one that is not loaded because the table now asks for another chance than it was made
+            // for (see FilterComponent.maybeLoadBloomFilter for when that is). One of keys is not.
+            IFilter filter = online ? FilterComponent.maybeLoadBloomFilter(descriptor, components, tableMetadataRef.get(), validationMetadata,
+                                                                           TrieFormat.filterLoader(partitioner))
                                     : null;
-            builder.setFilter(filter != null ? TokenFilter.over(filter, partitioner) : FilterFactory.AlwaysPresent);
+            if (filter == null && online && TokenFilter.isUsedWith(partitioner))
+                filter = filterOfStoredTokens(validationMetadata);
+            builder.setFilter(filter != null ? filter : FilterFactory.AlwaysPresent);
 
             builder.setFirst(partitioner.decorateKey(statsMetadata.firstKey));
             builder.setLast(partitioner.decorateKey(statsMetadata.lastKey));

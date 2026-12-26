@@ -121,8 +121,7 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
         /// - otherwise a child of the position of the walk with everything below it and its own content, which
         ///   `source` has stored as the node that ends at `node`; the path is the one of the child.
         ///
-        /// `length` is the number of bytes that were copied. The cursor must not be moved; it can give the
-        /// beginnings of the paths in what was taken (see [OnDiskCursor#forEachPathBelow]).
+        /// `length` is the number of bytes that were copied. The cursor must not be moved.
         ///
         /// What is below a position is told when the walk is there, i.e. in the order of the walk. The children of
         /// a position are all told when the walk reaches the position, in no particular order and before any

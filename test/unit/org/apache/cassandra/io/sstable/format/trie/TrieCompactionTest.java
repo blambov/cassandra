@@ -16,11 +16,18 @@
 
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
@@ -68,6 +75,7 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
+import org.apache.cassandra.utils.MurmurHash;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -202,7 +210,7 @@ public class TrieCompactionTest extends CQLTester
             {
                 try (UnfilteredRowIterator partition = scanner.next())
                 {
-                    content.append("pk=").append(Int32Type.instance.compose(partition.partitionKey().getKey()))
+                    content.append("pk=").append(metadata.partitionKeyType.getString(partition.partitionKey().getKey()))
                            .append(' ').append(partition.partitionLevelDeletion()).append('\n');
                     if (!partition.staticRow().isEmpty())
                         content.append("  ").append(partition.staticRow().toString(metadata, true)).append('\n');
@@ -243,7 +251,8 @@ public class TrieCompactionTest extends CQLTester
                              sstable.getFirst(), sstable.getLast());
     }
 
-    /// The filter of the sstable, if it has one, has all of its partitions and few others.
+    /// The filter of the sstable, if it has one, has all of its partitions and few others, and the tokens that the
+    /// sstable keeps for the filters of its compactions are the ones of its partitions, and no others.
     private static void assertFilterHasPartitions(SSTableReader sstable)
     {
         IFilter filter = ((SSTableReaderWithFilter) sstable).getFilter();
@@ -251,6 +260,7 @@ public class TrieCompactionTest extends CQLTester
             return;
 
         int partitions = 0;
+        List<Long> tokens = new ArrayList<>();
         try (ISSTableScanner scanner = sstable.getScanner())
         {
             while (scanner.hasNext())
@@ -260,12 +270,19 @@ public class TrieCompactionTest extends CQLTester
                     assertTrue("Filter of " + sstable + " lacks " + partition.partitionKey(), filter.isPresent(partition.partitionKey()));
                     assertTrue(sstable.mayContainAssumingKeyIsInRange(partition.partitionKey()));
                     ++partitions;
+                    long token = partition.partitionKey().getToken().getLongValue();
+                    if (tokens.isEmpty() || tokens.get(tokens.size() - 1) != token)
+                        tokens.add(token);
                 }
             }
         }
-        assertEquals(partitions, sstable.getSSTableMetadata().estimatedPartitionSize.count());
-        // The keys are estimated from what the writer was given of every partition, as the filter is.
-        assertThat(SSTableReader.getApproximateKeyCount(List.of(sstable))).isBetween(partitions * 9L / 10 - 1, partitions * 11L / 10 + 1);
+        assertThat(filter).isInstanceOf(TokenFilter.class);
+        assertEquals(tokens, storedTokens(sstable));
+        assertEquals(tokens.size(), ((TokenFilter) filter).tokens);
+        // What was copied is counted by its tokens.
+        assertThat(sstable.getSSTableMetadata().estimatedPartitionSize.count()).isBetween((long) tokens.size(), (long) partitions);
+        // The keys are estimated from the tokens, as the filter is made of them.
+        assertThat(SSTableReader.getApproximateKeyCount(List.of(sstable))).isBetween(tokens.size() * 9L / 10 - 1, tokens.size() * 11L / 10 + 1);
 
         // No table of these tests has keys this large.
         int others = 2000;
@@ -274,6 +291,25 @@ public class TrieCompactionTest extends CQLTester
             if (filter.isPresent(sstable.getPartitioner().decorateKey(Int32Type.instance.decompose(1_000_000_000 + pk))))
                 ++passed;
         assertThat(passed).as("Keys that %s does not have and its filter passes, of %d", sstable, others).isLessThan(others / 10);
+    }
+
+    /// The tokens that the sstable keeps for the filters of its compactions.
+    private static List<Long> storedTokens(SSTableReader sstable)
+    {
+        File file = sstable.descriptor.fileFor(TrieFormat.Components.TOKENS);
+        assertTrue(file + " is missing", file.exists());
+        List<Long> stored = new ArrayList<>();
+        try (StoredTokens.Source source = new StoredTokens.Source(file))
+        {
+            while (source.hasNext())
+                stored.add(source.next());
+            assertEquals(stored.size(), source.tokens());
+        }
+        catch (IOException e)
+        {
+            throw new AssertionError(e);
+        }
+        return stored;
     }
 
     /// What a compaction made of the sstables of the table.
@@ -864,7 +900,7 @@ public class TrieCompactionTest extends CQLTester
     }
 
     /// With a bloom filter, which this format makes of the tokens of the partitions, the same is copied, and the
-    /// filter is given the tokens that lead to what is copied: it has every partition of the result, whose
+    /// filter is made of the tokens that the sstables have kept: it has every partition of the result, whose
     /// partitions are counted by them.
     @Test
     public void testCopiedPartitionsWithFilter() throws Throwable
@@ -1053,6 +1089,266 @@ public class TrieCompactionTest extends CQLTester
         assertEquals(exact.substring(exact.indexOf(", partition deletions ")), estimated.substring(estimated.indexOf(", partition deletions ")));
     }
 
+    /// Partitions of an sstable are deleted in another, and the deletions are old enough for nothing to be left of
+    /// them, while the rest of the first sstable is copied as it is stored: the filter of the result is made of
+    /// the tokens that the first sstable keeps, without the ones of the partitions that are gone.
+    @Test
+    public void testTokensOfResultWithoutPurgedPartitions() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie' AND gc_grace_seconds = 0");
+        disableCompaction();
+        ColumnFamilyStore cfs = cfs();
+        int partitions = 6000;
+        for (int pk = 0; pk < partitions; ++pk)
+            execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, 1, "v" + pk, pk, 10_000L + pk % 5);
+        flush();
+        // every seventh, runs of them, and the last ones by token, after which nothing is written
+        List<Integer> byToken = new ArrayList<>();
+        for (int pk = 0; pk < partitions; ++pk)
+            byToken.add(pk);
+        byToken.sort(Comparator.comparing(pk -> cfs.getPartitioner().decorateKey(Int32Type.instance.decompose(pk))));
+        Set<Integer> deleted = new HashSet<>();
+        for (int i = 0; i < partitions; ++i)
+            if (i % 7 == 0 || i >= 1000 && i < 1100 || i >= partitions - 3)
+                deleted.add(byToken.get(i));
+        for (int pk : deleted)
+            execute("DELETE FROM %s USING TIMESTAMP 20000 WHERE pk = ?", pk);
+        // and partitions that only the second sstable has, which are walked
+        for (int pk = partitions; pk < partitions + 500; ++pk)
+            execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, 1, "v" + pk, pk, 20_000L);
+        flush();
+        assertEquals(2, liveSSTables().size());
+        Uninterruptibles.sleepUninterruptibly(2100, TimeUnit.MILLISECONDS);
+
+        snapshotInputs();
+        long[] before = copied();
+        CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(true);
+        Result copying = compact(true, sstable -> true, true);
+        copying.assertCompactedByTries(true);
+        assertThat(copied()[0] - before[0]).isGreaterThan(10);
+        assertEquals(1, liveSSTables().size());
+
+        // The result has the tokens of its partitions and no others (see Result), so its filter passes the keys
+        // of the partitions that are gone as rarely as any that it does not have.
+        SSTableReader result = liveSSTables().get(0);
+        assertEquals(partitions + 500 - deleted.size(), storedTokens(result).size());
+        IFilter filter = ((SSTableReaderWithFilter) result).getFilter();
+        int passed = 0;
+        for (int pk : deleted)
+            if (filter.isPresent(cfs.getPartitioner().decorateKey(Int32Type.instance.decompose(pk))))
+                ++passed;
+        assertThat(passed).isLessThan(deleted.size() / 20);
+
+        restoreInputs();
+        Result fromIterators = compact(false, sstable -> true, true);
+        fromIterators.assertCompactedByTries(false);
+        assertEquals(fromIterators.contents, copying.contents);
+        assertRowsEqual(fromIterators.rows, copying.rows);
+    }
+
+    /// Partitions whose tokens have most of their bytes in common, and different partitions with the same token:
+    /// what the sstables share are then the nodes inside the tokens, down to their last bytes, and the partitions
+    /// below the node of one token. What one sstable has there is copied when the walk reaches the node, ahead of
+    /// partitions with lower tokens, and the result still has the tokens of its partitions, all of them and no
+    /// others.
+    @Test
+    public void testTokensThatShareBytes() throws Throwable
+    {
+        testTokensThatShareBytes(false, "");
+    }
+
+    @Test
+    public void testTokensThatShareBytesWithPurgedPartitions() throws Throwable
+    {
+        testTokensThatShareBytes(true, "");
+    }
+
+    @Test
+    public void testTokensThatShareBytesSplitByShards() throws Throwable
+    {
+        testTokensThatShareBytes(false, SHARDED);
+        testTokensThatShareBytes(true, SHARDED);
+    }
+
+    private void testTokensThatShareBytes(boolean deletions, String options) throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS.replace("pk int", "pk blob") + " WITH memtable = 'trie' AND gc_grace_seconds = 0" + options);
+        disableCompaction();
+        Random rand = new Random(deletions ? 31 : 32);
+        // Groups of up to 8 tokens that differ in their last byte, or in the last two, with up to 3 keys each.
+        Map<ByteBuffer, Integer> keys = new LinkedHashMap<>();
+        for (int group = 0; group < 2500; ++group)
+        {
+            long base = rand.nextLong() & (rand.nextBoolean() ? ~0xFFL : ~0xFFFFL);
+            for (int i = 1 + rand.nextInt(8); i > 0; --i)
+            {
+                long token = base | rand.nextInt(1 << Long.numberOfTrailingZeros(base | 0x10000));
+                for (int j = rand.nextInt(4) == 0 ? 1 + rand.nextInt(3) : 1; j > 0; --j)
+                {
+                    // the sstables that have the partition, as bits, of which one is the most common
+                    keys.put(keyWithToken(token, j), rand.nextInt(3) > 0 ? 1 << rand.nextInt(2) : 1 + rand.nextInt(3));
+                }
+            }
+        }
+
+        for (int sstable = 0; sstable < 2; ++sstable)
+        {
+            for (Map.Entry<ByteBuffer, Integer> key : keys.entrySet())
+            {
+                if ((key.getValue() & 1 << sstable) == 0)
+                    continue;
+                execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", key.getKey(), sstable, "v" + sstable, 1, 10_000L + sstable);
+                // a partition that is larger than a page now and then, which is not copied as one piece
+                if (rand.nextInt(50) == 0)
+                    for (int ck = 10; ck < 80; ++ck)
+                        execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", key.getKey(), ck, "a value of a larger partition " + ck, ck, 10_000L);
+            }
+            flush();
+        }
+        if (!deletions)
+        {
+            Object[] results = compactCopying();
+            assertThat(((long[]) results[1])[0]).isGreaterThan(1000);
+            return;
+        }
+
+        Set<ByteBuffer> deleted = new HashSet<>();
+        for (ByteBuffer key : keys.keySet())
+            if (rand.nextInt(4) == 0)
+            {
+                execute("DELETE FROM %s USING TIMESTAMP 20000 WHERE pk = ?", key);
+                deleted.add(key);
+            }
+        flush();
+        Uninterruptibles.sleepUninterruptibly(2100, TimeUnit.MILLISECONDS);
+
+        snapshotInputs();
+        long[] before = copied();
+        CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(true);
+        Result copying = compact(true, sstable -> true, true);
+        copying.assertCompactedByTries(true);
+        assertThat(copied()[0] - before[0]).isGreaterThan(1000);
+        assertEquals(keys.size() - deleted.size(), execute("SELECT DISTINCT pk FROM %s").size());
+
+        restoreInputs();
+        Result fromIterators = compact(false, sstable -> true, true);
+        fromIterators.assertCompactedByTries(false);
+        assertEquals(fromIterators.contents, copying.contents);
+        assertRowsEqual(fromIterators.rows, copying.rows);
+    }
+
+    /// The n-th of the keys that have the given token.
+    private ByteBuffer keyWithToken(long token, int n)
+    {
+        long[] hash = MurmurHash.inv_hash3_x64_128(new long[]{ token, n });
+        ByteBuffer key = ByteBuffer.allocate(16);
+        key.putLong(hash[0]).putLong(hash[1]).flip();
+        assertEquals(token, cfs().getPartitioner().getToken(key).getLongValue());
+        return key;
+    }
+
+    /// Several partitions with the same token that both sstables have, and are thus walked, next to partitions that
+    /// one of them has, which are copied: more partitions are walked than the result has tokens. What is recorded of
+    /// the partitions of a result is still about the ones that it has, and not about all that the sstables have.
+    @Test
+    public void testResultsWithFewerTokensThanPartitions() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS.replace("pk int", "pk blob") + " WITH memtable = 'trie'" + SHARDED);
+        disableCompaction();
+        Random rand = new Random(33);
+        List<ByteBuffer> shared = new ArrayList<>();
+        for (int i = 0; i < 2000; ++i)
+        {
+            long token = rand.nextLong();
+            for (int n = 1; n <= 4; ++n)
+                shared.add(keyWithToken(token, n));
+        }
+        List<ByteBuffer> single = new ArrayList<>();
+        for (int i = 0; i < 1000; ++i)
+            single.add(keyWithToken(rand.nextLong(), 1));
+        for (int sstable = 0; sstable < 2; ++sstable)
+        {
+            for (ByteBuffer key : shared)
+                execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", key, sstable, "v" + sstable, 1, 10_000L);
+            for (int i = sstable; i < single.size(); i += 2)
+                execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", single.get(i), sstable, "v" + sstable, 1, 10_000L);
+            flush();
+        }
+
+        // the results are checked as they are made (see Result)
+        Object[] results = compactCopying();
+        assertThat(((Result) results[0]).contents.size()).isGreaterThan(1);
+        assertThat(((long[]) results[1])[0]).isGreaterThan(100);
+    }
+
+    /// A compaction takes partitions in the form that they are stored in only if their sstables have kept the
+    /// tokens that the filter of the result is to be made of: one of them was written when the table had no
+    /// filter, or has lost them, or has them damaged. The partitions are then all shown to the writer, and the
+    /// result has the tokens for the next compaction to use.
+    @Test
+    public void testSourcesWithoutTokens() throws Throwable
+    {
+        for (String state : new String[]{ "never written", "lost", "damaged" })
+        {
+            boolean lost = !state.equals("never written");
+            createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie'" + (lost ? "" : " AND bloom_filter_fp_chance = 1"));
+            disableCompaction();
+            int partitions = 4000;
+            for (int sstable = 0; sstable < 2; ++sstable)
+            {
+                if (sstable == 1 && !lost)
+                    alterTable("ALTER TABLE %s WITH bloom_filter_fp_chance = 0.01");
+                for (int pk = sstable; pk < partitions; pk += 2)
+                    execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, 1, "v" + pk, pk, 10_000L);
+                flush();
+            }
+            List<SSTableReader> sources = liveSSTables();
+            assertEquals(2, sources.size());
+            sources.sort(Comparator.comparing(sstable -> sstable.descriptor.id.toString()));
+            File tokens = sources.get(0).descriptor.fileFor(TrieFormat.Components.TOKENS);
+            assertEquals(state, lost, tokens.exists());
+            if (state.equals("lost"))
+                tokens.delete();
+            else if (state.equals("damaged"))
+                damageFirstByte(tokens);
+            assertTrue(sources.get(1).descriptor.fileFor(TrieFormat.Components.TOKENS).exists());
+
+            long[] before = copied();
+            CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(true);
+            Result result = compact(true, sstable -> true, true);
+            result.assertCompactedByTries(true);
+            // nothing with whole partitions in it, and every partition as what it has below its root
+            assertEquals(state, before[0], copied()[0]);
+            assertThat(copied()[1] - before[1]).isGreaterThanOrEqualTo(partitions);
+            assertEquals(1, liveSSTables().size());
+            assertEquals(partitions, storedTokens(liveSSTables().get(0)).size());
+            assertEquals(partitions, execute("SELECT pk FROM %s").size());
+            for (int pk = 0; pk < partitions; pk += 97)
+                assertEquals(1, execute("SELECT v FROM %s WHERE pk = ?", pk).size());
+
+            // What is made of the result takes whole partitions again.
+            for (int pk = partitions; pk < partitions + 100; ++pk)
+                execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, 1, "v" + pk, pk, 10_000L);
+            flush();
+            before = copied();
+            Result next = compact(true, sstable -> true, true);
+            next.assertCompactedByTries(true);
+            assertThat(copied()[0] - before[0]).isGreaterThan(10);
+            assertEquals(partitions + 100, storedTokens(liveSSTables().get(0)).size());
+        }
+    }
+
+    private static void damageFirstByte(File file) throws IOException
+    {
+        try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE))
+        {
+            ByteBuffer first = ByteBuffer.allocate(1);
+            assertEquals(1, channel.read(first, 0));
+            first.put(0, (byte) (first.get(0) ^ 1)).flip();
+            assertEquals(1, channel.write(first, 0));
+        }
+    }
+
     /// Two sstables whose partitions alternate in the order of their tokens: no branch of the trie above the
     /// partitions is one sstable's alone, and the partitions are copied as the children of the nodes that the two
     /// share. They are counted, and the times of the result are bounds of what it has.
@@ -1125,6 +1421,53 @@ public class TrieCompactionTest extends CQLTester
         {
             CassandraRelevantProperties.BLOOM_FILTER_LAZY_LOADING.reset();
             CassandraRelevantProperties.BLOOM_FILTER_LAZY_LOADING_THRESHOLD.reset();
+        }
+    }
+
+    /// A filter that is missing when its sstable is opened is made of the tokens that the sstable keeps, and saved;
+    /// one that was made for another chance than the table now asks for is made again, if that is asked for.
+    @Test
+    public void testFilterMadeOfStoredTokens() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie'");
+        disableCompaction();
+        int partitions = 3000;
+        for (int pk = 0; pk < partitions; ++pk)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, 1, "v" + pk);
+        flush();
+        SSTableReaderWithFilter flushed = (SSTableReaderWithFilter) liveSSTables().get(0);
+        long size = flushed.getFilter().offHeapSize();
+        File filterFile = flushed.descriptor.fileFor(SSTableFormat.Components.FILTER);
+        assertTrue(filterFile.exists());
+
+        snapshotInputs();
+        for (File file : cfs().getDirectories().sstableLister(Directories.OnTxnErr.IGNORE).snapshots(SNAPSHOT).listFiles())
+            if (file.name().endsWith("Filter.db"))
+                file.delete();
+        restoreInputs();
+        SSTableReaderWithFilter sstable = (SSTableReaderWithFilter) liveSSTables().get(0);
+        assertThat(sstable.getFilter()).isInstanceOf(TokenFilter.class);
+        assertEquals(size, sstable.getFilter().offHeapSize());
+        assertFilterHasPartitions(sstable);
+        assertTrue(sstable.descriptor.fileFor(SSTableFormat.Components.FILTER).exists());
+        assertEmpty(execute("SELECT v FROM %s WHERE pk = 123456"));
+
+        // for a much lower chance, which takes a larger filter
+        CassandraRelevantProperties.BF_RECREATE_ON_FP_CHANCE_CHANGE.setBoolean(true);
+        try
+        {
+            alterTable("ALTER TABLE %s WITH bloom_filter_fp_chance = 0.0001");
+            snapshotInputs();
+            restoreInputs();
+            SSTableReaderWithFilter reopened = (SSTableReaderWithFilter) liveSSTables().get(0);
+            assertThat(reopened.getFilter()).isInstanceOf(TokenFilter.class);
+            assertThat(reopened.getFilter().offHeapSize()).isGreaterThan(size * 3 / 2);
+            assertFilterHasPartitions(reopened);
+            assertEquals(partitions, execute("SELECT pk FROM %s").size());
+        }
+        finally
+        {
+            CassandraRelevantProperties.BF_RECREATE_ON_FP_CHANCE_CHANGE.reset();
         }
     }
 

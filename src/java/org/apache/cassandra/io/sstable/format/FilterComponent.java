@@ -50,6 +50,17 @@ public class FilterComponent
     }
 
     /**
+     * Reads the filter of an sstable from its component.
+     */
+    public interface Loader
+    {
+        /**
+         * @return the filter, or null if the sstable has no filter component
+         */
+        IFilter load(Descriptor descriptor) throws IOException;
+    }
+
+    /**
      * Load bloom filter from Filter.db file.
      */
     public static IFilter load(Descriptor descriptor) throws IOException
@@ -106,6 +117,15 @@ public class FilterComponent
      */
     public static IFilter maybeLoadBloomFilter(Descriptor descriptor, Set<Component> components, TableMetadata metadata, ValidationMetadata validationMetadata)
     {
+        return maybeLoadBloomFilter(descriptor, components, metadata, validationMetadata, FilterComponent::load);
+    }
+
+    /**
+     * As {@link #maybeLoadBloomFilter(Descriptor, Set, TableMetadata, ValidationMetadata)}, for a format whose filter
+     * component is not read by {@link #load}.
+     */
+    public static IFilter maybeLoadBloomFilter(Descriptor descriptor, Set<Component> components, TableMetadata metadata, ValidationMetadata validationMetadata, Loader loader)
+    {
         double currentFPChance = validationMetadata != null ? validationMetadata.bloomFilterFPChance : Double.NaN;
         double desiredFPChance = metadata.params.bloomFilterFpChance;
 
@@ -139,7 +159,7 @@ public class FilterComponent
 
         try
         {
-            filter = load(descriptor);
+            filter = loader.load(descriptor);
             if (filter == null || !filter.isInformative())
                 logger.info("Bloom filter for {} is missing or invalid", descriptor);
         }
