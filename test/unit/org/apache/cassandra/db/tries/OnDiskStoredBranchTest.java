@@ -32,9 +32,13 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.compress.BufferType;
+import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.SimpleChunkReader;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.apache.cassandra.db.tries.TrieUtil.VERSION;
@@ -345,6 +349,87 @@ public class OnDiskStoredBranchTest
         }
         assertTrue(bytes + " bytes, " + bytesInPages + " in pages", bytes < bytesInPages * 19 / 20);
         assertTrue("Spans copied: " + spans, spans > 100);
+    }
+
+    /// What is taken of a stored trie does not depend on the buffers that it is read through: a piece that is in
+    /// two of them, which is what the writer that places nothing to fit pages leaves when the file is read a page
+    /// at a time, is found and taken like one that is in one buffer.
+    @Test
+    public void testPiecesAcrossBuffers() throws IOException
+    {
+        long across = 0;
+        for (int i = 0; i < ITERATIONS / 2; ++i)
+        {
+            Random rand = new Random(9000 + i);
+            int count = 1 + rand.nextInt(3);
+            List<DeletionAwareTrie<LivePoint, DeletionMarker>> inMemory = new ArrayList<>();
+            for (int s = 0; s < count; ++s)
+                inMemory.add(randomTrie(rand));
+            DeletionAwareTrie<LivePoint, DeletionMarker> expected = count == 1 ? inMemory.get(0)
+                                                                               : DeletionAwareTrie.merge(inMemory,
+                                                                                                         LivePoint::combineCollection,
+                                                                                                         DeletionMarker::combineCollection,
+                                                                                                         DeletionMarker::applyTo,
+                                                                                                         false);
+            for (int page : new int[]{ 64, 256 })
+            {
+                List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> whole = new ArrayList<>();
+                List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> inPages = new ArrayList<>();
+                List<ChannelProxy> channels = new ArrayList<>();
+                List<File> files = new ArrayList<>();
+                try
+                {
+                    for (int s = 0; s < count; ++s)
+                    {
+                        try (DataOutputBuffer out = output(page))
+                        {
+                            Live live = new Live(FORMAT, page);
+                            long root = OnDiskDeletionAwareTrieWriter.write(inMemory.get(s), live, OnDiskDeletionAwareTrieTest.MARKER, out, withSpans);
+                            OnDiskCursor.ChildOrder order = withSpans.childOrder(Direction.REVERSE);
+                            whole.add(open(out.asNewBuffer(), root, live.storedFormat(), order));
+
+                            File file = TrieUtil.toFile(out);
+                            files.add(file);
+                            ChannelProxy channel = new ChannelProxy(file);
+                            channels.add(channel);
+                            inPages.add(OnDiskDeletionAwareTrie.open(new SimpleChunkReader(channel, -1, BufferType.OFF_HEAP, page),
+                                                                     new Live(live.storedFormat(), 0), OnDiskDeletionAwareTrieTest.MARKER,
+                                                                     VERSION, order, root));
+                        }
+                    }
+
+                    int otherPage = PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)];
+                    Live fromWhole = new Live(FORMAT, otherPage);
+                    Live fromPages = new Live(FORMAT, otherPage);
+                    OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> ofWhole = copy(merged(whole), withSpans, otherPage, fromWhole);
+                    OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> ofPages = copy(merged(inPages), withSpans, otherPage, fromPages);
+                    assertTriesEqual(expected, ofWhole);
+                    assertTriesEqual(expected, ofPages);
+                    fromPages.assertAccountsFor(ofPages);
+                    assertEquals(fromWhole.serialized, fromPages.serialized);
+                    assertEquals(fromWhole.pieces, fromPages.pieces);
+                    assertEquals(fromWhole.units, fromPages.units);
+                    assertEquals(fromWhole.spans, fromPages.spans);
+                    assertEquals(fromWhole.storedBytes, fromPages.storedBytes);
+                    across += fromPages.pieces + fromPages.units;
+                }
+                finally
+                {
+                    channels.forEach(ChannelProxy::close);
+                    files.forEach(File::delete);
+                }
+            }
+        }
+        assertTrue("Pieces and units taken: " + across, across > 1000);
+    }
+
+    private static BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged(List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources)
+    {
+        return sources.size() == 1 ? sources.get(0)
+                                   : BasicDeletionAwareTrie.merge(sources,
+                                                                  LivePoint::combineCollection,
+                                                                  DeletionMarker::combineCollection,
+                                                                  DeletionMarker::applyTo);
     }
 
     /// A trie is copied whole, and the copy is copied again.

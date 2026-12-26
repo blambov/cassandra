@@ -1161,12 +1161,14 @@ enum OnDiskReadNodeType
         return checkedChild(base, delta, limit);
     }
 
+    /// The index of the child at the distance `delta` from `base`, [#BEFORE_LIMIT] if that is not after `limit`: the
+    /// bytes can be a part of a file that begins after the child.
     private static int checkedChild(int base, long delta, int limit)
     {
-        if (delta < 0 || delta >= base)
+        if (delta < 0)
             return NOT_ONE_PIECE;
-        int child = base - (int) delta;
-        return child > limit ? child : BEFORE_LIMIT;
+        long child = base - delta;
+        return child > limit ? (int) child : BEFORE_LIMIT;
     }
 
     /// The index where the content item that ends at `end` with its length begins, [#BEFORE_LIMIT] if that is

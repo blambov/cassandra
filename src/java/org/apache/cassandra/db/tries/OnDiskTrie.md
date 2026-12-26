@@ -712,8 +712,8 @@ is offered if it can:
   The piece begins where the child that was written first does, which is the one that the node lists last, and so
   on down from that child: only the nodes on that way are read. The piece is copied and placed like any other
   branch that the writer has completed. A position inside a chain node has no node code of its own in the file; the
-  rest of the chain is copied with the code that it would have. Only pieces that are within one buffer of the source
-  (a page of a file) and no longer than a page of the result are taken.
+  rest of the chain is copied with the code that it would have. Only pieces that are no longer than a page of the
+  result are taken.
 - The children of a node with a span node are copied as their span, whatever its length, and a node listing them
   where the copy has them is made in place of the one that the source has. Spans of 16 pages or more are placed at
   the offset in the page that they have in their source, to keep what is in them within pages; shorter ones are

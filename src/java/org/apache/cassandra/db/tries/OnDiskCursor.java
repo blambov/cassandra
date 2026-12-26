@@ -734,8 +734,9 @@ public class OnDiskCursor<T> implements Cursor<T>
     /// [OnDiskWriteNodeType#SCATTERED_BITS]). The piece is thus not read to find where it begins, only the nodes on
     /// the way to the first that was written of it ([OnDiskReadNodeType#pieceStart]).
     ///
-    /// A piece is only found if all of it is in the buffer that has its end, which is the case for what a node
-    /// writer has placed as a whole: [OnDiskNodeWriterPageAware] does not let it cross pages.
+    /// A piece is looked for in the buffer that has its end, where all of it is if a node writer that keeps
+    /// what it places as a whole within a page has written it ([OnDiskNodeWriterPageAware], unless it is made to
+    /// place nothing to fit pages). One that begins before that buffer is read into an array to be found.
     long storedBranchStart(int maxLength)
     {
         if (scattered || spanStart >= 0)
@@ -747,9 +748,30 @@ public class OnDiskCursor<T> implements Cursor<T>
         int postCode = (int) (postCodePos - currentBufferOffset);
         int lowest = Math.max(postCode + 1 - maxLength, 0);
         int start = OnDiskReadNodeType.pieceStart(currentBuffer, nodeCode, postCode, lowest);
+        if (start == OnDiskReadNodeType.BEFORE_LIMIT && postCode + 1 < maxLength && currentBufferOffset > 0)
+            return pieceStartAcrossBuffers(postCodePos, nodeCode, maxLength - 1);
         assert start < 0 || currentBufferOffset + start == storedBranchStartByScan(maxLength)
             : "A node at " + (postCodePos + 1) + " that is not marked has a branch that is not one piece";
         return start >= 0 ? currentBufferOffset + start : -1;
+    }
+
+    /// The bytes of a piece that is not all in one buffer of the file.
+    private byte[] pieceBytes;
+
+    /// Where the piece begins that ends with a node of the given code whose other bytes are the ones before the
+    /// position `postCode`, if it is one of no more than `maxLength` bytes before that position, for a piece that
+    /// does not begin in the buffer which has its end; -1 if it is not one.
+    private long pieceStartAcrossBuffers(long postCode, int code, int maxLength)
+    {
+        long from = Math.max(0, postCode - maxLength);
+        int length = (int) (postCode - from);
+        if (pieceBytes == null || pieceBytes.length < length)
+            pieceBytes = new byte[Math.max(length, 1 << 12)];
+        copyStoredBytes(from, postCode, pieceBytes, 0);
+        int start = OnDiskReadNodeType.pieceStart(ByteBuffer.wrap(pieceBytes), code, length, 0);
+        assert start < 0 || start == OnDiskReadNodeType.branchStart(Arrays.copyOf(pieceBytes, length), code, length, 0, Integer.MAX_VALUE)
+            : "A node at " + (postCode + 1) + " that is not marked has a branch that is not one piece";
+        return start >= 0 ? from + start : -1;
     }
 
     /// What [#storedBranchStart] gives, as found by reading the whole branch and going by nothing but where its nodes
@@ -783,8 +805,7 @@ public class OnDiskCursor<T> implements Cursor<T>
     void copyStoredBranch(long start, byte[] target, int offset)
     {
         int length = (int) (postCodePos - start);
-        seekTo(postCodePos);
-        FastByteOperations.copy(currentBuffer, (int) (start - currentBufferOffset), target, offset, length);
+        copyStoredBytes(start, postCodePos, target, offset);
         // The code of the node, which is not in the file if the position is inside a chain node.
         target[offset + length] = (byte) nodeCode;
     }
@@ -851,8 +872,8 @@ public class OnDiskCursor<T> implements Cursor<T>
 
     /// The position where the stored form of a child that [#storedChildren] gave the position `child` for begins,
     /// if that is one piece of at most `maxLength` bytes that has the node of the child and everything below it,
-    /// nothing else, and no alternate branch (see [#storedBranchStart]); -1 if not, or if not all of it is in one
-    /// buffer of the file. Unlike what is taken below a position, this has the content of the child.
+    /// nothing else, and no alternate branch (see [#storedBranchStart]); -1 if not. Unlike what is taken below a
+    /// position, this has the content of the child.
     long storedUnitStart(long child, int maxLength)
     {
         seekTo(child);
@@ -860,7 +881,10 @@ public class OnDiskCursor<T> implements Cursor<T>
         int lowest = Math.max(end - maxLength, 0);
         if (end - 1 < lowest)
             return -1;
-        int start = OnDiskReadNodeType.pieceStart(currentBuffer, currentBuffer.get(end - 1) & 0xFF, end - 1, lowest);
+        int code = currentBuffer.get(end - 1) & 0xFF;
+        int start = OnDiskReadNodeType.pieceStart(currentBuffer, code, end - 1, lowest);
+        if (start == OnDiskReadNodeType.BEFORE_LIMIT && end < maxLength && currentBufferOffset > 0)
+            return pieceStartAcrossBuffers(child - 1, code, maxLength - 1);
         assert start < 0 || start == unitStartByScan(end, lowest) : "A node at " + child + " that is not marked has a branch that is not one piece";
         return start >= 0 ? currentBufferOffset + start : -1;
     }
