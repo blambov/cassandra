@@ -191,6 +191,20 @@ public abstract class SimpleTableWriter extends CQLTester
             // The breakdown reads the files in its own way and may not know everything a newer format writes.
             System.err.println("No data file breakdown: " + e);
         }
+
+        try
+        {
+            TrieDataFilePages pages = new TrieDataFilePages();
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+                if (sstable instanceof TrieTableReader)
+                    pages.add(sstable.descriptor.fileFor(SSTableFormat.Components.DATA));
+            if (pages.files() > 0)
+                System.err.print(pages.report());
+        }
+        catch (Exception e)
+        {
+            System.err.println("No pages read: " + e);
+        }
     }
 
     public void performWrite(long ofs, int count) throws Throwable
