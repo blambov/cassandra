@@ -636,6 +636,37 @@ public class QuotientFilterTest
         }
     }
 
+    @Test
+    public void divisionByReciprocalIsExact()
+    {
+        Random random = new Random(1);
+        long max = (1L << QuotientFilter.PRECISION) - 1;
+        List<Long> divisors = new ArrayList<>();
+        for (int bits = 0; bits <= QuotientFilter.PRECISION; ++bits)
+        {
+            divisors.add(1L << bits);
+            if (bits > 0)
+                divisors.add((1L << bits) - 1);
+            if (bits < QuotientFilter.PRECISION)
+                divisors.add((1L << bits) + 1);
+            for (int i = 0; i < 1000; ++i)
+                divisors.add(1 + (random.nextLong() & (1L << bits) - 1));
+        }
+        for (long divisor : divisors)
+        {
+            long reciprocal = QuotientFilter.reciprocal(divisor);
+            int log = QuotientFilter.ceilLog2(divisor);
+            for (int i = 0; i < 100; ++i)
+            {
+                // the largest multiple of the divisor, smaller ones, and the numbers next to these
+                long multiple = (max / divisor >>> (i < 2 ? 0 : random.nextInt(QuotientFilter.PRECISION))) * divisor;
+                for (long dividend : new long[]{ multiple - 1, multiple, multiple + 1, random.nextLong() & max, max })
+                    if (dividend >= 0 && dividend <= max && QuotientFilter.divide(dividend, reciprocal, log) != dividend / divisor)
+                        throw new AssertionError(dividend + " / " + divisor);
+            }
+        }
+    }
+
     /** Nodes without quotient filters can get one through streaming or a downgrade. */
     @Test
     public void bloomFilterReaderSeesAllKeysAsPresent() throws IOException

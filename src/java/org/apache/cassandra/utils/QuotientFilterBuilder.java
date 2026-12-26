@@ -83,9 +83,8 @@ public class QuotientFilterBuilder implements IFilter
     private boolean failed;
     private boolean completed;
 
-    // work space of encode
-    private int[] quotients = new int[0];
-    private int[] remainders = new int[0];
+    /** Null after completion. */
+    private QuotientLaneCodec codec = new QuotientLaneCodec();
 
     /**
      * @param merger the filters that the filter is made of in addition to the given keys, owned by this object, or null if
@@ -337,61 +336,21 @@ public class QuotientFilterBuilder implements IFilter
      */
     private void encode(int from, int to, LaneList target, boolean withExtension) throws MemoryLimiter.ReachedMemoryLimitException
     {
-        int count = to - from;
-        long first = buffer[from];
-        long last = buffer[to - 1];
-        long units = ((last - first) >>> QuotientFilter.UNIT_SHIFT) + 1;
-
-        Dimensions dimensions = new Dimensions(count, fpChance);
-        long slotWidth = divideUp(units, dimensions.slots);
-        // The remainders of a small range can need fewer bits.
-        int remainderBits = Math.min(dimensions.remainderBits, Math.max(1, Long.SIZE - Long.numberOfLeadingZeros(slotWidth - 1)));
-        long cellWidth = divideUp(slotWidth, 1L << remainderBits);
-
-        if (quotients.length < count)
+        Dimensions dimensions = new Dimensions(to - from, fpChance);
+        Lane lane = codec.encode(buffer, from, to, dimensions.slots, dimensions.remainderBits);
+        if (lane == null)
         {
-            quotients = new int[count];
-            remainders = new int[count];
-        }
-        int slot = -1;
-        for (int i = 0; i < count; ++i)
-        {
-            long position = (buffer[from + i] - first) >>> QuotientFilter.UNIT_SHIFT;
-            int quotient = (int) (position / slotWidth);
-            quotients[i] = quotient;
-            remainders[i] = (int) ((position - quotient * slotWidth) / cellWidth);
-            slot = Math.max(slot + 1, quotient);
-            // the offset of the block after the one of the quotient
-            if (slot - (quotient | (Lane.BLOCK_SLOTS - 1)) > Lane.MAX_OFFSET)
-            {
-                int middle = from + count / 2;
-                encode(from, middle, target, withExtension);
-                encode(middle, to, target, withExtension);
-                return;
-            }
+            int middle = (from + to) >>> 1;
+            encode(from, middle, target, withExtension);
+            encode(middle, to, target, withExtension);
+            return;
         }
 
-        int blocks = slot / Lane.BLOCK_SLOTS + 1;
-        Memory memory = allocateLane(target, Lane.byteSize(blocks, remainderBits));
-        memory.setMemory(0, memory.size(), (byte) 0);
-        Lane lane = new Lane(memory, first, last, slotWidth, cellWidth, count, quotients[count - 1] + 1, blocks, remainderBits);
-        slot = -1;
-        for (int i = 0; i < count; ++i)
-        {
-            int quotient = quotients[i];
-            slot = Math.max(slot + 1, quotient);
-            lane.setRemainder(slot, remainders[i]);
-            if (i == 0 || quotients[i - 1] != quotient)
-                lane.setOccupied(quotient);
-            if (i == count - 1 || quotients[i + 1] != quotient)
-                lane.setRunEnd(slot);
-            for (int block = quotient / Lane.BLOCK_SLOTS + 1; block <= slot / Lane.BLOCK_SLOTS; ++block)
-                lane.setOffset(block, slot + 1 - block * Lane.BLOCK_SLOTS);
-        }
-
+        Memory memory = allocateLane(target, lane.byteSize());
+        codec.writeLane(lane, memory);
         if (withExtension)
-            addExtension(lane, from, target.count);
-        target.add(lane);
+            addExtension(lane, target.count);
+        target.add(lane.withMemory(memory));
     }
 
     private Memory allocateLane(LaneList target, long size) throws MemoryLimiter.ReachedMemoryLimitException
@@ -417,7 +376,7 @@ public class QuotientFilterBuilder implements IFilter
         releaseExtensions();
     }
 
-    private void addExtension(Lane lane, int from, int index)
+    private void addExtension(Lane lane, int index)
     {
         if (extensions == null)
             return;
@@ -440,18 +399,7 @@ public class QuotientFilterBuilder implements IFilter
         }
         extensions[index] = extension;
         extensionBytes += size;
-        extension.setMemory(0, size, (byte) 0);
-        int bits = lane.extensionBits();
-        for (int i = 0; i < lane.count; ++i)
-        {
-            long position = (buffer[from + i] - lane.first) >>> QuotientFilter.UNIT_SHIFT;
-            Lane.setExtension(extension, bits, i, position - quotients[i] * lane.slotWidth - remainders[i] * lane.cellWidth);
-        }
-    }
-
-    private static long divideUp(long value, long divisor)
-    {
-        return (value + divisor - 1) / divisor;
+        codec.writeExtension(lane, extension);
     }
 
     /**
@@ -468,7 +416,7 @@ public class QuotientFilterBuilder implements IFilter
         completed = true;
         buffered = 0;
         buffer = new long[0];
-        quotients = remainders = new int[0];
+        codec = null;
         FileUtils.closeQuietly(merger);
         merger = null;
     }

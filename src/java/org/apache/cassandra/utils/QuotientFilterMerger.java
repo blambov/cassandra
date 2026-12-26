@@ -20,6 +20,7 @@ import java.io.Closeable;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -32,7 +33,6 @@ import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.io.util.FileUtils;
-import org.apache.cassandra.io.util.Memory;
 import org.apache.cassandra.utils.QuotientFilter.LaneEntry;
 
 /**
@@ -69,13 +69,14 @@ public abstract class QuotientFilterMerger implements Closeable
         if (files.isEmpty())
             return null;
 
+        QuotientLaneCodec codec = new QuotientLaneCodec();
         List<QuotientFilterMerger> sources = new ArrayList<>(files.size());
         QuotientFilterMerger merger = null;
         try
         {
             for (File file : files)
             {
-                Source source = Source.open(file);
+                Source source = Source.open(file, codec);
                 if (source == null)
                     return null;
                 sources.add(source);
@@ -265,19 +266,21 @@ public abstract class QuotientFilterMerger implements Closeable
         /** The position in the file of the next lane, and of the extension of that lane. */
         private long lanePosition;
         private long extensionPosition;
-        private ByteBuffer readBuffer = ByteBuffer.allocate(0);
+        /** Shared by the sources of a merge. */
+        private final QuotientLaneCodec codec;
 
-        private Source(File file, FileChannel channel, QuotientFilter.Header header, int maxLaneTokens)
+        private Source(File file, FileChannel channel, QuotientFilter.Header header, int maxLaneTokens, QuotientLaneCodec codec)
         {
             super(maxLaneTokens);
             this.file = file;
             this.channel = channel;
+            this.codec = codec;
             this.entries = header.entries;
             this.lanePosition = header.lanesPosition();
             this.extensionPosition = header.extensionsPosition();
         }
 
-        static Source open(File file) throws IOException
+        static Source open(File file, QuotientLaneCodec codec) throws IOException
         {
             if (!file.exists() || file.length() == 0)
                 return null;
@@ -297,7 +300,7 @@ public abstract class QuotientFilterMerger implements Closeable
             int maxLaneTokens = 0;
             for (LaneEntry entry : header.entries)
                 maxLaneTokens = Math.max(maxLaneTokens, entry.lane.count);
-            return new Source(file, file.newReadChannel(), header, maxLaneTokens);
+            return new Source(file, file.newReadChannel(), header, maxLaneTokens, codec);
         }
 
         @Override
@@ -323,13 +326,12 @@ public abstract class QuotientFilterMerger implements Closeable
                 return false;
 
             LaneEntry entry = entries[nextLane];
-            long extensionSize = entry.lane.extensionByteSize();
-            try (Memory memory = read(lanePosition, entry.lane.byteSize());
-                 Memory extension = extensionSize > 0 ? read(extensionPosition, extensionSize) : null)
+            try
             {
-                if (extension != null && QuotientFilter.checksum(extension) != entry.extensionChecksum)
-                    throw new IOException("Invalid checksum of quotient filter extension");
-                entry.load(memory).decode(extension, block);
+                codec.decode(entry.lane,
+                             read(lanePosition, entry.lane.byteSize(), entry.checksum),
+                             read(extensionPosition, entry.lane.extensionByteSize(), entry.extensionChecksum),
+                             block);
             }
             catch (IOException e)
             {
@@ -341,17 +343,15 @@ public abstract class QuotientFilterMerger implements Closeable
             return true;
         }
 
-        private Memory read(long position, long size) throws IOException
+        private ByteBuffer read(long position, long size, int checksum) throws IOException
         {
-            if (readBuffer.capacity() < size)
-                readBuffer = ByteBuffer.allocate(Math.toIntExact(size));
-            readBuffer.clear().limit((int) size);
-            while (readBuffer.hasRemaining())
-                if (channel.read(readBuffer, position + readBuffer.position()) < 0)
+            ByteBuffer bytes = ByteBuffer.allocate(Math.toIntExact(size)).order(ByteOrder.LITTLE_ENDIAN);
+            while (bytes.hasRemaining())
+                if (channel.read(bytes, position + bytes.position()) < 0)
                     throw new EOFException();
-            Memory memory = Memory.allocate(size);
-            memory.setBytes(0, readBuffer.array(), 0, (int) size);
-            return memory;
+            if (size > 0 && QuotientFilter.checksum(bytes.array()) != checksum)
+                throw new IOException("Invalid checksum of quotient filter lane");
+            return bytes.flip();
         }
 
         @Override

@@ -17,6 +17,7 @@
 package org.apache.cassandra.utils;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.zip.CRC32;
 
@@ -124,6 +125,35 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
     static long truncate(long token)
     {
         return token & (-1L << UNIT_SHIFT);
+    }
+
+    /** The logarithm of a positive number, rounded up. */
+    static int ceilLog2(long value)
+    {
+        return Long.SIZE - Long.numberOfLeadingZeros(value - 1);
+    }
+
+    /**
+     * Divides a positive number of up to {@link #PRECISION} bits, several times faster than the division of variables does.
+     *
+     * @param reciprocal the {@link #reciprocal} of the divisor
+     * @param log        the {@link #ceilLog2} of the divisor
+     */
+    static long divide(long dividend, long reciprocal, int log)
+    {
+        return Math.multiplyHigh(dividend << (Long.SIZE - 1 - PRECISION), reciprocal) >>> log;
+    }
+
+    /**
+     * @param divisor a positive number of not more than 2^{@link #PRECISION}
+     */
+    static long reciprocal(long divisor)
+    {
+        // Multiplying by ceil(2^(PRECISION + log) / divisor) and dividing by 2^(PRECISION + log) gives the exact quotient for all
+        // dividends of up to PRECISION bits (Granlund and Montgomery, "Division by Invariant Integers using Multiplication",
+        // PLDI 1994). The additional bit makes up for the one that dividends lack to fill a word, as it would be their sign.
+        BigInteger power = BigInteger.ONE.shiftLeft(PRECISION + ceilLog2(divisor));
+        return power.add(BigInteger.valueOf(divisor - 1)).divide(BigInteger.valueOf(divisor)).longValueExact() << 1;
     }
 
     @Override
@@ -410,7 +440,7 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
         {
             if (checksum(memory) != checksum)
                 throw new IOException("Invalid checksum of quotient filter lane");
-            return new Lane(memory, lane.first, lane.last, lane.slotWidth, lane.cellWidth, lane.count, lane.slots, lane.blocks, lane.remainderBits);
+            return lane.withMemory(memory);
         }
     }
 
@@ -520,16 +550,16 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
 
     /**
      * A block of a lane consists of its offset (1 byte), occupied bits (8 bytes), run end bits (8 bytes) and remainders
-     * (8 bytes per remainder bit).
+     * (8 bytes per remainder bit). It is written by {@link QuotientLaneCodec}.
      */
     static class Lane
     {
         static final int BLOCK_SLOTS = 64;
         static final int MAX_OFFSET = 255;
 
-        private static final int OCCUPIED = 1;
-        private static final int RUN_ENDS = 9;
-        private static final int REMAINDERS = 17;
+        static final int OCCUPIED = 1;
+        static final int RUN_ENDS = 9;
+        static final int REMAINDERS = 17;
 
         final Memory memory;
         /** The first and the last token, truncated to the precision of filters. */
@@ -549,7 +579,15 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
 
         private final long remainderMask;
         private final int blockBytes;
+        /** For the divisions by the widths. */
+        private final long slotReciprocal;
+        private final long cellReciprocal;
+        private final int slotLog;
+        private final int cellLog;
 
+        /**
+         * @param memory null if the lane is not loaded or not written yet, see {@link #withMemory}
+         */
         Lane(Memory memory, long first, long last, long slotWidth, long cellWidth, int count, int slots, int blocks, int remainderBits)
         {
             this.memory = memory;
@@ -563,6 +601,15 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
             this.remainderBits = remainderBits;
             this.remainderMask = (1L << remainderBits) - 1;
             this.blockBytes = blockBytes(remainderBits);
+            this.slotReciprocal = reciprocal(slotWidth);
+            this.cellReciprocal = reciprocal(cellWidth);
+            this.slotLog = ceilLog2(slotWidth);
+            this.cellLog = ceilLog2(cellWidth);
+        }
+
+        Lane withMemory(Memory memory)
+        {
+            return new Lane(memory, first, last, slotWidth, cellWidth, count, slots, blocks, remainderBits);
         }
 
         static int blockBytes(int remainderBits)
@@ -601,25 +648,13 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
          */
         int extensionBits()
         {
-            return Long.SIZE - Long.numberOfLeadingZeros(cellWidth - 1);
+            return cellLog;
         }
 
         long extensionByteSize()
         {
             int bits = extensionBits();
             return bits == 0 ? 0 : (((long) count * bits + 7) / 8 + 7 + 7) & -8L;
-        }
-
-        static long extension(Memory extension, int bits, long index)
-        {
-            long bit = index * bits;
-            return extension.getLong(bit >>> 3) >>> (bit & 7) & ((1L << bits) - 1);
-        }
-
-        static void setExtension(Memory extension, int bits, long index, long value)
-        {
-            long bit = index * bits;
-            extension.setLong(bit >>> 3, extension.getLong(bit >>> 3) | value << (bit & 7));
         }
 
         /**
@@ -631,11 +666,11 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
                 return false;
             // As both are truncated the difference is a multiple of the unit of the filter's precision. It is unsigned.
             long position = (token - first) >>> UNIT_SHIFT;
-            long quotient = position / slotWidth;
+            long quotient = divide(position, slotReciprocal, slotLog);
             if (!isOccupied(quotient))
                 return false;
 
-            long remainder = (position - quotient * slotWidth) / cellWidth;
+            long remainder = divide(position - quotient * slotWidth, cellReciprocal, cellLog);
             for (long slot = usedEnd(quotient) - 1; slot >= quotient; --slot)
             {
                 long stored = remainder(slot);
@@ -645,40 +680,6 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
                     return false;
             }
             return false;
-        }
-
-        /**
-         * Restores the tokens, truncated to the precision of the filter.
-         *
-         * @param tokens receives the tokens, and must have space for {@link #count} of them
-         */
-        void decode(Memory extension, long[] tokens) throws IOException
-        {
-            int extensionBits = extensionBits();
-            int index = 0;
-            long slot = 0;
-            for (long block = 0; block < blocks; ++block)
-            {
-                for (long bits = occupiedBits(block); bits != 0; bits &= bits - 1)
-                {
-                    long quotient = block * BLOCK_SLOTS + Long.numberOfTrailingZeros(bits);
-                    slot = Math.max(slot, quotient);
-                    boolean end;
-                    do
-                    {
-                        if (index == count || slot >= (long) blocks * BLOCK_SLOTS)
-                            throw new IOException("Invalid quotient filter lane");
-                        long position = quotient * slotWidth + remainder(slot) * cellWidth;
-                        if (extensionBits > 0)
-                            position += extension(extension, extensionBits, index);
-                        tokens[index++] = first + (position << UNIT_SHIFT);
-                        end = isRunEnd(slot++);
-                    }
-                    while (!end);
-                }
-            }
-            if (index != count)
-                throw new IOException("Invalid quotient filter lane");
         }
 
         /**
@@ -721,11 +722,6 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
             return shift + Long.numberOfTrailingZeros(selected);
         }
 
-        void setOffset(long block, int offset)
-        {
-            memory.setByte(block * blockBytes, (byte) offset);
-        }
-
         private long occupiedBits(long block)
         {
             return memory.getLong(block * blockBytes + OCCUPIED);
@@ -734,11 +730,6 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
         private boolean isOccupied(long quotient)
         {
             return (occupiedBits(quotient / BLOCK_SLOTS) >>> (quotient % BLOCK_SLOTS) & 1) != 0;
-        }
-
-        void setOccupied(long quotient)
-        {
-            setBit(quotient, OCCUPIED);
         }
 
         private long runEndBits(long block)
@@ -751,30 +742,11 @@ public class QuotientFilter extends WrappedSharedCloseable implements IFilter
             return (runEndBits(slot / BLOCK_SLOTS) >>> (slot % BLOCK_SLOTS) & 1) != 0;
         }
 
-        void setRunEnd(long slot)
-        {
-            setBit(slot, RUN_ENDS);
-        }
-
-        private void setBit(long slot, int field)
-        {
-            long position = slot / BLOCK_SLOTS * blockBytes + field;
-            memory.setLong(position, memory.getLong(position) | 1L << (slot % BLOCK_SLOTS));
-        }
-
         private long remainder(long slot)
         {
             long bit = slot % BLOCK_SLOTS * remainderBits;
             long position = slot / BLOCK_SLOTS * blockBytes + REMAINDERS + bit / 8;
             return memory.getLong(position) >>> (bit % 8) & remainderMask;
-        }
-
-        /** Sets the remainder of a slot that has none yet. */
-        void setRemainder(long slot, long remainder)
-        {
-            long bit = slot % BLOCK_SLOTS * remainderBits;
-            long position = slot / BLOCK_SLOTS * blockBytes + REMAINDERS + bit / 8;
-            memory.setLong(position, memory.getLong(position) | remainder << (bit % 8));
         }
     }
 }
