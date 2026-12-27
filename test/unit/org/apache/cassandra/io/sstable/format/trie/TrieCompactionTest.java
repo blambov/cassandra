@@ -69,6 +69,7 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.PartitionTrieSections;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
@@ -121,6 +122,7 @@ public class TrieCompactionTest extends CQLTester
         StorageService.instance.initServer();
 
         TrieSSTableTest.registerTrieFormat();
+        OnDiskCursor.verifyPieces = true;
     }
 
     @Before

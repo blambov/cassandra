@@ -23,6 +23,8 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.Rebufferer;
@@ -37,6 +39,12 @@ public class OnDiskCursor<T> implements Cursor<T>
     /// Value returned by node implementations when they don't have further children when
     /// asked to advance or skip. Must compare smaller than valid encoded positions.
     static final long NO_CHILD = Long.MIN_VALUE;
+
+    /// Whether every piece that is found with the markers of the nodes ([#storedBranchStart], [#storedUnitStart]) is read
+    /// to make sure that it is one, if assertions are enabled. This takes longer than what is done with the pieces, so
+    /// it is only meant for tests.
+    @VisibleForTesting
+    public static boolean verifyPieces = Trie.DEBUG;
 
     /// What the two content slots of the nodes of an on-disk trie hold, and on which path of a walk their content is
     /// presented. The readers and the writers are both given it. See [OnDiskTrie.md](./OnDiskTrie.md) for the slots,
@@ -750,7 +758,7 @@ public class OnDiskCursor<T> implements Cursor<T>
         int start = OnDiskReadNodeType.pieceStart(currentBuffer, nodeCode, postCode, lowest);
         if (start == OnDiskReadNodeType.BEFORE_LIMIT && postCode + 1 < maxLength && currentBufferOffset > 0)
             return pieceStartAcrossBuffers(postCodePos, nodeCode, maxLength - 1);
-        assert start < 0 || currentBufferOffset + start == storedBranchStartByScan(maxLength)
+        assert !verifyPieces || start < 0 || currentBufferOffset + start == storedBranchStartByScan(maxLength)
             : "A node at " + (postCodePos + 1) + " that is not marked has a branch that is not one piece";
         return start >= 0 ? currentBufferOffset + start : -1;
     }
@@ -769,14 +777,14 @@ public class OnDiskCursor<T> implements Cursor<T>
             pieceBytes = new byte[Math.max(length, 1 << 12)];
         copyStoredBytes(from, postCode, pieceBytes, 0);
         int start = OnDiskReadNodeType.pieceStart(ByteBuffer.wrap(pieceBytes), code, length, 0);
-        assert start < 0 || start == OnDiskReadNodeType.branchStart(Arrays.copyOf(pieceBytes, length), code, length, 0, Integer.MAX_VALUE)
+        assert !verifyPieces || start < 0 || start == OnDiskReadNodeType.branchStart(Arrays.copyOf(pieceBytes, length), code, length, 0, Integer.MAX_VALUE)
             : "A node at " + (postCode + 1) + " that is not marked has a branch that is not one piece";
         return start >= 0 ? from + start : -1;
     }
 
     /// What [#storedBranchStart] gives, as found by reading the whole branch and going by nothing but where its nodes
     /// are ([OnDiskReadNodeType#branchStart]), also for a node that has a scattered marker. This is what the markers
-    /// are checked against.
+    /// are checked against with [#verifyPieces].
     long storedBranchStartByScan(int maxLength)
     {
         if (spanStart >= 0)
@@ -885,7 +893,7 @@ public class OnDiskCursor<T> implements Cursor<T>
         int start = OnDiskReadNodeType.pieceStart(currentBuffer, code, end - 1, lowest);
         if (start == OnDiskReadNodeType.BEFORE_LIMIT && end < maxLength && currentBufferOffset > 0)
             return pieceStartAcrossBuffers(child - 1, code, maxLength - 1);
-        assert start < 0 || start == unitStartByScan(end, lowest) : "A node at " + child + " that is not marked has a branch that is not one piece";
+        assert !verifyPieces || start < 0 || start == unitStartByScan(end, lowest) : "A node at " + child + " that is not marked has a branch that is not one piece";
         return start >= 0 ? currentBufferOffset + start : -1;
     }
 

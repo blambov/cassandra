@@ -78,6 +78,7 @@ public class OnDiskStoredBranchTest
     {
         // The on-disk readers pull in BufferPools, whose static initializer needs configuration.
         DatabaseDescriptor.toolInitialization();
+        OnDiskCursor.verifyPieces = true;
     }
 
     /// The serialized form of live points, which can be told what form to say that it is, and counts what its
