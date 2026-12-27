@@ -750,7 +750,7 @@ public class TrieSSTableTest extends CQLTester
 
         // An index of the kind that is a table: both the table and the index are flushed to the format.
         createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE INDEX ON %s (v)");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
         for (int i = 0; i < 20; ++i)
             execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", i % 4, i, i % 3);
         Object[][] indexed = getRows(execute("SELECT * FROM %s WHERE v = 1"));
