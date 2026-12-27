@@ -68,9 +68,11 @@ format `F`, and `resultFormat=F` makes the compaction write `F`, i.e. convert wh
 partitions of `rowsPerPartition` rows each in place of a run of the rows of every partition (this changes nothing
 for single-row partitions), and with `separateRanges=true` the partitions are also written in the order of their
 tokens, so that every sstable has a range of tokens of its own, as the sstables of a level or of the shards of a
-compaction strategy do. `bloomFilterFpChance=1` gives the table no bloom filter, and `copyBranches=false` stops
-a compaction that is done with tries from copying what only one of its sources has as that source stores it, which
-it does by default. An iteration is one compaction. After it the table is emptied and given the sstables it had,
+compaction strategy do. `stringKeys=true` makes `userid` a `text`, with keys of 5 to 30 characters, so that
+what a partition has is at a different depth of the tries for every one. `bloomFilterFpChance=1` gives the table no
+bloom filter, and `copyBranches=false` stops a compaction that is done with tries from copying what only one of its
+sources has as that source stores it, and from merging what several of them have in that form, which it does by
+default. An iteration is one compaction. After it the table is emptied and given the sstables it had,
 from hard links to a snapshot, and their files are read once: a node drops the files of the sstables that it has
 compacted from the page cache of the operating system, and these are the same files, so without this every
 compaction would read its sources from the disk. (The entries before 2026-12-24 were measured without it.) A trial
@@ -175,6 +177,12 @@ ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p cou
 
 ```bash
 ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1000 -p separateRanges=true -p sstableFormat=bti -wi 3 -i 5 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
+```
+
+Of sstables with the same rows, with the data files mapped, which takes about 25 minutes:
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p overlap=1 -p stringKeys=false,true -p sstableFormat=trie,bti -wi 3 -i 8 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
 ```
 
 The same data written with nothing placed to fit pages, for the sizes and the pages that reads touch, which are to be

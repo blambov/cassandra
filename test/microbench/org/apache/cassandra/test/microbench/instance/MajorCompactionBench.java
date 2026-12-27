@@ -22,6 +22,7 @@ import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
@@ -34,6 +35,7 @@ import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -127,7 +129,12 @@ public class MajorCompactionBench extends SimpleTableWriter
     @Param({"false"})
     boolean separateRanges = false;
 
-    /// The keys of the partitions in the order of their tokens, if `separateRanges` is set.
+    /// Whether the keys of the partitions are strings, of 5 to 30 characters, and not numbers. What a partition has is
+    /// then at a different depth of a trie for every one.
+    @Param({"false"})
+    boolean stringKeys = false;
+
+    /// The numbers of the partitions in the order of their tokens, if `separateRanges` is set.
     private long[] partitionsByToken;
 
     /// The `bloom_filter_fp_chance` of the table, if it is to be other than the default one. With 1 the sstables
@@ -168,7 +175,8 @@ public class MajorCompactionBench extends SimpleTableWriter
                 keys[i] = (long) i;
             DecoratedKey[] decorated = new DecoratedKey[partitions];
             for (int i = 0; i < partitions; ++i)
-                decorated[i] = partitioner.decorateKey(LongType.instance.decompose((long) i));
+                decorated[i] = partitioner.decorateKey(stringKeys ? UTF8Type.instance.decompose(stringKey(i))
+                                                                  : LongType.instance.decompose((long) i));
             Arrays.sort(keys, Comparator.comparing(key -> decorated[key.intValue()]));
             partitionsByToken = new long[partitions];
             for (int i = 0; i < partitions; ++i)
@@ -225,7 +233,7 @@ public class MajorCompactionBench extends SimpleTableWriter
         for (long n = 0; n < toDelete; ++n)
         {
             long i = start + n * count / toDelete;
-            execute(statement, partitionOf(i), i);
+            execute(statement, keyOf(partitionOf(i)), i);
         }
     }
 
@@ -255,10 +263,28 @@ public class MajorCompactionBench extends SimpleTableWriter
         return separatePartitions ? i / rowsPerPartition : i % partitions;
     }
 
+    private Object keyOf(long partition)
+    {
+        return stringKeys ? stringKey(partition) : (Object) partition;
+    }
+
+    private static String stringKey(long partition)
+    {
+        String number = Long.toString(partition, 36);
+        int length = 5 + new Random(partition).nextInt(26);
+        return "-".repeat(Math.max(0, length - number.length())) + number;
+    }
+
+    @Override
+    String keyType()
+    {
+        return stringKeys ? "text" : "bigint";
+    }
+
     @Override
     public Object[] writeArguments(long i)
     {
-        return new Object[] { partitionOf(i), i, i };
+        return new Object[] { keyOf(partitionOf(i)), i, i };
     }
 
     @Benchmark
@@ -323,13 +349,14 @@ public class MajorCompactionBench extends SimpleTableWriter
     @Override
     String extraInfo()
     {
-        return String.format(" sstables %d%s overlap %s deleted %s cursors %s tries %s%s%s%s%s",
+        return String.format(" sstables %d%s overlap %s deleted %s cursors %s tries %s%s%s%s%s%s",
                              sstables,
                              otherFormat.isEmpty() ? "" : ", every second one " + otherFormat,
                              overlap, deleted, cursors, tries,
                              resultFormat.isEmpty() ? "" : " into " + resultFormat,
                              separateRanges ? " separate ranges of tokens" : separatePartitions ? " separate partitions" : "",
                              bloomFilterFpChance >= 0 ? " bloom filter fp chance " + bloomFilterFpChance : "",
-                             copyBranches ? "" : " no copying of branches");
+                             copyBranches ? "" : " no copying of branches",
+                             stringKeys ? " string keys" : "");
     }
 }

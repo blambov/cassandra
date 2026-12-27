@@ -127,7 +127,7 @@ public abstract class SimpleTableWriter extends CQLTester
             extraMarkers.append(",?");
         }
         table = createTable(keyspace,
-                            "CREATE TABLE %s ( userid bigint, picid bigint, commentid bigint, " + extraDefinitions +
+                            "CREATE TABLE %s ( userid " + keyType() + ", picid bigint, commentid bigint, " + extraDefinitions +
                             "PRIMARY KEY(userid, picid)) with compression = {'enabled': false}" +
                             memtableSetup);
         execute("use " + keyspace + ";");
@@ -146,6 +146,12 @@ public abstract class SimpleTableWriter extends CQLTester
         cfs = Keyspace.open(keyspace).getColumnFamilyStore(table);
         cfs.disableAutoCompaction();
         cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.USER_FORCED);
+    }
+
+    /// The CQL type of the partition key.
+    String keyType()
+    {
+        return "bigint";
     }
 
     /// The key and the value of row `i`: its partition key, its clustering and the value of `commentid`.
