@@ -56,7 +56,7 @@ The methods of the first two say which key is read:
 `MajorCompactionBench` flushes after every `count / sstables` rows, which are consecutive ones. With `overlap=0` the
 sstables have different rows: of single-row partitions each sstable has its own, and of wider ones each has a run of
 the rows of every partition. With `overlap=1` every sstable has the same `count / sstables` rows, so that the
-compaction merges every row. `cursors=false` makes compaction read the sstables of `big` and `bti` through iterators
+compaction merges every row, and with `overlap=0.5` each has half of the rows of the one before it. `cursors=false` makes compaction read the sstables of `big` and `bti` through iterators
 of rows instead of through the cursors it uses for them by default. `tries=false` makes it read and write the sstables
 of the trie format as rows too, through iterators, instead of merging their tries, which it does by default. With
 `deleted=D` every sstable but the first also deletes the share `D` of the rows of the one before it, one row at a
@@ -92,8 +92,7 @@ from the files, and can be run on its own on the data files that it is given as 
 
 Not measured: reads that go to the disk (the data is small enough to stay cached), compressed tables, reads of
 deleted data or of more than one sstable, rows with large columns, how fast rows with more than one column are read
-or compacted (only their size is recorded), and compactions that purge data, run on several threads or take more
-than four sstables.
+(only their size is recorded), and compactions that purge data, run on several threads or take more than four sstables.
 
 ## How to run
 
@@ -179,7 +178,8 @@ ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p cou
 ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1000 -p separateRanges=true -p sstableFormat=bti -wi 3 -i 5 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
 ```
 
-Of sstables with the same rows, with the data files mapped, which takes about 25 minutes:
+Of sstables with the same rows, with the data files mapped, which takes about 25 minutes (`overlap=0.5` and
+`extraColumns=4` are given in the same way):
 
 ```bash
 ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p overlap=1 -p stringKeys=false,true -p sstableFormat=trie,bti -wi 3 -i 8 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
@@ -223,6 +223,93 @@ compared closer than about 20%. To see what a change does, measure the code befo
 trials, and compare entries by their ratios to `bti`, which come from the same run, rather than by their times.
 
 ## Results
+
+### 2026-12-27: overwritten rows merged as they are stored
+
+The format as of "Merge rows and cells in trie compactions without deserializing them". What changed since the entry
+below:
+
+- What several sstables have for the same rows is merged in the form that it is stored in ("Merging stored branches" in
+  `OnDiskTrie.md`): the newest cells and row timestamps are found by comparing flags and times where they are stored,
+  and their bytes are copied. Everything that more than one sstable had was walked before, with an object made of every
+  content. This is done for sstables without deletions and expiring data that have the columns of the result.
+- Where the partitions or rows of several sstables interleave, the lowest of the nodes that they share are made in the
+  same way, with everything below them. Each was put together by a walk before, which copied one partition or run of
+  rows at a time.
+- The assertions that read all of a piece to check that it can be copied are off unless a test turns them on.
+
+Setup as in the entry below, with eight iterations and without the sync of the files. The code of that entry ("before"),
+this one ("after") and `bti` were run on one afternoon. All times are ms per compaction of four sstables of 1,000,000
+rows each into one.
+
+#### Compactions of sstables with the same rows
+
+| partitions × rows of the result | each sstable has | before | after | bti, cursors | bti / after |
+|---|---|---|---|---|---|
+| 1,000,000 × 1 | the same rows (`overlap=1`) | 6207 (5884 to 6882) | 773 (716 to 843) | 2661 (2621 to 2744) | 3.4 |
+| 4,000 × 250 | the same rows | 2223 (2183 to 2760) | 460 (447 to 513) | 1539 (1356 to 1884) | 3.3 |
+| 1,000,000 × 1 | the same rows, `stringKeys` | 7345 (6835 to 8451) | 767 (761 to 840) | 3053 (2944 to 3588) | 4.0 |
+| 4,000 × 250 | the same rows, `stringKeys` | 2207 (2116 to 2331) | 465 (448 to 504) | 1404 (1382 to 1937) | 3.0 |
+| 1,000,000 × 1 | the same rows, `extraColumns=4` | 10995 (10691 to 14141) | 1419 (1400 to 1468) | 5000 (4765 to 5722) | 3.5 |
+| 4,000 × 250 | the same rows, `extraColumns=4` | 7355 (6629 to 8198) | 1095 (1064 to 1174) | 3292 (3258 to 3989) | 3.0 |
+| 2,500,000 × 1 | half of the rows of the one before it (`overlap=0.5`) | 8062 (7616 to 9132) | 956 (932 to 1028) | 4843 (4520 to 5617) | 5.1 |
+| 4,000 × 625 | half of the rows of the one before it | 2685 (2628 to 2967) | 503 (487 to 594) | 2276 (2175 to 2738) | 4.5 |
+
+#### Compactions of sstables with different rows
+
+| partitions × rows of the result | each sstable has | before | after |
+|---|---|---|---|
+| 4,000,000 × 1 | partitions of all tokens | 785 (761 to 928) | 612 (604 to 739) |
+| 4,000,000 × 1 | the same, without a filter | 634 (627 to 695) | 482 (468 to 611) |
+| 4,000,000 × 1 | a range of tokens (`separateRanges`) | 206 (197 to 216) | 210 (200 to 224) |
+| 4,000,000 × 1 | the same, without a filter | 181 (176 to 190) | 185 (174 to 203) |
+| 4,000 × 1,000 | a run of the rows of every partition | 208 (205 to 273) | 210 (202 to 261) |
+| 4,000 × 1,000 | partitions of all tokens (`separatePartitions`) | 160 (145 to 174) | 173 (155 to 207) |
+| 4,000 × 1,000 | a range of tokens | 79 (68 to 80) | 78 (69 to 100) |
+
+#### With assertions
+
+The JVMs of the benchmarks run without assertions, but `conf/jvm-server.options` enables them for a node. With `-ea`:
+
+| partitions × rows of the result | each sstable has | before | after | bti, cursors |
+|---|---|---|---|---|
+| 1,000,000 × 1 | the same rows | 6736 (6193 to 8297) | 726 (698 to 828) | 2832 (2670 to 3166) |
+| 4,000 × 250 | the same rows | 2207 (2184 to 2252) | 473 (449 to 548) | 1522 (1497 to 1693) |
+| 4,000,000 × 1 | partitions of all tokens | 2200 (2187 to 2346) | 625 (606 to 740) | 6482 (6316 to 7066) |
+
+#### The size of what is written
+
+The data file, bytes, and for `bti` also the partition and row indexes:
+
+| partitions × rows of the result | each sstable has | before | after | bti |
+|---|---|---|---|---|
+| 1,000,000 × 1 | the same rows | 53,525,018 | 54,154,250 | 48,000,000 + 8,302,398 |
+| 4,000 × 250 | the same rows | 25,551,626 | 26,399,858 | 25,092,000 + 246,756 |
+| 4,000 × 250 | the same rows, `extraColumns=4` | 82,467,154 | 75,195,146 | 61,092,000 + 311,472 |
+| 4,000,000 × 1 | partitions of all tokens | 218,154,770 | 211,594,266 | |
+| 4,000 × 1,000 | a run of the rows of every partition | 109,888,537 | 108,918,733 | |
+
+#### Where the time goes
+
+From CPU profiles of the compaction thread (async-profiler, 1 ms):
+
+- The same single-row partitions, 0.77 µs for one that is made of four versions: 78% to merge the branches (24% for the
+  payloads, which is choosing the newest one and writing it, and the rest for the nodes), 6% to find where they begin,
+  8% to write the nodes above them, 7% to merge the filters.
+- The same rows of wide partitions, 0.46 µs for a row that is made of four versions: 79% to merge the branches (23% for
+  the payloads), 6% to find where they begin, 7% for the merge to walk the nodes above them, 3% to write these.
+
+#### Observations
+
+- A version of a row that is merged takes 0.19 µs in single-row partitions and 0.12 µs in wide ones, where a row that is
+  copied takes 0.15 and 0.05. It took 1.6 and 0.56.
+- What the keys of the versions have in common is compared eight bytes at a time, and of the payloads only the flags and
+  the times are read, unless these are the same. Neither the keys nor the values are looked at for what they mean.
+- A merged branch that does not fit what is left of a page goes on in the next one, unless what is left is no more than
+  an eighth of a page, which then stays empty. Of the first file, 3.6% is left empty by this. With a sixteenth of a page
+  in place of an eighth the files were 2.5 to 5% smaller, and look-ups read up to 7% more pages.
+- Not covered, and as slow as before: sstables with deletions or expiring data, ones that lack a column of the result,
+  and several versions of the same counter.
 
 ### 2026-12-26: quotient filters that are merged
 
