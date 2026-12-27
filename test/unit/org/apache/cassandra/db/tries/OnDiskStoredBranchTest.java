@@ -39,10 +39,15 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.SimpleChunkReader;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.vint.VIntCoding;
+
+import static java.nio.charset.StandardCharsets.ISO_8859_1;
 
 import static org.apache.cassandra.db.tries.TrieUtil.VERSION;
 import static org.apache.cassandra.db.tries.TrieUtil.assertTriesEqual;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -57,15 +62,27 @@ import static org.junit.Assert.assertTrue;
 public class OnDiskStoredBranchTest
 {
     /// The types of node writers that record spans, with which the sources and the results are written.
-    @Parameterized.Parameters(name = "{0}")
-    public static List<Object[]> withSpans()
+    @Parameterized.Parameters(name = "{0}, merging stored {1}")
+    public static List<Object[]> parameters()
     {
-        return List.of(new Object[]{ OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS },
-                       new Object[]{ OnDiskNodeWriter.Type.PAGE_STRADDLING_WITH_SPANS });
+        return List.of(new Object[]{ OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, false },
+                       new Object[]{ OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, true },
+                       new Object[]{ OnDiskNodeWriter.Type.PAGE_STRADDLING_WITH_SPANS, false },
+                       new Object[]{ OnDiskNodeWriter.Type.PAGE_STRADDLING_WITH_SPANS, true });
     }
 
     @Parameterized.Parameter
     public OnDiskNodeWriter.Type withSpans;
+
+    /// Whether the serializers have something that merges what several tries have stored.
+    @Parameterized.Parameter(1)
+    public boolean mergesStored;
+
+    /// To be called by the tests that this makes no difference to.
+    private void assumeNothingIsMerged()
+    {
+        Assume.assumeFalse(mergesStored);
+    }
 
     private static final int ITERATIONS = 60;
 
@@ -81,6 +98,54 @@ public class OnDiskStoredBranchTest
         OnDiskCursor.verifyPieces = true;
     }
 
+    /// Merges live points in the form that [OnDiskDeletionAwareTrieTest.LiveSerDe] writes: an `int` with the timestamp,
+    /// and the rest.
+    static class LiveMerger extends StoredBranchMerger
+    {
+        /// The number of merges that did and did not work.
+        int successful;
+        int failed;
+
+        LiveMerger()
+        {
+            this(0);
+        }
+
+        LiveMerger(int contextSize)
+        {
+            super(contextSize);
+        }
+
+        @Override
+        protected int mergeContents(Content[] contents, int count, boolean isAll, long[] contexts, int resultContext, int contextsBelow, byte[] target, int targetStart)
+        {
+            assertTrue(count > 0);
+            Content newest = null;
+            int newestTimestamp = 0;
+            for (int i = 0; i < count; ++i)
+            {
+                int timestamp = ByteBuffer.wrap(contents[i].bytes).getInt(contents[i].start);
+                if (newest == null || timestamp > newestTimestamp)
+                {
+                    newest = contents[i];
+                    newestTimestamp = timestamp;
+                }
+            }
+            int length = newest.end - newest.start;
+            copyFew(newest.bytes, newest.start, target, targetStart, length);
+            return length;
+        }
+
+        @Override
+        protected void ended(boolean success)
+        {
+            if (success)
+                ++successful;
+            else
+                ++failed;
+        }
+    }
+
     /// The serialized form of live points, which can be told what form to say that it is, and counts what its
     /// writer takes as stored.
     private static class Live extends OnDiskDeletionAwareTrieTest.LiveSerDe
@@ -90,7 +155,11 @@ public class OnDiskStoredBranchTest
         int pieces;
         int spans;
         int units;
+        /// The number of children that were merged from what several tries have stored.
+        int merged;
         long storedBytes;
+        /// What merges them, null if nothing does.
+        private final StoredBranchMerger merger;
         /// The longest of what is taken as one piece.
         private final int maxPiece;
         /// The paths of the points that were serialized, and the paths that the writer said it took something as
@@ -101,8 +170,20 @@ public class OnDiskStoredBranchTest
 
         Live(Object format, int maxPiece)
         {
+            this(format, maxPiece, null);
+        }
+
+        Live(Object format, int maxPiece, StoredBranchMerger merger)
+        {
             this.format = format;
             this.maxPiece = maxPiece;
+            this.merger = merger;
+        }
+
+        @Override
+        public StoredBranchMerger storedBranchMerger()
+        {
+            return merger;
         }
 
         @Override
@@ -120,7 +201,8 @@ public class OnDiskStoredBranchTest
 
         /// What the writer was given to serialize and what it said it took account for every point of what it
         /// wrote, each in one of the two ways.
-        void assertAccountsFor(OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> written)
+        /// Returns the number of points.
+        int assertAccountsFor(OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> written)
         {
             byte[] path = new byte[256];
             int points = 0;
@@ -148,6 +230,7 @@ public class OnDiskStoredBranchTest
                 }
             }
             assertTrue("Serialized " + walked.size() + " of " + points, walked.size() <= points);
+            return points;
         }
 
         @Override
@@ -169,9 +252,24 @@ public class OnDiskStoredBranchTest
             else
                 ++pieces;
         }
+
+        @Override
+        public void storedMerged(byte[] path, int pathLength, long length)
+        {
+            assertTrue(length > 0 && length <= maxPiece);
+            storedBytes += length;
+            takenChildren.add(ByteBuffer.wrap(Arrays.copyOf(path, pathLength)));
+            ++merged;
+        }
     }
 
     private static final String FORMAT = "test";
+
+    /// The serializer of a merge that is written with pages of the given size.
+    private Live merging(int page)
+    {
+        return new Live(FORMAT, page, mergesStored ? new LiveMerger() : null);
+    }
 
     /// A trie with the given number of keys of the given length over an alphabet of the given size, some of which
     /// are prefixes of others if `prefixes` is set.
@@ -305,6 +403,7 @@ public class OnDiskStoredBranchTest
     @Test
     public void testNothingPlacedToFitPages() throws IOException, TrieSpaceExhaustedException
     {
+        assumeNothingIsMerged();
         Assume.assumeTrue(withSpans == OnDiskNodeWriter.Type.PAGE_STRADDLING_WITH_SPANS);
         long bytes = 0;
         long bytesInPages = 0;
@@ -358,6 +457,7 @@ public class OnDiskStoredBranchTest
     @Test
     public void testPiecesAcrossBuffers() throws IOException
     {
+        assumeNothingIsMerged();
         long across = 0;
         for (int i = 0; i < ITERATIONS / 2; ++i)
         {
@@ -437,6 +537,7 @@ public class OnDiskStoredBranchTest
     @Test
     public void testCopy()
     {
+        assumeNothingIsMerged();
         long pieces = 0;
         long spans = 0;
         long serialized = 0;
@@ -475,15 +576,21 @@ public class OnDiskStoredBranchTest
         assertTrue("Serialized " + serializedAgain + " of " + points + " when copied again", serializedAgain < points / 5);
     }
 
-    /// A merge takes what only one of its sources has, and walks the rest.
+    /// A merge takes what only one of its sources has, merges what several have where it can and all of them are
+    /// stored in the form that it writes, and walks the rest.
     @Test
     public void testMerge()
     {
         long stored = 0;
         long units = 0;
+        long mergedChildren = 0;
         long serialized = 0;
         long serializedAgain = 0;
+        long points = 0;
         long unitsOfResults = 0;
+        // of the merges all sources of which are stored in the form that is written
+        long pointsOfStored = 0;
+        long serializedOfStored = 0;
         for (int i = 0; i < ITERATIONS; ++i)
         {
             Random rand = new Random(1000 + i);
@@ -498,26 +605,32 @@ public class OnDiskStoredBranchTest
                                                                                             false);
             for (int page : PAGE_SIZES)
             {
+                // One of the sources can be one that is not stored, and another can be stored in another form.
+                int notStored = rand.nextInt(3) == 0 ? rand.nextInt(count) : -1;
+                int inOtherForm = rand.nextInt(3) == 0 ? rand.nextInt(count) : -1;
                 List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources = new ArrayList<>();
                 for (int s = 0; s < count; ++s)
-                {
-                    // One of the sources is not stored, or is stored in another form.
-                    if (s == 1 && rand.nextBoolean())
-                        sources.add(inMemory.get(s));
-                    else
-                        sources.add(write(inMemory.get(s), withSpans, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)],
-                                          s == 2 ? "other" : FORMAT));
-                }
-                Live live = new Live(FORMAT, page);
+                    sources.add(s == notStored ? inMemory.get(s)
+                                               : write(inMemory.get(s), withSpans, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)],
+                                                       s == inOtherForm ? "other" : FORMAT));
+                Live live = merging(page);
                 BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(sources,
                                                                                                          LivePoint::combineCollection,
                                                                                                          DeletionMarker::combineCollection,
                                                                                                          DeletionMarker::applyTo);
                 OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> result = copy(merged, withSpans, page, live);
                 assertTriesEqual(expected, result);
-                live.assertAccountsFor(result);
+                long pointsOfResult = live.assertAccountsFor(result);
+                points += pointsOfResult;
+                if (notStored < 0 && inOtherForm < 0)
+                {
+                    pointsOfStored += pointsOfResult;
+                    serializedOfStored += live.serialized;
+                }
+                checkMarkers(result, false, new long[5]);
                 stored += live.pieces + live.spans;
                 units += live.units;
+                mergedChildren += live.merged;
                 serialized += live.serialized;
 
                 // What a merge has made of the nodes of its sources is taken from its result like anything else.
@@ -536,9 +649,9 @@ public class OnDiskStoredBranchTest
                                                                                                               LivePoint::combineCollection,
                                                                                                               DeletionMarker::combineCollection,
                                                                                                               DeletionMarker::applyTo);
-                    results.add(copy(ofSome, withSpans, page, new Live(FORMAT, page)));
+                    results.add(copy(ofSome, withSpans, page, merging(page)));
                 }
-                Live second = new Live(FORMAT, page);
+                Live second = merging(page);
                 OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> ofResults = copy(BasicDeletionAwareTrie.merge(results,
                                                                                                                   LivePoint::combineCollection,
                                                                                                                   DeletionMarker::combineCollection,
@@ -549,10 +662,19 @@ public class OnDiskStoredBranchTest
                 unitsOfResults += second.units;
             }
         }
-        assertTrue("Taken as stored: " + stored, stored > 1000);
-        assertTrue("Children of nodes that several sources have, taken as stored: " + units, units > 10000);
-        assertTrue("Serialized " + serializedAgain + " of " + serialized + " when the result is copied", serializedAgain < serialized / 20);
-        assertTrue("Children of nodes that several results of merges have, taken as stored: " + unitsOfResults, unitsOfResults > 10000);
+        String numbers = String.format("Of %d points, %d serialized, %d again when the result is copied; " +
+                                       "of %d in stored tries only, %d serialized. " +
+                                       "Taken %d branches, %d children, %d children of results. Merged %d children.",
+                                       points, serialized, serializedAgain, pointsOfStored, serializedOfStored,
+                                       stored, units, unitsOfResults, mergedChildren);
+        assertTrue(numbers, stored > 1000);
+        assertTrue(numbers, units > 10000);
+        assertTrue(numbers, unitsOfResults > 10000);
+        assertTrue(numbers, serializedAgain < points / 100);
+        assertTrue(numbers, mergesStored ? mergedChildren > 1000 : mergedChildren == 0);
+        // What is not stored in the form that is written has to be walked in any case.
+        assertTrue(numbers, serialized < points / 2);
+        assertTrue(numbers, serializedOfStored < pointsOfStored / (mergesStored ? 100 : 4));
     }
 
     private static InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trieOf(String... keys)
@@ -563,7 +685,7 @@ public class OnDiskStoredBranchTest
         {
             for (String key : keys)
             {
-                ByteComparable path = ByteComparable.preencoded(VERSION, key.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+                ByteComparable path = ByteComparable.preencoded(VERSION, key.getBytes(ISO_8859_1));
                 mutator.apply(DeletionAwareTrie.singleton(path, VERSION, new LivePoint(path, 1 + key.length())));
             }
         }
@@ -603,7 +725,7 @@ public class OnDiskStoredBranchTest
                                                                                         DeletionMarker::combineCollection,
                                                                                         DeletionMarker::applyTo,
                                                                                         false);
-        Live live = new Live(FORMAT, page);
+        Live live = merging(page);
         OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> result = copy(BasicDeletionAwareTrie.merge(sources,
                                                                                                       LivePoint::combineCollection,
                                                                                                       DeletionMarker::combineCollection,
@@ -623,9 +745,17 @@ public class OnDiskStoredBranchTest
         return live;
     }
 
+    /// Whether everything below some node was merged at once, in which case the given number of children were merged:
+    /// if that fits a page, and the sources have it as one piece, which ones with smaller pages may.
+    private boolean inOnePiece(int sourcePage, int page, Live live, int mergedInOnePiece)
+    {
+        return mergesStored && page == 4096 && (sourcePage == 4096 || live.merged == mergedInOnePiece);
+    }
+
     /// The node of a position that several sources have is made from the nodes that they have for it: the children
     /// that one of them has are taken as that source stores them, whether the nodes of the sources are stored in
-    /// one piece with their children or away from them, and only what more than one source has is walked.
+    /// one piece with their children or away from them, and only what more than one source has is walked, unless it
+    /// is merged from what they have stored.
     @Test
     public void testNodesOfSeveralSources()
     {
@@ -641,7 +771,7 @@ public class OnDiskStoredBranchTest
                                         trieOf(keys("node", 200, 256, "-tail")));
                 assertEquals(at, 256, live.units);
                 assertEquals(at, 0, live.serialized);
-                assertEquals(at, 0, live.pieces + live.spans);
+                assertEquals(at, 0, live.pieces + live.spans + live.merged);
 
                 // The children of the sources alternate.
                 live = mergeStored(sourcePage, page,
@@ -649,6 +779,8 @@ public class OnDiskStoredBranchTest
                                    trieOf(join(keys("node", 40, 80, "y"), keys("node", 120, 160, "y"), keys("node", 200, 240, "y"))));
                 assertEquals(at, 240, live.units);
                 assertEquals(at, 0, live.serialized);
+                assertEquals(at, 0, live.pieces + live.spans + live.merged);
+
 
                 // Some children are in both sources, with different things below them, and some with the same; the
                 // node has content in one of them, and one source has nothing but content at the place of a node
@@ -657,29 +789,51 @@ public class OnDiskStoredBranchTest
                                    trieOf(join(new String[]{ "node", "other" }, keys("node", 0, 100, "-a"), keys("other", 0, 50, "-a"))),
                                    trieOf(join(keys("node", 60, 160, "-b"), keys("other", 0, 50, "-a"))),
                                    trieOf(join(new String[]{ "node" + (char) 10 }, keys("node", 150, 250, "-c"))));
-                // 59 children of the first, 50 of the second and 90 of the third are theirs alone, and below each
-                // of the 50 that two have, each has one; the first also has a branch below the point of the third.
-                assertEquals(at, 59 + 50 + 90 + 2 * 50 + 1, live.units + live.pieces + live.spans);
-                // "node", "other", the 50 under "other" that both have, and "node\n".
-                assertEquals(at, 2 + 50 + 1, live.serialized);
+                boolean inOnePiece = inOnePiece(sourcePage, page, live, 40 + 10 + 1 + 1);
+                // 59 children of the first, 50 of the second and 90 of the third are theirs alone.
+                int own = 59 + 50 + 90;
+                if (mergesStored)
+                {
+                    assertEquals(at, own, live.units);
+                    assertEquals(at, 0, live.pieces + live.spans);
+                    // Everything below "other" can be one, while there is too much below "node".
+                    assertEquals(at, 40 + 10 + 1 + (inOnePiece ? 1 : 50), live.merged);
+                    // "node" and "other"
+                    assertEquals(at, inOnePiece ? 1 : 2, live.serialized);
+                }
+                else
+                {
+                    // Below each of the 50 that two have, each has one; the first also has a branch below the point
+                    // of the third.
+                    assertEquals(at, own + 2 * 50 + 1, live.units + live.pieces + live.spans);
+                    // "node", "other", the 50 under "other" that both have, and "node\n".
+                    assertEquals(at, 2 + 50 + 1, live.serialized);
+                }
 
-                // All sources have the same children, below which they part at once: each of these children is a
-                // node made of what the sources have below it, with nothing walked.
+                // All sources have the same children, below which they part at once, two of them inside a chain. What
+                // comes out for a child is longer than 64 bytes.
                 live = mergeStored(sourcePage, page,
                                    trieOf(keys("node", 0, 50, "a-tail")),
                                    trieOf(keys("node", 0, 50, "b-tail")),
                                    trieOf(join(keys("node", 0, 50, "c"), keys("node", 50, 60, "c"))));
-                assertEquals(at, 3 * 50 + 10, live.units);
+                boolean areMerged = mergesStored && page > 64;
+                inOnePiece = inOnePiece(sourcePage, page, live, 1);
+                assertEquals(at, inOnePiece ? 1 : areMerged ? 50 : 0, live.merged);
+                assertEquals(at, inOnePiece ? 0 : areMerged ? 10 : 50 + 10, live.units);
+                assertEquals(at, areMerged ? 0 : 2 * 50, live.pieces);
                 assertEquals(at, 0, live.serialized);
-                assertEquals(at, 0, live.pieces + live.spans);
+                assertEquals(at, 0, live.spans);
 
-                // The same where some of them part later, which are walked to where they do.
+                // The same where some of them part later.
                 live = mergeStored(sourcePage, page,
                                    trieOf(join(keys("node", 0, 50, "a-tail"), keys("node", 50, 70, "same-a"))),
                                    trieOf(join(keys("node", 0, 50, "b-tail"), keys("node", 50, 70, "same-b"))));
-                assertEquals(at, 2 * 50 + 2 * 20, live.units);
+                inOnePiece = inOnePiece(sourcePage, page, live, 1);
+                assertEquals(at, inOnePiece ? 1 : mergesStored ? 50 + 20 : 0, live.merged);
+                assertEquals(at, mergesStored ? 0 : 2 * 20, live.units);
+                assertEquals(at, mergesStored ? 0 : 2 * 50, live.pieces);
                 assertEquals(at, 0, live.serialized);
-                assertEquals(at, 0, live.pieces + live.spans);
+                assertEquals(at, 0, live.spans);
 
                 // A source that is one long chain where the others part.
                 live = mergeStored(sourcePage, page,
@@ -690,10 +844,171 @@ public class OnDiskStoredBranchTest
             }
     }
 
+    /// The nodes that the sources have children of can be at any depth, with others inside chains at the same one:
+    /// nothing is walked that can be merged or taken.
+    @Test
+    public void testNodesAtDifferentDepths()
+    {
+        Random rand = new Random(1);
+        List<String> keys = new ArrayList<>();
+        List<String> ownKeys = new ArrayList<>();
+        for (int i = 0; i < 50; ++i)
+        {
+            String key = String.format("%02d", i) + "k".repeat(rand.nextInt(40));
+            keys.addAll(Arrays.asList(keys(key, 0, 24, "-tail")));
+            ownKeys.addAll(Arrays.asList(keys(key, 24, 48, "-tail")));
+        }
+        // Nodes that are where a chain has been before them, with children that take more than the smaller pages.
+        for (String key : new String[]{ "a" + "k".repeat(20), "b0", "b1", "b2" })
+        {
+            keys.addAll(Arrays.asList(keys(key, 0, 40, "-tail")));
+            ownKeys.addAll(Arrays.asList(keys(key, 40, 80, "-tail")));
+        }
+        String[] same = keys.toArray(new String[0]);
+        String[] own = ownKeys.toArray(new String[0]);
+        for (int sourcePage : PAGE_SIZES)
+            for (int page : PAGE_SIZES)
+            {
+                String at = "Pages of " + sourcePage + " and " + page;
+                Live live = mergeStored(sourcePage, page, trieOf(same), trieOf(own));
+                assertEquals(at, 0, live.serialized);
+                if (!mergesStored)
+                    continue;
+                live = mergeStored(sourcePage, page, trieOf(same), trieOf(same), trieOf(same));
+                assertEquals(at, 0, live.serialized);
+            }
+    }
+
+    /// A node of one source that is damaged such that its children are not in order, or not where they are expected, gives
+    /// an error. What is made of the nodes of several sources by such a one would not have everything that is in them.
+    @Test
+    public void testDamagedNode() throws IOException
+    {
+        int children = 10;
+        for (int length : new int[]{ 10, 100 })
+        {
+            // The children take more than a page together with the longer keys.
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = trieOf(keys("", 'A', 'A' + children, "x".repeat(length)));
+            OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> good = write(trie, withSpans, 512, FORMAT);
+            ByteBuffer stored;
+            long root;
+            try (DataOutputBuffer out = output(512))
+            {
+                root = OnDiskDeletionAwareTrieWriter.write(trie, new Live(FORMAT, 512), OnDiskDeletionAwareTrieTest.MARKER, out, withSpans);
+                stored = out.asNewBuffer();
+            }
+
+            // The transitions start with the last, and the pointers to the children after the first are before them.
+            byte[] bytes = ByteBufferUtil.getArray(stored);
+            int last = new String(bytes, ISO_8859_1).lastIndexOf("JIHGFEDCBA");
+            assertTrue(last > 0);
+            assertTriesEqual(trie, open(ByteBuffer.wrap(bytes), root, FORMAT, withSpans.childOrder(Direction.REVERSE)));
+            for (int i = 0; i < children; ++i)
+            {
+                byte[] damaged = bytes.clone();
+                damaged[last + i] = (byte) (i > 0 ? bytes[last + i - 1] : bytes[last + i + 1] - 1);
+                assertMergeFails(good, damaged, root, "children are not in order");
+            }
+
+            if (length > 10)
+                continue;
+            // All of it is one piece. It is only looked at where the children are if they can be taken: the ones that
+            // the sources have in common cannot unless they can be merged.
+            OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> other = write(trieOf(keys("", 'a', 'a' + children, "x".repeat(length))), withSpans, 512, FORMAT);
+            for (int i = 1; i < children; ++i)
+                for (int difference : new int[]{ -20, -1, 1, 20 })
+                {
+                    byte[] damaged = bytes.clone();
+                    damaged[last - i] += difference;
+                    assertMergeFails(other, damaged, root, "children are not next to each other");
+                    if (mergesStored)
+                        assertMergeFails(good, damaged, root, "children are not next to each other");
+                }
+        }
+    }
+
+    private void assertMergeFails(OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> good, byte[] damaged, long root, String message) throws IOException
+    {
+        BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(List.of(good, open(ByteBuffer.wrap(damaged), root, FORMAT, withSpans.childOrder(Direction.REVERSE))),
+                                                                                                LivePoint::combineCollection,
+                                                                                                DeletionMarker::combineCollection,
+                                                                                                DeletionMarker::applyTo);
+        assertThatThrownBy(() -> copy(merged, withSpans, 512, merging(512))).hasMessageContaining(message);
+    }
+
+    /// The children of a node that are merged from what several sources have are written one after the other, each as
+    /// one piece. Where the next one does not fit what is left of a page, that is filled with a part of it, unless it
+    /// is no more than an eighth of the page, which is then left empty.
+    @Test
+    public void testMergedChildrenAcrossPages() throws TrieSpaceExhaustedException
+    {
+        Assume.assumeTrue(mergesStored);
+        int page = 4096;
+        long[] ends = new long[256];
+        byte[] transitions = new byte[256];
+        int crossing = 0;
+        int padded = 0;
+        for (int i = 0; i < 100; ++i)
+        {
+            Random rand = new Random(5000 + i);
+            int children = 20 + rand.nextInt(100);
+            int most = 1 + rand.nextInt(120);
+            List<String> keys = new ArrayList<>();
+            for (int child = 0; child < children; ++child)
+                for (int point = rand.nextInt(1 + rand.nextInt(most)); point >= 0; --point)
+                    keys.add("n" + (char) child + (char) point);
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = trieOf(keys.toArray(new String[0]));
+
+            Live live = merging(page);
+            BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(List.of(write(trie, withSpans, page, FORMAT),
+                                                                                                             write(trie, withSpans, page, FORMAT)),
+                                                                                                    LivePoint::combineCollection,
+                                                                                                    DeletionMarker::combineCollection,
+                                                                                                    DeletionMarker::applyTo);
+            OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> result = copy(merged, withSpans, page, live);
+            assertTriesEqual(trie, result);
+            if (live.merged < children)
+                continue;   // all of it is one piece
+
+            try (DeletionAwareCursor<LivePoint, DeletionMarker> cursor = result.cursor(Direction.FORWARD))
+            {
+                OnDiskCursor<?> stored = (OnDiskCursor<?>) cursor;
+                assertEquals(1, Cursor.depth(cursor.advance()));
+                assertEquals(children, stored.storedChildren(ends, transitions));
+                // The last child is the first in the file.
+                long previousEnd = -1;
+                for (int child = children - 1; child >= 0; --child)
+                {
+                    String at = "Child " + child + " of " + children + " with seed " + (5000 + i);
+                    long start = stored.storedUnitStart(ends[child], page);
+                    assertTrue(at, start >= 0);
+                    long pageEnd = (start / page + 1) * page;
+                    if (ends[child] > pageEnd)
+                    {
+                        ++crossing;
+                        assertTrue(at, withSpans == OnDiskNodeWriter.Type.PAGE_STRADDLING_WITH_SPANS || pageEnd - start > page / 8);
+                    }
+                    if (previousEnd >= 0 && start != previousEnd)
+                    {
+                        ++padded;
+                        assertEquals(at, OnDiskNodeWriter.Type.PAGE_AWARE_WITH_SPANS, withSpans);
+                        assertEquals(at, 0, start % page);
+                        assertTrue(at, start - previousEnd <= page / 8);
+                        assertTrue(at, ends[child] - start > start - previousEnd);
+                    }
+                    previousEnd = ends[child];
+                }
+            }
+        }
+        assertTrue("Children across pages: " + crossing, crossing > 30);
+        assertTrue("Pages with padding: " + padded, withSpans == OnDiskNodeWriter.Type.PAGE_STRADDLING_WITH_SPANS ? padded == 0 : padded > 100);
+    }
+
     /// A part of a trie takes the branches that are inside it.
     @Test
     public void testSubtrie()
     {
+        assumeNothingIsMerged();
         long stored = 0;
         for (int i = 0; i < ITERATIONS; ++i)
         {
@@ -763,6 +1078,19 @@ public class OnDiskStoredBranchTest
         ContextLive(Object format, int maxPiece)
         {
             super(format, maxPiece);
+        }
+
+        ContextLive(Object format, int maxPiece, boolean givesContexts, boolean mergesStored)
+        {
+            super(format, maxPiece, mergesStored ? new ContextMerger(givesContexts) : null);
+            this.givesContexts = givesContexts;
+        }
+
+        @Override
+        public void contextBelow(long[] contexts, int preferred, int offset)
+        {
+            contexts[offset] = timestampAbove();
+            contexts[offset + 1] = countAbove();
         }
 
         private int timestampAbove()
@@ -863,6 +1191,108 @@ public class OnDiskStoredBranchTest
         }
     }
 
+    /// Merges live points in the form that [ContextLive] writes. Every point gives another context to what is below it,
+    /// so that nothing can be copied where the result has a point that the source does not, unless a context is added.
+    private static class ContextMerger extends LiveMerger
+    {
+        private final boolean givesContexts;
+        int contextsWritten;
+
+        ContextMerger(boolean givesContexts)
+        {
+            super(2);
+            this.givesContexts = givesContexts;
+        }
+
+        @Override
+        protected int writeContext(long[] contexts, int context, int resultContext, byte[] target, int targetStart)
+        {
+            if (!givesContexts)
+                return CANNOT_MERGE;
+            ++contextsWritten;
+            target[targetStart] = 1;
+            int length = 1 + writeUnsignedVInt(target, targetStart + 1, VIntCoding.encodeZigZag64(contexts[context] - contexts[resultContext]));
+            ByteBuffer.wrap(target).putInt(targetStart + length, (int) contexts[context + 1]);
+            return length + Integer.BYTES;
+        }
+
+        @Override
+        protected int bestContext(long[] contexts, int count)
+        {
+            assertTrue(count > 0);
+            return count - 1;
+        }
+
+        @Override
+        protected int mergeContents(Content[] contents, int count, boolean isAll, long[] contexts, int resultContext, int contextsBelow, byte[] target, int targetStart)
+        {
+            assertTrue(count > 0);
+            Content newest = null;
+            long newestTimestamp = 0;
+            int rest = 0;
+            long contextTimestamp = 0;
+            long contextCount = -1;
+            for (int i = 0; i < count; ++i)
+            {
+                Content content = contents[i];
+                long timestamp = contexts[content.context] + VIntCoding.decodeZigZag64(unsignedVInt(content.bytes, content.start + 1));
+                int index = content.start + 1 + vintLength(content.bytes, content.start + 1);
+                int points = ByteBuffer.wrap(content.bytes).getInt(index);
+                boolean isContext = content.bytes[content.start] == 1;
+                if (!isContext)
+                {
+                    assertEquals("Points above", contexts[content.context + 1], points);
+                    ++points;
+                }
+                if (contextsBelow >= 0)
+                {
+                    contexts[contextsBelow + 2 * i] = timestamp;
+                    contexts[contextsBelow + 2 * i + 1] = points;
+                }
+                if (isContext)
+                {
+                    contextTimestamp = timestamp;
+                    contextCount = points;
+                }
+                else if (newest == null || timestamp > newestTimestamp)
+                {
+                    newest = content;
+                    newestTimestamp = timestamp;
+                    rest = index + Integer.BYTES;
+                }
+            }
+
+            boolean isContext = newest == null;
+            if (isContext && contextTimestamp == contexts[resultContext] && contextCount == contexts[resultContext + 1])
+            {
+                putContext(contexts, contextsBelow, count, contextTimestamp, contextCount);
+                return NO_CONTENT;
+            }
+            long timestamp = isContext ? contextTimestamp : newestTimestamp;
+            long points = isContext ? contextCount : contexts[resultContext + 1];
+            target[targetStart] = (byte) (isContext ? 1 : 0);
+            int length = 1 + writeUnsignedVInt(target, targetStart + 1, VIntCoding.encodeZigZag64(timestamp - contexts[resultContext]));
+            ByteBuffer.wrap(target).putInt(targetStart + length, (int) points);
+            length += Integer.BYTES;
+            if (!isContext)
+            {
+                copyFew(newest.bytes, rest, target, targetStart + length, newest.end - rest);
+                length += newest.end - rest;
+                ++points;
+            }
+            putContext(contexts, contextsBelow, count, timestamp, points);
+            return length;
+        }
+
+        private static void putContext(long[] contexts, int contextsBelow, int index, long timestamp, long points)
+        {
+            if (contextsBelow < 0)
+                return;
+            contexts[contextsBelow + 2 * index] = timestamp;
+            contexts[contextsBelow + 2 * index + 1] = points;
+        }
+    }
+
     private OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> writeWithContext(BasicDeletionAwareTrie<LivePoint, DeletionMarker> trie, int pageSize, ContextLive live)
     {
         try (DataOutputBuffer out = output(pageSize))
@@ -908,7 +1338,7 @@ public class OnDiskStoredBranchTest
                 for (int s = 0; s < count; ++s)
                     assertTriesEqual(inMemory.get(s), (DeletionAwareTrie<LivePoint, DeletionMarker>) sources.get(s));
 
-                ContextLive live = new ContextLive(FORMAT, page);
+                ContextLive live = new ContextLive(FORMAT, page, true, mergesStored);
                 BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(sources,
                                                                                                          LivePoint::combineCollection,
                                                                                                          DeletionMarker::combineCollection,
@@ -925,8 +1355,7 @@ public class OnDiskStoredBranchTest
                 assertTriesEqual(expected, writeWithContext(result, page, again));
 
                 // A serializer that cannot give such content has what needs it walked.
-                ContextLive withoutContexts = new ContextLive(FORMAT, page);
-                withoutContexts.givesContexts = false;
+                ContextLive withoutContexts = new ContextLive(FORMAT, page, false, mergesStored);
                 assertTriesEqual(expected, writeWithContext(merged, page, withoutContexts));
                 assertEquals(0, withoutContexts.contexts);
                 unitsWithoutContexts += withoutContexts.units;
@@ -939,11 +1368,90 @@ public class OnDiskStoredBranchTest
                    unitsWithoutContexts > 100 && unitsWithoutContexts < units);
     }
 
+    /// The children that only one source has and that begin with content, which leaves no place for one that would give
+    /// them the context of their source, are given to the merger to have that content written for the one of the result.
+    @Test
+    public void testContextOfChildrenWithContent()
+    {
+        Assume.assumeTrue(mergesStored);
+        // The first source has a point at the node that both have children of, and the other source has none there.
+        DeletionAwareTrie<LivePoint, DeletionMarker> one = trieOf(join(new String[]{ "node" }, keys("node", 0, 128, ""), keys("node", 0, 128, "-tail")));
+        DeletionAwareTrie<LivePoint, DeletionMarker> other = trieOf(join(keys("node", 128, 256, ""), keys("node", 128, 256, "-tail")));
+        DeletionAwareTrie<LivePoint, DeletionMarker> expected = DeletionAwareTrie.merge(List.of(one, other),
+                                                                                        LivePoint::combineCollection,
+                                                                                        DeletionMarker::combineCollection,
+                                                                                        DeletionMarker::applyTo,
+                                                                                        false);
+        for (int sourcePage : PAGE_SIZES)
+            for (int page : PAGE_SIZES)
+            {
+                String at = "Pages of " + sourcePage + " and " + page;
+                ContextLive live = new ContextLive(FORMAT, page, true, true);
+                BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(List.of(writeWithContext(one, sourcePage, new ContextLive(FORMAT, page)),
+                                                                                                                 writeWithContext(other, sourcePage, new ContextLive(FORMAT, page))),
+                                                                                                        LivePoint::combineCollection,
+                                                                                                        DeletionMarker::combineCollection,
+                                                                                                        DeletionMarker::applyTo);
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> result = writeWithContext(merged, page, live);
+                assertTriesEqual(expected, result);
+                live.assertAccountsFor(result);
+                assertEquals(at, 128, live.units);
+                assertEquals(at, 128, live.merged);
+                assertEquals(at, 0, live.contexts);
+                assertEquals(at, 1, live.serialized);
+            }
+    }
+
+    /// A source that has its content in another form, without a context, has nothing that is taken or merged. It does
+    /// not keep what only the others have from being so.
+    @Test
+    public void testContextWithSourceInOtherForm()
+    {
+        long units = 0;
+        long merged = 0;
+        for (int i = 0; i < ITERATIONS; ++i)
+        {
+            Random rand = new Random(6000 + i);
+            int count = 3 + rand.nextInt(2);
+            int inOtherForm = rand.nextInt(count);
+            int alphabet = 2 + rand.nextInt(12);
+            List<DeletionAwareTrie<LivePoint, DeletionMarker>> inMemory = new ArrayList<>();
+            for (int s = 0; s < count; ++s)
+                inMemory.add(randomTrie(rand, 1 + rand.nextInt(s == inOtherForm ? 20 : 800), 4, alphabet, true));
+            DeletionAwareTrie<LivePoint, DeletionMarker> expected = DeletionAwareTrie.merge(inMemory,
+                                                                                            LivePoint::combineCollection,
+                                                                                            DeletionMarker::combineCollection,
+                                                                                            DeletionMarker::applyTo,
+                                                                                            false);
+            for (int page : PAGE_SIZES)
+            {
+                List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources = new ArrayList<>();
+                for (int s = 0; s < count; ++s)
+                    sources.add(s == inOtherForm ? write(inMemory.get(s), withSpans, page, "other")
+                                                 : writeWithContext(inMemory.get(s), page, new ContextLive(FORMAT, page)));
+
+                ContextLive live = new ContextLive(FORMAT, page, true, mergesStored);
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> result = writeWithContext(BasicDeletionAwareTrie.merge(sources,
+                                                                                                                          LivePoint::combineCollection,
+                                                                                                                          DeletionMarker::combineCollection,
+                                                                                                                          DeletionMarker::applyTo),
+                                                                                             page, live);
+                assertTriesEqual(expected, result);
+                live.assertAccountsFor(result);
+                units += live.units;
+                merged += live.merged;
+            }
+        }
+        assertTrue("Children taken as stored: " + units, units > 1000);
+        assertTrue("Children merged: " + merged, mergesStored ? merged > 1000 : merged == 0);
+    }
+
     /// Tries with deletions: a branch that has a deletion branch in it is not taken in one piece, and what is below
     /// the root of a deletion branch is walked together with the deletions.
     @Test
     public void testDeletions() throws TrieSpaceExhaustedException
     {
+        assumeNothingIsMerged();
         long stored = 0;
         for (int i = 0; i < ITERATIONS; ++i)
         {
@@ -992,11 +1500,11 @@ public class OnDiskStoredBranchTest
                                                                                                      LivePoint::combineCollection,
                                                                                                      DeletionMarker::combineCollection,
                                                                                                      DeletionMarker::applyTo);
-            Live live = new Live(FORMAT, page);
+            Live live = merging(page);
             OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> taking = copy(merged, withSpans, page, live);
             live.assertAccountsFor(taking);
             assertTriesEqual(copy(merged, withSpans, page, new Live(null, page)), taking);
-            stored += live.pieces + live.spans + live.units;
+            stored += live.pieces + live.spans + live.units + live.merged;
 
             OnDiskCursor<?>[] found = new OnDiskCursor<?>[count];
             try (BasicDeletionAwareCursor<LivePoint, DeletionMarker> cursor = merged.basicCursor())
@@ -1049,6 +1557,7 @@ public class OnDiskStoredBranchTest
     @Test
     public void testMarkers() throws TrieSpaceExhaustedException
     {
+        assumeNothingIsMerged();
         long[] counts = new long[5];
         for (int i = 0; i < ITERATIONS; ++i)
         {
@@ -1171,6 +1680,7 @@ public class OnDiskStoredBranchTest
     @Test
     public void testWhatIsNotTaken()
     {
+        assumeNothingIsMerged();
         Random rand = new Random(1);
         InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand, 3000, 3, 256, false);
         OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, withSpans, 256, FORMAT);
@@ -1200,6 +1710,22 @@ public class OnDiskStoredBranchTest
         Live fromImmediate = new Live(FORMAT, 1 << 16);
         assertTriesEqual(trie, copy(written, OnDiskNodeWriter.Type.IMMEDIATE, 0, fromImmediate));
         assertEquals(Arrays.asList(1, 0, 0), Arrays.asList(fromImmediate.pieces, fromImmediate.spans, fromImmediate.serialized));
+
+        // The other writers take nothing from such a one, nor from several of them.
+        InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> secondTrie = randomTrie(rand, 3000, 3, 256, false);
+        OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> second = copy(secondTrie, OnDiskNodeWriter.Type.IMMEDIATE, 0, new Live(FORMAT, 1 << 16));
+        Live fromSeveral = new Live(FORMAT, 256);
+        assertTriesEqual(DeletionAwareTrie.merge(List.of(trie, secondTrie),
+                                                 LivePoint::combineCollection,
+                                                 DeletionMarker::combineCollection,
+                                                 DeletionMarker::applyTo,
+                                                 false),
+                         copy(BasicDeletionAwareTrie.merge(List.of(written, second),
+                                                           LivePoint::combineCollection,
+                                                           DeletionMarker::combineCollection,
+                                                           DeletionMarker::applyTo),
+                              withSpans, 256, fromSeveral));
+        assertEquals(0, fromSeveral.pieces + fromSeveral.spans + fromSeveral.units);
 
         // Children are left out of a forward walk only, so the cursor of a reverse one does not give itself as
         // something that the children of a node can be taken from.

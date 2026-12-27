@@ -575,6 +575,10 @@ The writing and sizing of a branch are recursive, and the depth of a branch that
 the page size. To make sure the recursion cannot exceed the stack, a branch whose depth of in-memory nodes exceeds a
 fixed limit is also laid out, in the same way as if it had become bigger than a page.
 
+What is taken from other tries without being walked is not always kept within a page: the pieces in a short span that is
+copied, and the children that are made by merging what the tries have stored, can be in two pages (see "Copying stored
+branches" and "Merging stored branches" below).
+
 #### Spans
 
 The children of a node that is laid out are written within one stretch of the file. While the walk is below a node,
@@ -729,11 +733,10 @@ it:
 
 - It lists the children of each source's node (`OnDiskCursor.storedChildren`). A child that only one of them has is
   taken as a _unit_: the piece of that source's file that has the node of the child, with its content, and everything
-  below it. The children of a node that is itself the end of one piece are next to each other, each beginning where
-  the one listed after it ends; the unit of any other child is found like the piece below a position.
-- A child that several sources have is walked, with one exception: if each of them has it as a chain and no two of
-  these chains begin with the same transition, it is a node that has nothing but what follows these transitions,
-  which are units too, each being what its source has stored without the first transition of the chain.
+  below it. It is found like the piece below a position. If the node is itself the end of one piece, its children are
+  next to each other, and it is an error if one does not begin where the one listed after it ends.
+- A child that several sources have is made from the units that they have for it, if all of them have it as one and
+  the serializer has something that can merge them (see "Merging stored branches" below). Otherwise it is walked.
 - The writer tells the cursor which children it has left to the walk (`BasicCursor.storedChildrenTaken`). The
   cursors of the sources leave out the others by themselves, so that neither the merge nor anything above it is
   shown what was taken.
@@ -745,27 +748,74 @@ fit what is left of a page, which is why only units of up to an eighth of a page
 ones, and the units of nodes that have less to take, are kept as bytes and placed by the layout like any other branch
 that has been completed, so that a small node stays in one piece with its children. A node that has children
 written at once is itself written as soon as it is completed, directly after the rest of its children: with a span
-node, by which the result can be taken in turn, unless it turns out to be the end of one piece. A node that is made
-of chains which part is written with them, as one piece, where it fits a page.
+node, by which the result can be taken in turn, unless it turns out to be the end of one piece.
 
-Everything else is walked: the nodes above these, the children that several sources have and that do not part at
-once, and what is not stored as one piece or one span.
+Everything else is walked: the nodes above these, and what is not stored as one piece or one span.
 
 What is copied was written by the serializer of another trie. The two must write the same bytes for the same content,
 which they tell by `storedFormat`: the writer takes branches only from cursors whose deserializer gives an object that
 is equal to the one of its serializer. If the content depends on the content above it, a copied branch was written
 against the context that its source had at that point. The serializer is asked whether the trie that is being
 written gives the same one there (`hasContext`), and can provide content that makes it so (`contextContent`), which
-the writer places at the root of what it copies if the position has no content; otherwise the branch is walked. A
-unit has the node of its child, so the content is written directly after it, as the content of that child, which is
-only possible if the child has none of its own; one that has is walked. Of the sources of a node, the one with the
-most to take is asked first: where the content above has yet to settle what it gives, the first one asked decides.
+the writer places at the root of what it copies if the position has no content; otherwise the branch is walked. The
+units of a source for which this is not so are given to what merges units, which writes them for the context that the
+result has, or are walked if there is no such thing. Of the sources of a node, the one with the most to take is asked
+first: where the content above has yet to settle what it gives, the first one asked decides.
 
 The serializer is told of everything that is taken (`storedTaken`), with its path and the cursor that has it. The
 children of a position are told when the walk reaches the position, before any of its other children is walked,
 whichever of them come first in the trie. It is not told what the keys in what was taken are: a consumer that needs
 them has to have them from elsewhere, as the writer of trie sstables has what its filter needs from the filters of
 its sources.
+
+## Merging stored branches
+
+Where several stored tries have new versions of the same things, there is little that only one of them has. What they
+have for a child of a position is then merged in the form that it is stored in, without walking it: a
+`StoredBranchMerger` is given the bytes of the units that the sources have for the child, and makes the bytes of the
+unit of the merged child, which the node writer takes like one that is copied. This saves what a position costs in a
+walk (a step of the cursor of every source and of the ones that merge and view them, the objects that are made of the
+content, and a node for the writer to size and place), which is most of what a merge spends on small content.
+
+What makes this simple is that everything in a piece is where it is expected: the child that a node lists first ends
+where the node begins, every other one ends where the one before it begins, the last one begins where the piece does, and
+there is nothing else in it. This and the order of the transitions are checked wherever the merge goes, so that a
+damaged node in one of the sources gives an error, and does not make the merge miss what the others have. (Damage that
+leaves the nodes where they are expected, e.g. in a timestamp, is not noticed, here or in a walk. What is copied is not
+followed: a wrong pointer to a child that is next to it can cost it its first bytes.) The units are followed from their
+ends, all of them together:
+
+- The transitions that all of them begin with are passed at once, by comparing the bytes of their chain nodes.
+- The contents that they have at a position are merged by the serializer's part of the merger
+  (`StoredBranchMerger.mergeContents`), which knows their form. It is told where they are, and writes the result.
+- The children of the nodes are listed. The ones that only one of the units has, and that are next to each other in it,
+  are copied together. The ones that several units have are merged like the units themselves, starting with the last one
+  of the node. The node that lists the results is written after them.
+- What only one of the units has below a position is copied.
+
+The result is what a writer makes of the merged branch where that fits a page: the nodes are of the types that it would
+choose. (Only the chains in what is copied can be divided between nodes in another way, if they were in the source.)
+
+If the content depends on the content above it, every unit has the context of its source, and the result has the one that
+it will be read with. The contexts below a content are given by the merger's part that merges it, for every unit and for
+the result. All that is written is written for the context of the result. What only one unit has is copied where that is
+the context that the unit has; where it is not, it is followed to the first content on every path, which is written
+again, and a node that several paths go through before their first content is given content that changes the context
+(`StoredBranchMerger.writeContext`).
+
+The units of merged children are written at once where the ones that are copied are (what decides this includes the
+longest of the units for every child that is to be merged), in the descending order of their transitions, and whatever
+their size.
+To not leave a large part of the pages empty, one that is longer than an eighth of a page is only moved to the next page
+if no more than that is left of the current one, and is otherwise in both. It is still one piece, and reading something
+in it takes the first of the two pages only if the thing is there, as it does when the children of a node were written
+apart from it.
+
+A child is walked as before if one of its sources does not have it as one piece, if the result would be longer than a
+page (which is known when the merge comes to it, and expected without trying where the previous results say so), if there
+is content that the serializer's part cannot merge, e.g. two versions of a counter, which have to be added up, or if the
+units have more than 64 nodes in common on one path. The walk then takes or merges what is below the child, if that is
+possible. The serializer is told of every child that was merged (`storedMerged`).
 
 ## Range and deletion-aware tries
 

@@ -127,8 +127,9 @@ interface BasicCursor<T> extends Closeable
     ///
     /// Like [#storedBranch], this is for consumers that write the trie in the form that it is stored in: where
     /// several sources of a merge have a position, they can make the node of that position from the nodes of the
-    /// sources, take the children that only one of them has as they are stored, and walk only the rest, which they
-    /// say with [#storedChildrenTaken]. The content of a child that only one source has is that source's, as it is.
+    /// sources, take the children that only one of them has as they are stored, merge what several have stored for a
+    /// child if they know how, and walk only the rest, which they say with [#storedChildrenTaken]. The content of a
+    /// child that only one source has is that source's, as it is.
     /// The cursors are only to be used to read what is below their positions, and must not be moved.
     default int storedSources(OnDiskCursor<?>[] sources, int offset)
     {

@@ -97,8 +97,9 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
         /// `offset` are the context that the branch was written with, i.e. the one its reader had below the
         /// position. Returns whether the readers of the trie that is being written will have the same context
         /// there, which is what the branch needs to be read as it was. The serializer can bring this about with
-        /// what it is still to write of the content above; if it cannot, the branch is taken only if
-        /// [#contextContent] gives content that does.
+        /// what it is still to write of the content above. If it cannot, everything below a position is taken only if
+        /// [#contextContent] gives content that does, and a child of a position only if the [#storedBranchMerger] can
+        /// write it for the context that there will be.
         default boolean hasContext(long[] context, int offset)
         {
             return false;
@@ -127,6 +128,34 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
         /// a position are all told when the walk reaches the position, in no particular order and before any
         /// content of its other children is given, which can be before or after them in the order of the trie.
         default void storedTaken(OnDiskCursor<?> source, long node, byte[] path, int pathLength, long length)
+        {
+        }
+
+        /// What merges the branches that several stored tries have for one child of a position, and writes the branch
+        /// that one of them has for the context that there is in the result (see [#hasContext]), if this can be done in
+        /// the form that this serializer writes, i.e. without the content passing through the serializer. Null, the
+        /// default, if it cannot: such branches are then walked. The merger serves this serializer's writer only.
+        default StoredBranchMerger storedBranchMerger()
+        {
+            return null;
+        }
+
+        /// Called before branches of stored tries are merged for the children of a position (see
+        /// [#storedBranchMerger]), when all content at or above the position has been [#reached], if the content
+        /// depends on a context: puts the context that the readers of the trie that is being written will have below
+        /// the position in `contexts`, starting at `offset`. If the serializer can still choose it, with what it is to
+        /// write of the content above, it must be the one that `contexts` has at `preferred`.
+        default void contextBelow(long[] contexts, int preferred, int offset)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        /// Tells the serializer that a child of the position that the walk is at was made by the
+        /// [#storedBranchMerger], with everything below it and its own content, of what the sources of the trie have
+        /// stored for it. The first `pathLength` bytes of `path`, which must not be changed or kept, are the path of
+        /// the child, and `length` is the size of the result. This is called when the ones of the other children that
+        /// are taken in their stored form are told ([#storedTaken]).
+        default void storedMerged(byte[] path, int pathLength, long length)
         {
         }
     }

@@ -122,6 +122,11 @@ import org.apache.cassandra.utils.Hex;
 /// recorded, by which what was made of the nodes of several tries is taken whole the next time, unless it ends one
 /// piece. The others are kept as their bytes and placed like the children that are buffered.
 ///
+/// The children that are made of the units of these tries, by merging the ones that several of them have or by writing
+/// content of a unit again, are given as units as well ([#attachUnits]). They are written at once under the same
+/// condition, whatever their size: one that does not fit the page is only moved to the next if little is lost by that,
+/// and is otherwise written across the two.
+///
 /// ### Across pages
 ///
 /// A writer can be made to place nothing to fit a page ([OnDiskNodeWriter.Type#PAGE_STRADDLING_WITH_SPANS]). It
@@ -266,9 +271,9 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         /// Where the span of the node's children starts in the output, if they were taken as a stored span (see
         /// [#attachStoredSpan]); -1 if not.
         long spanStart = -1;
-        /// The children that were written to the output when they were attached, as stored units (see
-        /// [#attachStoredUnits]): their transitions, where their branches begin and where they end, in no
-        /// particular order. These are not among `children`.
+        /// The children that were written to the output when they were attached, as units (see [#attachStoredUnits]
+        /// and [#attachUnits]): their transitions, where their branches begin and where they end, in no particular
+        /// order. These are not among `children`.
         byte[] writtenTransitions = NO_TRANSITIONS;
         long[] writtenStarts = NO_POSITIONS;
         long[] writtenPositions = NO_POSITIONS;
@@ -451,22 +456,6 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         return new PathNode<>();
     }
 
-    /// Turns the completed path node into a buffered one, and lays its branch out if it has grown too big to be
-    /// buffered.
-    ///
-    /// If the node has a single child that is still buffered and starts with a chain, the transition to that child is
-    /// folded into the child's chain. This saves the single-transition chain node that the node would otherwise be
-    /// written with, as well as a step for the readers. (See [OnDiskNodeWriterImmediate] for why it does not do the
-    /// same.)
-    ///
-    /// A node that has nothing of its own, i.e. no content and no alternate branch, and a single child that is still
-    /// buffered is not a node at all, only a stretch of the path to that child. The trie writer makes one when a
-    /// branch that leads to no content is walked after the child (e.g. in an intersection, or a view that drops
-    /// content). Such a node is not buffered: the child takes its place, with the transitions that lead to the node
-    /// and the one from the node to the child added to the front of its chain. Besides the bytes this saves, it is
-    /// what guarantees that a relay never leads to another relay, which readers reject: if the folding above were
-    /// applied here and the child then written away from the node, a relay would be all there is to the node, and
-    /// thus what a relay in front of the node's parent would lead to.
     @Override
     boolean hasChildren(Node<T> node)
     {
@@ -567,10 +556,9 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     /// fits.
     private static final int UNITS_IN_ORDER_PER_PAGE = 8;
 
-    // Scratch space for the units of one call: their order, where they were written, and their copies.
+    // Scratch space for the units of one call: their order, and where they were written.
     private int[] unitOrder = new int[16];
     private long[] unitPositions = new long[16];
-    private byte[] unitBytes;
 
     @Override
     boolean storedUnitsGoInPlace(long bytes)
@@ -578,12 +566,6 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         // Children that take less are, with their node, likely to fit a page, in which the layout keeps them
         // together: what is written here at once is away from its node, which then has to say where it is.
         return bytes > maxBytesPerPage / 2;
-    }
-
-    @Override
-    byte[] serialized(T content) throws IOException
-    {
-        return serialize(content);
     }
 
     /// {@inheritDoc}
@@ -595,7 +577,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     /// placed to fit pages, all are written, and nothing is padded.) A node that has children written this way gets
     /// the rest of its children written out when it is completed, and a span node.
     @Override
-    void attachStoredUnits(Node<T> node, OnDiskCursor<?> source, byte[] transitions, long[] starts, long[] ends, int count, boolean inPlace, byte[] content) throws IOException
+    void attachStoredUnits(Node<T> node, OnDiskCursor<?> source, byte[] transitions, long[] starts, long[] ends, int count, boolean inPlace) throws IOException
     {
         PathNode<T> pathNode = (PathNode<T>) node;
         assert pathNode.storedChildren == null && pathNode.spanStart < 0;
@@ -607,9 +589,8 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         long[] positions = unitPositions;
         Arrays.fill(positions, 0, count, 0);
         if (inPlace)
-            writeStoredUnits(source, starts, ends, count, content, positions);
+            writeStoredUnits(source, starts, ends, count, positions);
 
-        int contentSize = content != null ? OnDiskWriteNodeType.sizePayload(content.length, -1, false, true) : 0;
         for (int i = 0; i < count; ++i)
         {
             int unit = forwardWalk ? i : count - 1 - i;
@@ -617,238 +598,115 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             int transition = transitions[unit] & 0xFF;
             if (positions[unit] > 0)
             {
-                pathNode.addWritten(transition, positions[unit] - length - contentSize, positions[unit]);
+                pathNode.addWritten(transition, positions[unit] - length, positions[unit]);
                 continue;
             }
 
             // The node of the child with all that is below it, in the place of the children of a node that has
-            // nothing else, or only the content that the child is given.
+            // nothing else.
             Buffered child = new Buffered();
             child.transition = transition;
             byte[] stored = new byte[length];
             source.copyStoredBytes(starts[unit], ends[unit], stored, 0);
             child.storedChildren = stored;
-            child.descentContent = content;
-            child.payloadSize = contentSize;
             pathNode.addChild(child, forwardWalk);
         }
     }
 
     /// {@inheritDoc}
     ///
-    /// In place, what follows the first transitions is written in the order of these transitions with the node
-    /// that lists them directly after it, all within a page unless nothing is placed to fit pages: the child is then
-    /// one piece, and is listed where it is.
+    /// In place, the units are written in the order that they are given in, as pieces that follow each other. One that
+    /// does not fit what is left of a page starts on the next if no more than an eighth of the page is lost by that,
+    /// which holds for all the small ones, and is otherwise in both pages. A reader then goes to the first of them
+    /// only for what the unit has there, as it would if the children of the unit's node were written by themselves.
     @Override
-    void attachStoredChains(Node<T> node, int transition, OnDiskCursor<?>[] sources, long[] starts, long[] ends, int[] heads, int count, boolean inPlace) throws IOException
+    void attachUnits(Node<T> node, byte[] bytes, byte[] transitions, int[] ends, int count, boolean inPlace) throws IOException
     {
         PathNode<T> pathNode = (PathNode<T>) node;
-        // in descending order of the transitions, which is the order of writing
-        if (unitOrder.length < count)
+        assert pathNode.storedChildren == null && pathNode.spanStart < 0;
+        if (!inPlace)
         {
-            unitOrder = new int[Math.max(256, count)];
-            unitPositions = new long[Math.max(256, count)];
-        }
-        int[] order = unitOrder;
-        for (int i = 0; i < count; ++i)
-        {
-            int index = i;
-            while (index > 0 && (heads[order[index - 1]] & 0xFF) < (heads[i] & 0xFF))
-            {
-                order[index] = order[index - 1];
-                --index;
-            }
-            order[index] = i;
-        }
-
-        // What follows the first transition of each chain is its stored form without that transition and the code
-        // of the chain, with the code of the rest of the chain if there is more of it.
-        long total = 0;
-        for (int i = 0; i < count; ++i)
-            total += ends[i] - 2 - starts[i] + (heads[i] >> 8 > 1 ? 1 : 0);
-        long afterFirst = total - (ends[order[0]] - 2 - starts[order[0]] + (heads[order[0]] >> 8 > 1 ? 1 : 0));
-        OnDiskWriteNodeType listType = OnDiskWriteNodeType.selectChildrenType(afterFirst, count);
-        long size = total + listType.sizeChildren(count);
-
-        if (inPlace && (straddlesPages || size <= maxBytesPerPage))
-        {
-            if (!straddlesPages && size > out.bytesLeftInPage())
-                out.padToPageBoundary();
-            if (scratchPositions.length < count)
-            {
-                scratchPositions = new long[Math.max(256, count)];
-                scratchTransitions = new byte[Math.max(256, count)];
-            }
-            long start = out.position();
             for (int i = 0; i < count; ++i)
             {
-                int part = order[i];
-                int length = heads[part] >> 8;
-                sources[part].copyStored(starts[part], ends[part] - 2, out);
-                if (length > 1)
-                    out.writeByte(OnDiskWriteNodeType.CHAIN_BITS | (length - 2));
-                scratchPositions[i] = out.position();
-                scratchTransitions[i] = (byte) heads[part];
+                int unit = forwardWalk ? count - 1 - i : i;
+                Buffered child = new Buffered();
+                child.transition = transitions[unit] & 0xFF;
+                child.storedChildren = Arrays.copyOfRange(bytes, unit > 0 ? ends[unit - 1] : 0, ends[unit]);
+                pathNode.addChild(child, forwardWalk);
             }
-            listType.writeChildren(out, scratchPositions, scratchTransitions, count, out.position());
-            if (out.position() - start != size)
-                throw new IOException(String.format("Stored units of %d bytes with their node took %d at position %x", size, out.position() - start, start));
-            pathNode.addWritten(transition, start, out.position());
             return;
         }
 
-        Buffered parted = new Buffered();
-        parted.transition = transition;
-        Buffered[] children = new Buffered[count];
-        for (int i = 0; i < count; ++i)
+        // The ones that nothing comes between go in one write.
+        long position = out.position();
+        long leftInPage = straddlesPages ? Long.MAX_VALUE : out.bytesLeftInPage();
+        int written = 0;
+        for (int unit = 0, start = 0; unit < count; start = ends[unit++])
         {
-            int part = order[i];
-            int length = heads[part] >> 8;
-            int bytes = (int) (ends[part] - 2 - starts[part]);
-            byte[] stored = new byte[bytes + (length > 1 ? 1 : 0)];
-            sources[part].copyStoredBytes(starts[part], ends[part] - 2, stored, 0);
-            if (length > 1)
-                stored[bytes] = (byte) (OnDiskWriteNodeType.CHAIN_BITS | (length - 2));
-            Buffered child = new Buffered();
-            child.transition = heads[part] & 0xFF;
-            child.storedChildren = stored;
-            children[i] = child;
+            int length = ends[unit] - start;
+            if (length > leftInPage && leftInPage <= maxBytesPerPage / UNITS_IN_ORDER_PER_PAGE)
+            {
+                writeUnits(bytes, written, start, position);
+                written = start;
+                out.padToPageBoundary();
+                position = out.position();
+                leftInPage = maxBytesPerPage;
+            }
+            pathNode.addWritten(transitions[unit] & 0xFF, position, position + length);
+            position += length;
+            leftInPage -= length;
+            if (leftInPage < 0)
+                leftInPage += maxBytesPerPage;
         }
-        parted.children = children;
-        pathNode.addChild(parted, forwardWalk);
+        writeUnits(bytes, written, ends[count - 1], position);
     }
 
-    /// Writes the stored forms of the given units that are small to the output, each followed by a node with the
-    /// given content if there is some, and gives the positions where they end up in `positions`, which is left as
-    /// it is for the others.
-    private void writeStoredUnits(OnDiskCursor<?> source, long[] starts, long[] ends, int count, byte[] content, long[] positions) throws IOException
+    private void writeUnits(byte[] bytes, int start, int end, long expectedPosition) throws IOException
+    {
+        out.write(bytes, start, end - start);
+        if (out.position() != expectedPosition)
+            throw new IOException(String.format("Units that were to end at position %x end at %x. They can only be written to an output " +
+                                                "whose positions are continuous across page boundaries.", expectedPosition, out.position()));
+    }
+
+    /// Writes the stored forms of the given units that are small to the output, and gives the positions where they end
+    /// up in `positions`, which is left as it is for the others.
+    private void writeStoredUnits(OnDiskCursor<?> source, long[] starts, long[] ends, int count, long[] positions) throws IOException
     {
         int[] order = unitOrder;
         sortByStart(starts, order, count);
 
-        byte[] contentNode = null;
-        if (content != null)
-        {
-            scratch.clear();
-            OnDiskWriteNodeType.writePayload(scratch, SERIALIZED, content, null, 0, true);
-            contentNode = scratch.toByteArray();
-            if (unitBytes == null)
-                unitBytes = new byte[maxBytesPerPage];
-        }
-        int contentSize = contentNode != null ? contentNode.length : 0;
-        if (straddlesPages)
-        {
-            writeStoredUnitsAcrossPages(source, starts, ends, count, contentNode, positions);
-            return;
-        }
-        int inOrderLimit = maxBytesPerPage / UNITS_IN_ORDER_PER_PAGE;
+        int inOrderLimit = straddlesPages ? Integer.MAX_VALUE : maxBytesPerPage / UNITS_IN_ORDER_PER_PAGE;
         for (int i = 0; i < count; )
         {
-            int unit = order[i];
-            long start = starts[unit];
-            long end = ends[unit];
-            if (end - start + contentSize > inOrderLimit)
+            long start = starts[order[i]];
+            long end = ends[order[i]];
+            if (end - start > inOrderLimit)
             {
                 ++i;
                 continue;
             }
 
-            int bytesLeft = out.bytesLeftInPage();
-            if (end - start + contentSize > bytesLeft)
+            long bytesLeft = Long.MAX_VALUE;
+            if (!straddlesPages)
             {
-                out.padToPageBoundary();
-                bytesLeft = maxBytesPerPage;
-            }
-            long destination = out.position();
-            if (contentNode == null)
-            {
-                // The units that follow this one directly in the source and fit the page with it.
-                int next = i + 1;
-                while (next < count && starts[order[next]] == end && ends[order[next]] - start <= bytesLeft && ends[order[next]] - end <= inOrderLimit)
-                    end = ends[order[next++]];
-                source.copyStored(start, end, out);
-                for (; i < next; ++i)
-                    positions[order[i]] = ends[order[i]] + destination - start;
-            }
-            else
-            {
-                // The same, with the node of the content after each of them.
-                int length = 0;
-                while (true)
+                bytesLeft = out.bytesLeftInPage();
+                if (end - start > bytesLeft)
                 {
-                    int unitLength = (int) (ends[unit] - starts[unit]);
-                    source.copyStoredBytes(starts[unit], ends[unit], unitBytes, length);
-                    System.arraycopy(contentNode, 0, unitBytes, length + unitLength, contentSize);
-                    length += unitLength + contentSize;
-                    positions[unit] = destination + length;
-                    if (++i == count)
-                        break;
-                    unit = order[i];
-                    int nextLength = (int) (ends[unit] - starts[unit]) + contentSize;
-                    if (nextLength > inOrderLimit || length + nextLength > bytesLeft)
-                        break;
+                    out.padToPageBoundary();
+                    bytesLeft = maxBytesPerPage;
                 }
-                out.write(unitBytes, 0, length);
-                end = start + length;
             }
+            // The units that follow this one directly in the source, and fit the page with it, go in one write.
+            int next = i + 1;
+            while (next < count && starts[order[next]] == end && ends[order[next]] - start <= bytesLeft && ends[order[next]] - end <= inOrderLimit)
+                end = ends[order[next++]];
+            long destination = out.position();
+            source.copyStored(start, end, out);
             if (out.position() - destination != end - start)
                 throw new IOException(String.format("Stored units of %d bytes took %d at position %x", end - start, out.position() - destination, destination));
-        }
-    }
-
-    /// Writes the stored forms of the given units to the output in the order given by `unitOrder`, which is the one
-    /// that their source has them in, each followed by the given node if there is one: one after the other,
-    /// wherever the pages of the output end. The ones that are next to each other in the source go in one write.
-    private void writeStoredUnitsAcrossPages(OnDiskCursor<?> source, long[] starts, long[] ends, int count, byte[] contentNode, long[] positions) throws IOException
-    {
-        int[] order = unitOrder;
-        int contentSize = contentNode != null ? contentNode.length : 0;
-        for (int i = 0; i < count; )
-        {
-            int unit = order[i];
-            long start = starts[unit];
-            long end = ends[unit];
-            long destination = out.position();
-            long expected;
-            if (contentNode == null)
-            {
-                int next = i + 1;
-                while (next < count && starts[order[next]] == end)
-                    end = ends[order[next++]];
-                source.copyStored(start, end, out);
-                for (; i < next; ++i)
-                    positions[order[i]] = ends[order[i]] + destination - start;
-                expected = end - start;
-            }
-            else if (end - start + contentSize > unitBytes.length)
-            {
-                source.copyStored(start, end, out);
-                out.write(contentNode);
-                positions[unit] = out.position();
-                ++i;
-                expected = end - start + contentSize;
-            }
-            else
-            {
-                // As many as fit the buffer, each with the node of the content after it.
-                int length = 0;
-                do
-                {
-                    unit = order[i];
-                    int unitLength = (int) (ends[unit] - starts[unit]);
-                    if (length + unitLength + contentSize > unitBytes.length)
-                        break;
-                    source.copyStoredBytes(starts[unit], ends[unit], unitBytes, length);
-                    System.arraycopy(contentNode, 0, unitBytes, length + unitLength, contentSize);
-                    length += unitLength + contentSize;
-                    positions[unit] = destination + length;
-                }
-                while (++i < count);
-                out.write(unitBytes, 0, length);
-                expected = length;
-            }
-            if (out.position() - destination != expected)
-                throw new IOException(String.format("Stored units of %d bytes took %d at position %x", expected, out.position() - destination, destination));
+            for (; i < next; ++i)
+                positions[order[i]] = ends[order[i]] + destination - start;
         }
     }
 
@@ -879,6 +737,22 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         }
     }
 
+    /// Turns the completed path node into a buffered one, and lays its branch out if it has grown too big to be
+    /// buffered.
+    ///
+    /// If the node has a single child that is still buffered and starts with a chain, the transition to that child is
+    /// folded into the child's chain. This saves the single-transition chain node that the node would otherwise be
+    /// written with, as well as a step for the readers. (See [OnDiskNodeWriterImmediate] for why it does not do the
+    /// same.)
+    ///
+    /// A node that has nothing of its own, i.e. no content and no alternate branch, and a single child that is still
+    /// buffered is not a node at all, only a stretch of the path to that child. The trie writer makes one when a
+    /// branch that leads to no content is walked after the child (e.g. in an intersection, or a view that drops
+    /// content). Such a node is not buffered: the child takes its place, with the transitions that lead to the node
+    /// and the one from the node to the child added to the front of its chain. Besides the bytes this saves, it is
+    /// what guarantees that a relay never leads to another relay, which readers reject: if the folding above were
+    /// applied here and the child then written away from the node, a relay would be all there is to the node, and
+    /// thus what a relay in front of the node's parent would lead to.
     @Override
     void complete(Node<T> pathNode, byte[] path, int chainStart, int chainEnd) throws IOException
     {
@@ -959,8 +833,8 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     private final long[] startsByTransition = new long[256];
     private final long[] presentTransitions = new long[4];
 
-    /// Completes a node some of whose children were written to the output when they were attached, as stored units
-    /// ([#attachStoredUnits]): the rest of its children are written out too, and the node itself after them, in
+    /// Completes a node some of whose children were written to the output when they were attached, as units
+    /// ([#attachStoredUnits], [#attachUnits]): the rest of its children are written out too, and the node itself after them, in
     /// the same page if it fits what is left of it. Nothing is kept of such a node but where it is: its children
     /// are not objects, and there is nothing of it for a layout to place. All of them are in a span, which is
     /// recorded for the node unless it turns out to directly follow them as the end of one piece, or a nested trie

@@ -424,17 +424,17 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
 
         /// Makes the node of the position of the cursor from the nodes that stored tries have for it, if all that
         /// is below the position is what such tries have there (see [BasicCursor#storedSources] and
-        /// [OnDiskBaseTrieWriter#takeStoredNode]): what only one of them has is then taken as it is stored, and the
-        /// walk goes on to the rest.
+        /// [OnDiskBaseTrieWriter#takeStoredNode]): what only one of them has is then taken as it is stored, what several
+        /// have is merged from what they have stored if it can be, and the walk goes on to the rest.
         private void takeStoredNode(BasicDeletionAwareCursor<T, D> c) throws IOException
         {
             if (!triesStoredNode())
                 return;
             int count = c.storedSources(storedSources, 0);
-            boolean taken = count > 0 && takeStoredNode(storedSources, count);
-            triedStoredNode(taken);
+            if (count < 0)
+                triedStoredNode(false);
             // What was taken is not walked.
-            if (taken)
+            else if (count > 0 && takeStoredNode(storedSources, count))
                 c.storedChildrenTaken(storedNodeKept[0], storedNodeKept[1], storedNodeKept[2], storedNodeKept[3]);
             Arrays.fill(storedSources, 0, Math.max(count, 0), null);
         }

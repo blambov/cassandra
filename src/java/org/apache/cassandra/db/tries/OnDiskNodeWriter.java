@@ -30,7 +30,8 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 /// - [OnDiskNodeWriterImmediate] writes every node as soon as it is complete. It keeps no state beyond the path and
 ///   is the fastest way to serialize a trie, but pays no attention to the pages of the output.
 /// - [OnDiskNodeWriterPageAware] holds completed nodes back until it has collected more than a page of them, and
-///   then lays them out so that branches that fit in a page do not cross page boundaries.
+///   then lays them out so that branches that fit in a page do not cross page boundaries, with some exceptions for what
+///   it is given in stored form.
 ///
 /// The trie writer drives a node writer with the following protocol:
 /// - [#newNode] gives it the objects it keeps on its path. The trie writer reuses them, and only touches the fields of
@@ -217,18 +218,10 @@ public abstract class OnDiskNodeWriter<T>
     }
 
     /// Whether stored units whose stored forms have the given number of bytes in all, which are to become children
-    /// of one node, are to be copied to the output at once (see [#attachStoredUnits]).
+    /// of one node, are to be copied to the output at once (see [#attachStoredUnits] and [#attachUnits]).
     boolean storedUnitsGoInPlace(long bytes)
     {
         return false;
-    }
-
-    /// The serialized form of the given content, which the serializer has been told of
-    /// ([OnDiskTrieWriter.DataSerializer#reached]) and is given for this in place of having it as the content of
-    /// a node.
-    byte[] serialized(T content) throws IOException
-    {
-        throw new UnsupportedOperationException();
     }
 
     /// Make `count` children of the position of the given cursor of a stored trie children of `node`, a node on
@@ -239,19 +232,17 @@ public abstract class OnDiskNodeWriter<T>
     ///
     /// @param inPlace whether the copies are to be written to the output at once, with the children listed where
     ///                they are, in place of being held and placed like the nodes that are completed
-    /// @param content if not null, the serialized form of content that each of the children is to be given, which
-    ///                is written directly after its stored form: that must then not begin with content
-    void attachStoredUnits(Node<T> node, OnDiskCursor<?> source, byte[] transitions, long[] starts, long[] ends, int count, boolean inPlace, byte[] content) throws IOException
+    void attachStoredUnits(Node<T> node, OnDiskCursor<?> source, byte[] transitions, long[] starts, long[] ends, int count, boolean inPlace) throws IOException
     {
         throw new UnsupportedOperationException();
     }
 
-    /// Make a child of `node`, a node on the trie writer's path, with the given transition, of children that
-    /// `count` stored tries have for that transition: each of them is one whose stored form, given as for
-    /// [#attachStoredUnits], begins with a chain node (see [OnDiskCursor#storedChainHead], whose result for it is
-    /// in `heads`), and the first transitions of these chains are all different. The child is a node that has
-    /// nothing but one child for each of them, with what is left of the stored form below it.
-    void attachStoredChains(Node<T> node, int transition, OnDiskCursor<?>[] sources, long[] starts, long[] ends, int[] heads, int count, boolean inPlace) throws IOException
+    /// Make `count` units that are given as bytes children of `node`, a node on the trie writer's path. Each has the
+    /// node of a child, with its content, and everything below it, in one piece (see
+    /// [OnDiskCursor#storedUnitStart]). They are one after the other in `bytes`, in the descending order of the given
+    /// transitions: the first starts at index 0, and `ends` has the index where each ends. The array is only valid
+    /// during the call. Otherwise as [#attachStoredUnits].
+    void attachUnits(Node<T> node, byte[] bytes, byte[] transitions, int[] ends, int count, boolean inPlace) throws IOException
     {
         throw new UnsupportedOperationException();
     }
@@ -267,7 +258,7 @@ public abstract class OnDiskNodeWriter<T>
 
     /// Make the node last given to [#complete] a child of `parent`, reached by the given transition. Children are
     /// attached to a node in the order of the walk, i.e. in descending order of their transitions when it is in
-    /// reverse; the ones attached as stored units ([#attachStoredUnits]) can be anywhere among them.
+    /// reverse; the ones attached as units ([#attachStoredUnits], [#attachUnits]) can be anywhere among them.
     abstract void attachCompleted(Node<T> parent, int transition);
 
     /// The node last given to [#complete] is the root of the trie.

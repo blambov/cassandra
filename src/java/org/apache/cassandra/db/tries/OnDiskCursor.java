@@ -742,9 +742,9 @@ public class OnDiskCursor<T> implements Cursor<T>
     /// [OnDiskWriteNodeType#SCATTERED_BITS]). The piece is thus not read to find where it begins, only the nodes on
     /// the way to the first that was written of it ([OnDiskReadNodeType#pieceStart]).
     ///
-    /// A piece is looked for in the buffer that has its end, where all of it is if a node writer that keeps
-    /// what it places as a whole within a page has written it ([OnDiskNodeWriterPageAware], unless it is made to
-    /// place nothing to fit pages). One that begins before that buffer is read into an array to be found.
+    /// A piece is looked for in the buffer that has its end, where all of most pieces is if a node writer that places
+    /// them to fit pages has written them ([OnDiskNodeWriterPageAware]). One that begins before that buffer is read
+    /// into an array to be found.
     long storedBranchStart(int maxLength)
     {
         if (scattered || spanStart >= 0)
@@ -847,8 +847,9 @@ public class OnDiskCursor<T> implements Cursor<T>
     /// Lists the children of the current position: gives their transitions and the positions where their stored
     /// nodes end, in the order that the node lists them in, i.e. starting with the one closest to the node, and
     /// returns their number, which is 0 for a position that has none. A child that is not a node of its own in the
-    /// file, which is the case for one inside a chain node, is given the position -1. Only to be called when
-    /// [#storedBranch] could give this cursor, or the position has nothing below it.
+    /// file, which is the case for one inside a chain node, is given a negative position: minus the number of
+    /// transitions that the chain has after the one to the child. Only to be called when [#storedBranch] could give
+    /// this cursor, or the position has nothing below it.
     ///
     /// This is for a writer that makes the node of the position anew and takes the children that it can as they
     /// are stored, see [#storedUnitStart].
@@ -863,7 +864,7 @@ public class OnDiskCursor<T> implements Cursor<T>
             throw corrupt("node with no children before position " + (postCodePos + 1));
         // The rest of a chain of several transitions.
         transitions[0] = (byte) readByteBefore(postCodePos);
-        positions[0] = -1;
+        positions[0] = OnDiskReadNodeType.CHAIN.getFirstChild(this, Direction.FORWARD, nodeCode, postCodePos) - postCodePos + 1;
         return 1;
     }
 
@@ -904,29 +905,6 @@ public class OnDiskCursor<T> implements Cursor<T>
         FastByteOperations.copy(currentBuffer, lowest, bytes, 0, bytes.length);
         int start = OnDiskReadNodeType.branchStart(bytes, bytes[bytes.length - 1] & 0xFF, bytes.length - 1, 0, Integer.MAX_VALUE);
         return start >= 0 ? lowest + start : -1;
-    }
-
-    /// If the stored form of a child that [#storedChildren] gave the position `child` for begins, in the order that
-    /// a node is read in, with a chain node, i.e. if the child has no content and one child of its own, returns the
-    /// number of transitions of that chain node, times 256, plus the first of them. Returns -1 if not.
-    ///
-    /// Without the last two bytes of such a form, and with the code of a chain that is one shorter in their place
-    /// if there is more than one transition, it is the stored form of what follows that first transition.
-    int storedChainHead(long child)
-    {
-        int code = readByteBefore(child);
-        if (code >> 6 != 1)
-            return -1;
-        return (((code & 63) + 1) << 8) | readByteBefore(child - 1);
-    }
-
-    /// Whether the stored form of a child that [#storedChildren] gave the position `child` for can be followed
-    /// directly by content of its node, i.e. whether it does not itself begin with such content, in the order that
-    /// a node is read in.
-    boolean storedUnitTakesContent(long child)
-    {
-        int type = readByteBefore(child) >> 3;
-        return type >= 8 && type != 30;
     }
 
     /// Copies the bytes of the file from `start` to `end` to `target` from `offset`.

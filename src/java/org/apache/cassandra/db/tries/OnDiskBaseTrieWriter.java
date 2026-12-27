@@ -270,18 +270,10 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     private byte[][] sourceIndexes = new byte[0][];
     private int[] sourceCounts = new int[0];
     private long[] sourceBytes = new long[0];
-    /// Whether the readers of the result have the context that the children of each source were written with: 0 if
-    /// that is not known yet, 1 if they do, -1 if not.
-    private byte[] sourceContexts = new byte[0];
     /// The units that are taken of one source.
     private final long[] unitStarts = new long[256];
     private final long[] unitEnds = new long[256];
     private final byte[] unitTransitions = new byte[256];
-    /// The children that the sources have for one transition, for the ones that are chains which part.
-    private OnDiskCursor<?>[] chainSources = new OnDiskCursor<?>[0];
-    private long[] chainStarts = new long[0];
-    private long[] chainEnds = new long[0];
-    private int[] chainHeads = new int[0];
 
     /// The transitions of the children that the last call of [#takeStoredNode] has left to the walk, as a set of
     /// four words, which is what the cursor is to be told ([BasicCursor#storedChildrenTaken]).
@@ -290,21 +282,38 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     /// source has.
     private final long[] storedNodeShared = new long[4];
     private final long[] storedNodeSeen = new long[4];
+    /// The transitions of the children that are to be made by the serializer's merger, in the same form.
+    private final long[] storedNodeMerged = new long[4];
+    /// Where each of the units that it has made ends.
+    private final int[] mergedEnds = new int[256];
 
     /// For each depth, the number of positions for which nothing is tried after an attempt to make a node from
-    /// the nodes of stored tries has taken nothing, and how many of them are left (see [#triesStoredNode]).
+    /// the nodes of stored tries was in vain, and how many of them are left (see [#triesStoredNode]).
     private byte[] storedNodeSkips = new byte[32];
     private byte[] storedNodeSkipsLeft = new byte[32];
+    /// Of the last position that all stored tries were found to be inside chains at, its depth, and the one below it
+    /// where the first of these chains leads to something that can be taken.
+    private int storedChainsStart;
+    private int storedChainsEnd;
+    /// Whether nothing could be made of the last node that had something to be taken or merged.
+    private boolean storedNodeRefused;
 
     /// Whether to try to make the node of the position that the walk is at from the nodes of stored tries. An attempt
-    /// costs more than the walk of a position does, and most positions have nothing to take: the ones inside the
-    /// chains of the tries, the ones that they have the same children of, and all of them where the sources of
-    /// the walk are not stored tries. What a position has below it goes by its depth more than by anything else,
-    /// so after every attempt that takes nothing, for whatever reason, twice as many positions of that depth are
-    /// left alone as after the one before, up to 63. What is not tried is walked, and the branches that one of the
-    /// tries has are still taken one by one.
+    /// costs more than the walk of a position does, so nothing is tried where nothing can come of it:
+    /// - inside the chains of the tries, and
+    /// - where it was in vain before, because the sources of the walk are not stored tries or because what they have
+    ///   cannot be merged. This goes by the depth of the positions more than by anything else, so after every such
+    ///   attempt twice as many positions of that depth are left alone as after the one before, up to 63. If what the
+    ///   last node had could not be merged, finding chains, which may lead to something like it, is in vain as well.
+    ///
+    /// What is not tried is walked, and the branches that one of the tries has are still taken one by one.
     boolean triesStoredNode()
     {
+        if (keyPos > storedChainsStart && keyPos < storedChainsEnd)
+            return false;
+        // The walk has reached the end of the chains, or left them.
+        storedChainsEnd = 0;
+
         if (keyPos >= storedNodeSkips.length)
         {
             storedNodeSkips = Arrays.copyOf(storedNodeSkips, keyPos * 2);
@@ -316,7 +325,8 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
         return false;
     }
 
-    /// Notes what came of an attempt that [#triesStoredNode] allowed: whether something was taken.
+    /// Notes what came of an attempt that [#triesStoredNode] allowed: whether something was taken. Not to be called where
+    /// what there is could be merged but for being too long, or not a piece: that says nothing about other positions.
     void triedStoredNode(boolean taken)
     {
         storedNodeSkipsLeft[keyPos] = storedNodeSkips[keyPos] = (byte) (taken ? 0 : Math.min(storedNodeSkips[keyPos] * 2 + 1, 63));
@@ -327,15 +337,16 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     /// [BasicCursor#storedSources]): the children that only one of the tries has are taken in the form that they
     /// are stored in, each with its content and everything below it, where that is one piece which the node writer
     /// can take (see [OnDiskCursor#storedUnitStart]) and the readers of the result can be given the context that it
-    /// was written with. The other children are left to the walk: their transitions are in [#storedNodeKept],
-    /// which the cursor of the walk must be told before it moves.
+    /// was written with. The ones that several have are merged from what each of them has stored, if that is also
+    /// one piece and the serializer has a way to do this ([OnDiskTrieWriter.DataSerializer#storedBranchMerger]).
+    /// The other children are left to the walk: their transitions are in [#storedNodeKept], which the cursor of the
+    /// walk must be told before it moves.
     ///
     /// If the content depends on the content above it, the children of a source were written with the context
-    /// that the source has below the position. Where the result has another one there, a child is given content
-    /// that makes the context what it was ([OnDiskTrieWriter.DataSerializer#contextContent]), written directly
-    /// after its stored form, which is only possible if that does not itself begin with content; one that does is
-    /// walked. The sources are asked about in the order of how much there is to take from them, as the first can
-    /// be what decides the context of the result (see [OnDiskTrieWriter.DataSerializer#hasContext]).
+    /// that the source has below the position. Where the result has another one there, they are given to the merger as
+    /// well, which writes their content for that one, or else are walked. The sources are asked about in the order of how
+    /// much there is to take from them, as the first can be what decides the context of the result (see
+    /// [OnDiskTrieWriter.DataSerializer#hasContext]).
     ///
     /// Returns whether something was taken; if not, the walk goes on as if this had not been called. All content of
     /// the position must have been given beforehand.
@@ -350,11 +361,6 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             sourceIndexes = Arrays.copyOf(sourceIndexes, count);
             sourceCounts = new int[count];
             sourceBytes = new long[count];
-            sourceContexts = new byte[count];
-            chainSources = new OnDiskCursor<?>[count];
-            chainStarts = new long[count];
-            chainEnds = new long[count];
-            chainHeads = new int[count];
         }
 
         // The transitions that any of the sources has, and the ones that more than one has.
@@ -362,7 +368,8 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
         long[] shared = storedNodeShared;
         seen[0] = seen[1] = seen[2] = seen[3] = 0;
         shared[0] = shared[1] = shared[2] = shared[3] = 0;
-        int listed = 0;
+        boolean insideChains = true;
+        int chainsLeft = Integer.MAX_VALUE;
         for (int s = 0; s < count; ++s)
         {
             if (sourceEnds[s] == null)
@@ -375,12 +382,18 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             byte[] transitions = sourceTransitions[s];
             byte[] indexes = sourceIndexes[s];
             int children = sourceCounts[s] = sources[s].storedChildren(sourceEnds[s], transitions);
+            boolean ascending = sources[s].childOrder == OnDiskCursor.ChildOrder.FIRST_CLOSEST;
             // A child that is inside a chain is not something that can be taken.
-            if (children > 1 || children == 1 && sourceEnds[s][0] > 0)
-                listed += children;
+            if (children == 1 && sourceEnds[s][0] < 0)
+                chainsLeft = Math.min(chainsLeft, (int) -sourceEnds[s][0]);
+            else
+                insideChains = false;
             for (int i = 0; i < children; ++i)
             {
                 int transition = transitions[i] & 0xFF;
+                // What the other sources have is lost if it is merged by what a damaged one lists.
+                if (i > 0 && (transition > (transitions[i - 1] & 0xFF)) != ascending)
+                    throw OnDiskCursor.corrupt("node whose children are not in order");
                 indexes[transition] = (byte) i;
                 long bit = 1L << transition;
                 int word = transition >> 6;
@@ -389,20 +402,27 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
                 seen[word] = seenBefore | bit;
             }
         }
-        if (listed == 0)
+        if (insideChains)
+        {
+            storedChainsStart = keyPos;
+            storedChainsEnd = keyPos + chainsLeft;
+            if (storedNodeRefused)
+                triedStoredNode(false);
             return false;
+        }
 
-        // What is to be walked: the children that more than one source has, and the ones that cannot be taken.
+        // What is to be walked: the children that more than one source has, until they are merged, and the ones that
+        // cannot be taken.
         long[] kept = storedNodeKept;
         kept[0] = shared[0];
         kept[1] = shared[1];
         kept[2] = shared[2];
         kept[3] = shared[3];
 
-        boolean anyShared = (shared[0] | shared[1] | shared[2] | shared[3]) != 0;
-
-        // Where the children that only one source has begin, if they are pieces that can be taken; also for the
-        // ones that several have as a chain, which are taken if these chains part (see below).
+        // Where the children begin, if they are pieces that can be taken. For the ones that more than one source has,
+        // this only matters if there is something that can merge them.
+        StoredBranchMerger merger = serializer.storedBranchMerger();
+        boolean anyTakeable = false;
         long total = 0;
         for (int s = 0; s < count; ++s)
         {
@@ -414,6 +434,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             int maxLength = hasFormatOf(source) && nodeWriter.takesStoredUnits(source.childOrder)
                             ? nodeWriter.maxStoredBranchLength(source.childOrder)
                             : 0;
+            anyTakeable |= maxLength > 0;
             // In a node that is stored in one piece every child begins where the one listed after it ends.
             boolean onePiece = maxLength > 0 && children > 0 && source.storedChildrenAreOnePiece(ends[0]);
             long bytes = 0;
@@ -423,13 +444,11 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
                 long start = -1;
                 long end = ends[i];
                 boolean own = (shared[transition >> 6] & (1L << transition)) == 0;
-                if (end > 0 && maxLength > 0 && (own || source.storedChainHead(end) >= 0))
+                if (end > 0 && maxLength > 0 && (own || merger != null))
                 {
-                    start = onePiece && i < children - 1 ? ends[i + 1] : source.storedUnitStart(end, maxLength);
-                    assert !onePiece || i == children - 1 || end - start > maxLength || isWhereFound(source, end, start, maxLength)
-                        : "A child at " + end + " of a node that is not marked does not begin where the one listed after it ends";
-                    if (start < 0 || end - start > maxLength)
-                        start = -1;
+                    start = source.storedUnitStart(end, maxLength);
+                    if (start >= 0 && onePiece && i < children - 1 && start != ends[i + 1])
+                        throw OnDiskCursor.corrupt("node of one piece whose children are not next to each other");
                 }
                 if (own)
                 {
@@ -441,11 +460,16 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
                 starts[i] = start;
             }
             sourceBytes[s] = bytes;
-            sourceContexts[s] = 0;
             total += bytes;
         }
-        if (total == 0 && !anyShared)
+        if (merger != null)
+            total += selectMerged(merger, count);
+        if (total == 0)
+        {
+            if (merger == null || !anyTakeable)
+                triedStoredNode(false);
             return false;
+        }
 
         boolean inPlace = nodeWriter.storedUnitsGoInPlace(total);
         boolean taken = false;
@@ -466,21 +490,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             byte[] transitions = sourceTransitions[s];
             int children = sourceCounts[s];
 
-            // The content that gives the children their context, if the result does not have it there.
-            T contextContent = null;
-            sourceContexts[s] = 1;
-            if (source.contexts != null)
-            {
-                int context = source.storedBranchContext();
-                if (!serializer.hasContext(source.contexts, context))
-                {
-                    sourceContexts[s] = -1;
-                    contextContent = serializer.contextContent(source.contexts, context);
-                    if (contextContent == null)
-                        Arrays.fill(starts, 0, children, -1);
-                }
-            }
-
+            boolean hasContext = source.contexts == null || serializer.hasContext(source.contexts, source.storedBranchContext());
             int units = 0;
             for (int i = 0; i < children; ++i)
             {
@@ -488,29 +498,22 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
                 // the children that this source has alone
                 if ((shared[transition >> 6] & (1L << transition)) != 0)
                     continue;
-                long start = starts[i];
-                // Content can only be put after a stored form that does not begin with content.
-                if (start >= 0 && contextContent != null && !source.storedUnitTakesContent(ends[i]))
-                    start = -1;
-                if (start < 0)
+                if (starts[i] < 0)
+                    continue;
+                if (!hasContext)
                 {
                     kept[transition >> 6] |= 1L << transition;
+                    storedNodeMerged[transition >> 6] |= 1L << transition;
                     continue;
                 }
                 unitTransitions[units] = (byte) transition;
-                unitStarts[units] = start;
+                unitStarts[units] = starts[i];
                 unitEnds[units++] = ends[i];
             }
             if (units == 0)
                 continue;
 
-            byte[] context = null;
-            if (contextContent != null)
-            {
-                serializer.reached(contextContent);
-                context = nodeWriter.serialized(contextContent);
-            }
-            nodeWriter.attachStoredUnits(nodeAtCurrentPosition(), source, unitTransitions, unitStarts, unitEnds, units, inPlace, context);
+            nodeWriter.attachStoredUnits(nodeAtCurrentPosition(), source, unitTransitions, unitStarts, unitEnds, units, inPlace);
             for (int i = 0; i < units; ++i)
             {
                 addPathByte(unitTransitions[i] & 0xFF);
@@ -520,73 +523,129 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             taken = true;
         }
 
-        // A child that several sources have is walked, unless each of them has it as a chain and no two of these
-        // chains begin with the same transition: the child is then a node that has what follows these transitions
-        // as its children, which are what the sources have stored but for the first transition of the chain.
-        for (int word = 0; word < 4; ++word)
-            for (long left = shared[word]; left != 0; left &= left - 1)
-            {
-                int transition = word * 64 + Long.numberOfTrailingZeros(left);
-                int parts = 0;
-                for (int s = 0; s < count && parts >= 0; ++s)
-                {
-                    int index = sourceIndexes[s][transition] & 0xFF;
-                    if (index >= sourceCounts[s] || (sourceTransitions[s][index] & 0xFF) != transition)
-                        continue;
-
-                    OnDiskCursor<?> source = sources[s];
-                    long end = sourceEnds[s][index];
-                    int head = sourceStarts[s][index] >= 0 && sourceContexts[s] >= 0 ? source.storedChainHead(end) : -1;
-                    if (head < 0)
-                    {
-                        parts = -1;
-                        break;
-                    }
-                    for (int other = 0; other < parts; ++other)
-                        if ((chainHeads[other] & 0xFF) == (head & 0xFF))
-                            parts = -1;
-                    if (parts < 0)
-                        break;
-                    chainSources[parts] = source;
-                    chainStarts[parts] = sourceStarts[s][index];
-                    chainEnds[parts] = end;
-                    chainHeads[parts++] = head;
-                }
-                // The readers of the result must have the context that each of the chains was written with. This is
-                // asked last, as asking can make it so (see OnDiskTrieWriter.DataSerializer#hasContext).
-                for (int i = 0; i < parts; ++i)
-                {
-                    OnDiskCursor<?> source = chainSources[i];
-                    int s = 0;
-                    while (sources[s] != source)
-                        ++s;
-                    if (sourceContexts[s] == 0)
-                        sourceContexts[s] = (byte) (source.contexts == null || serializer.hasContext(source.contexts, source.storedBranchContext()) ? 1 : -1);
-                    if (sourceContexts[s] < 0)
-                        parts = -1;
-                }
-                if (parts < 2)
-                    continue;
-
-                nodeWriter.attachStoredChains(nodeAtCurrentPosition(), transition, chainSources, chainStarts, chainEnds, chainHeads, parts, inPlace);
-                kept[transition >> 6] &= ~(1L << transition);
-                addPathByte(transition);
-                // what is taken of a chain is all of it but its first transition, and its code if that is all it has
-                for (int i = 0; i < parts; ++i)
-                    serializer.storedTaken(chainSources[i], chainEnds[i], keyBytes, keyPos, chainEnds[i] - chainStarts[i] - (chainHeads[i] >> 8 > 1 ? 1 : 2));
-                resetPathLength(keyPos - 1);
-                taken = true;
-            }
-        Arrays.fill(chainSources, 0, count, null);
+        if (merger != null)
+            taken |= mergeUnits(merger, sources, count, inPlace);
+        triedStoredNode(taken);
+        storedNodeRefused = !taken;
         return taken;
     }
 
-    /// Whether the child of the position of the given cursor that ends at `end` begins at `start`, going by what is
-    /// found from its own node, if that tells.
-    private static boolean isWhereFound(OnDiskCursor<?> source, long end, long start, int maxLength)
+    /// Where the given source has the child with the given transition in its list, -1 if it does not have it.
+    private int indexOfChild(int source, int transition)
     {
-        long found = source.storedUnitStart(end, maxLength);
-        return found < 0 || found == start;
+        int index = sourceIndexes[source][transition] & 0xFF;
+        return index < sourceCounts[source] && (sourceTransitions[source][index] & 0xFF) == transition ? index : -1;
+    }
+
+    /// Puts the transitions of the children that are to be merged from what several sources have stored for them in
+    /// [#storedNodeMerged]: the ones that all of these sources have as a piece that can be taken, unless the result is
+    /// expected to be longer than one can be. Returns how many bytes the results are likely to take at least, which is
+    /// what the longest of the pieces for each child does.
+    private long selectMerged(StoredBranchMerger merger, int count)
+    {
+        int maxLength = nodeWriter.maxStoredBranchLength(OnDiskCursor.ChildOrder.FIRST_CLOSEST);
+        long bytes = 0;
+        for (int word = 0; word < 4; ++word)
+        {
+            long selected = 0;
+            for (long left = storedNodeShared[word]; left != 0; left &= left - 1)
+            {
+                int transition = word * 64 + Long.numberOfTrailingZeros(left);
+                long total = 0;
+                long longest = 0;
+                for (int s = 0; s < count; ++s)
+                {
+                    int index = indexOfChild(s, transition);
+                    if (index < 0)
+                        continue;
+                    long start = sourceStarts[s][index];
+                    if (start < 0)
+                    {
+                        longest = 0;
+                        break;
+                    }
+                    long length = sourceEnds[s][index] - start;
+                    total += length;
+                    longest = Math.max(longest, length);
+                }
+                if (longest == 0 || merger.isExpectedToExceed(maxLength, total))
+                    continue;
+                selected |= 1L << transition;
+                bytes += longest;
+            }
+            storedNodeMerged[word] = selected;
+        }
+        return bytes;
+    }
+
+    /// Merges the children of the position that have the transitions in [#storedNodeMerged] from what the sources have
+    /// stored for them, and makes the results children of the node. The ones for which this can be done are taken out
+    /// of [#storedNodeKept]. Returns whether there are any.
+    private boolean mergeUnits(StoredBranchMerger merger, OnDiskCursor<?>[] sources, int count, boolean inPlace) throws IOException
+    {
+        int maxLength = nodeWriter.maxStoredBranchLength(OnDiskCursor.ChildOrder.FIRST_CLOSEST);
+        int units = 0;
+        boolean started = false;
+        for (int word = 3; word >= 0; --word)
+            for (long left = storedNodeMerged[word]; left != 0; )
+            {
+                int bit = 63 - Long.numberOfLeadingZeros(left);
+                left ^= 1L << bit;
+                int transition = word * 64 + bit;
+                if (!started)
+                {
+                    startMerger(merger, sources, count);
+                    started = true;
+                }
+
+                for (int s = 0; s < count; ++s)
+                {
+                    int index = indexOfChild(s, transition);
+                    if (index < 0)
+                        continue;
+                    long start = sourceStarts[s][index];
+                    long end = sourceEnds[s][index];
+                    byte[] target = merger.add(s, (int) (end - start));
+                    sources[s].copyStoredBytes(start, end, target, StoredBranchMerger.SLACK);
+                }
+                if (!merger.merge(maxLength))
+                    continue;
+                unitTransitions[units] = (byte) transition;
+                mergedEnds[units++] = merger.mergedLength();
+                storedNodeKept[word] &= ~(1L << bit);
+            }
+        if (units == 0)
+            return false;
+
+        nodeWriter.attachUnits(nodeAtCurrentPosition(), merger.mergedBytes(), unitTransitions, mergedEnds, units, inPlace);
+        for (int i = 0; i < units; ++i)
+        {
+            addPathByte(unitTransitions[i] & 0xFF);
+            nodeWriter.serializer.storedMerged(keyBytes, keyPos, mergedEnds[i] - (i > 0 ? mergedEnds[i - 1] : 0));
+            resetPathLength(keyPos - 1);
+        }
+        return true;
+    }
+
+    /// Prepares for merging children of the current position: gives the merger the contexts that the sources have there,
+    /// and the one of the result.
+    private void startMerger(StoredBranchMerger merger, OnDiskCursor<?>[] sources, int count)
+    {
+        merger.start(count);
+        int contextSize = merger.contextSize;
+        if (contextSize == 0)
+            return;
+        // Nothing is merged of a source that is stored in another form, whose context can be something else. It gets
+        // the one of a source that is not.
+        int known = 0;
+        while (!hasFormatOf(sources[known]))
+            ++known;
+        for (int s = 0; s < count; ++s)
+        {
+            OnDiskCursor<?> source = sources[hasFormatOf(sources[s]) ? s : known];
+            System.arraycopy(source.contexts, source.storedBranchContext(), merger.contexts, merger.contextStart(s), contextSize);
+        }
+        nodeWriter.serializer.contextBelow(merger.contexts, merger.contextStart(merger.bestContext(merger.contexts, count)), merger.contextStart(count));
     }
 
     /// Whether the content of the trie that the given cursor reads is stored in the form that the serializer
