@@ -31,6 +31,7 @@ import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
+import org.apache.cassandra.db.tries.StoredBranchMerger;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -64,7 +65,9 @@ import org.apache.cassandra.utils.CassandraUInt;
 /// The marker of a partition and the liveness of a row that has none (one written by updates only) have no times of
 /// their own. They can still carry a timestamp and a TTL, which are then only the context for what is below them,
 /// and which the writer takes from the first payload below them that has need of one. The timestamp in the marker
-/// of a partition is in effect the absolute base of the partition, written once.
+/// of a partition is in effect the absolute base of the partition, written once. The liveness of a row that does not
+/// expire can carry a TTL in this way too. Only a merge of stored branches (see below) writes such a one, so that what
+/// is below the row can be copied where the result has another TTL above it than its source.
 ///
 /// ## Live payloads
 ///
@@ -78,6 +81,7 @@ import org.apache.cassandra.utils.CassandraUInt;
 /// - The timestamp, present with [#HAS_TIMESTAMP], is the payload's less the context's, as a signed vint. Without
 ///   it the payload has the timestamp of the context.
 /// - The TTL, present with [#HAS_TTL], is an unsigned vint. Without it an expiring payload has the TTL of the context.
+///   In a payload that does not expire it is only context.
 /// - The local time, present with [#HAS_LOCAL_TIME] in expiring and deleted payloads, is a signed vint: the local
 ///   deletion (or expiration) time less the second that the timestamp falls in, taken as microseconds, and less the
 ///   TTL. This is the difference between the clock that stamped the write and the one of the node that took it, and
@@ -96,13 +100,20 @@ import org.apache.cassandra.utils.CassandraUInt;
 /// the serializers (see [OnDiskContentForm#storedFormat]). What is copied was encoded against the context
 /// that its source had above it. The context of a branch that has the marker of its partition is the fixed one of
 /// the root, but one that is a part of a partition depends on the payloads that its source had above it, which the
-/// trie that is being written may not have. Where the two differ, the writer puts a payload of the kind
-/// [#CONTEXT_ONLY] at the root of what it copies: it has the timestamp and the TTL that the context is to be for
+/// trie that is being written may not have. Where the two differ, a payload of the kind [#CONTEXT_ONLY] at the root
+/// of what is copied changes the one to the other: it has the timestamp and the TTL that the context is to be for
 /// what is below it, each written (as a payload's own are) if it differs from the context that the payload is read
-/// with, and is nothing to the readers of the trie, which do not see it as content.
+/// with, and is nothing to the readers of the trie, which do not see it as content. If the branch has a payload
+/// that gives the context to all that is below it, the times of this one can be written again instead (see
+/// [PartitionTriePayloadMerger]).
 ///
 /// The marker of a partition and a liveness without times take what they carry from the first branch copied below
 /// them like they do from a payload, so that the branches of the first source of a partition need no such payload.
+///
+/// Branches that several tries have at the same place are merged in the form that they are stored in as well, by
+/// comparing the times at the start of the payloads and copying the one that wins. What it has after its TTL depends on
+/// nothing but its own times, and is always taken as it is; the times are written again only where the result has
+/// another context (see [PartitionTriePayloadMerger]).
 ///
 /// ## Deletions
 ///
@@ -124,9 +135,9 @@ public final class PartitionTriePayloads
 
     /// The size of the context that the payloads are read with, see [OnDiskCursor.DataDeserializer#contextSize].
     public static final int CONTEXT_SIZE = 3;
-    private static final int CONTEXT_TIMESTAMP = 0;
-    private static final int CONTEXT_TTL = 1;
-    private static final int CONTEXT_PARTITION_TIMESTAMP = 2;
+    static final int CONTEXT_TIMESTAMP = 0;
+    static final int CONTEXT_TTL = 1;
+    static final int CONTEXT_PARTITION_TIMESTAMP = 2;
 
     /// The kind of a live payload.
     public static final int KIND_MASK = 0x03;
@@ -198,16 +209,19 @@ public final class PartitionTriePayloads
     /// [OnDiskTrieWriter.DataSerializer#reached]).
     public static Serializers serializers()
     {
-        return new Serializers(null);
+        return new Serializers(null, false);
     }
 
     /// As above, for a writer that can take the branches of other tries in the form that they are stored in:
     /// `storedForm` identifies everything other than these payloads that the bytes of a branch depend on, e.g. the
     /// columns that the cells of the trie are keyed by. The branches of the tries whose deserializer was given an
-    /// equal object ([#liveDeserializer(DeserializationHelper, boolean, Object)]) are taken where they can be.
-    public static Serializers serializers(Object storedForm)
+    /// equal object ([#liveDeserializer(DeserializationHelper, boolean, Object)]) are taken where they can be, and
+    /// merged where several of them have something at the same place ([PartitionTriePayloadMerger]).
+    ///
+    /// @param isCounterTable whether the trie is of a counter table
+    public static Serializers serializers(Object storedForm, boolean isCounterTable)
     {
-        return new Serializers(storedForm);
+        return new Serializers(storedForm, isCounterTable);
     }
 
     /// The deserializer of the payloads of the live branch. Cells are read as [CellData], which do not hold a column:
@@ -219,7 +233,8 @@ public final class PartitionTriePayloads
         return new LiveDeserializer(helper, isCounterTable, null);
     }
 
-    /// As above, for a trie whose stored branches a writer can take as they are, see [#serializers(Object)].
+    /// As above, for a trie whose stored branches a writer can take as they are, see
+    /// [#serializers(Object, boolean)].
     public static OnDiskCursor.DataDeserializer<Object> liveDeserializer(DeserializationHelper helper, boolean isCounterTable, Object storedForm)
     {
         return new LiveDeserializer(helper, isCounterTable, storedForm);
@@ -296,10 +311,13 @@ public final class PartitionTriePayloads
         private final Live live = new Live();
         private final Deletions deletions = new Deletions();
         private final StoredFormat storedFormat;
+        /// Merges the branches that are taken, null if none are.
+        private final PartitionTriePayloadMerger merger;
 
-        private Serializers(Object storedForm)
+        private Serializers(Object storedForm, boolean isCounterTable)
         {
             this.storedFormat = storedForm != null ? new StoredFormat(storedForm) : null;
+            this.merger = storedForm != null ? new PartitionTriePayloadMerger(isCounterTable) : null;
         }
 
         /// The serializer of the payloads of the live branch: [CellData], [LivenessInfo], and the markers of complex
@@ -313,6 +331,20 @@ public final class PartitionTriePayloads
         public OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> deletions()
         {
             return deletions;
+        }
+
+        /// The number of partitions that were merged from the stored forms that several tries have of them, by the
+        /// number of these tries. The serializers were not given these partitions.
+        public long[] mergedPartitions()
+        {
+            return merger.mergedPartitions();
+        }
+
+        /// The number of rows that were merged from the stored forms that several tries have of them, by the number
+        /// of these tries.
+        public long[] mergedRows()
+        {
+            return merger.mergedRows();
         }
 
         private void push(int state, long timestamp, int ttl)
@@ -409,6 +441,20 @@ public final class PartitionTriePayloads
                 long timestamp = context[offset + CONTEXT_TIMESTAMP];
                 int ttl = (int) context[offset + CONTEXT_TTL];
                 return timestampAbove(size - 1, timestamp) == timestamp && ttlAbove(size - 1, ttl) == ttl;
+            }
+
+            @Override
+            public StoredBranchMerger storedBranchMerger()
+            {
+                return merger;
+            }
+
+            @Override
+            public void contextBelow(long[] contexts, int preferred, int offset)
+            {
+                // The timestamp of the partition is not needed, see hasContext.
+                contexts[offset + CONTEXT_TIMESTAMP] = timestampAbove(size - 1, contexts[preferred + CONTEXT_TIMESTAMP]);
+                contexts[offset + CONTEXT_TTL] = ttlAbove(size - 1, (int) contexts[preferred + CONTEXT_TTL]);
             }
 
             @Override

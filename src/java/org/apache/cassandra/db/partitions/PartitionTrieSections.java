@@ -155,6 +155,13 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     {
     }
 
+    /// Called by a consumer that merges what several sources have in the form that they have it stored in when it is done
+    /// with a section: the number of partitions and of rows that it has merged from two or more versions, by the
+    /// number of versions. The walk has not seen these. (See [PartitionTriePayloads.Serializers#mergedPartitions].)
+    public void storedMerged(long[] partitionsByVersions, long[] rowsByVersions)
+    {
+    }
+
     /// The sstables whose content the sections can present in the form that it is stored in. What a writer takes
     /// in that form does not pass through whatever it collects statistics with, which can go by the ones of these
     /// sstables instead.

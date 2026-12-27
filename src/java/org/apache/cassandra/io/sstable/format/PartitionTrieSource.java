@@ -43,9 +43,9 @@ public interface PartitionTrieSource
     DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie(@Nullable Range<Token> range);
 
     /// As above, where `storedBranches` says whether the trie is to offer its branches in the form that the sstable
-    /// stores them in, for a writer of the same form to copy in place of walking them (see
+    /// stores them in, for a writer of the same form to copy or merge in place of walking them (see
     /// [SSTableWriter#append(org.apache.cassandra.db.partitions.PartitionTrieSections, org.apache.cassandra.db.partitions.PartitionTrieSections.SectionEnd)]).
-    /// What is copied is not seen by whoever walks the trie, so this is only for the sstables whose content needs
+    /// What it takes is not seen by whoever walks the trie, so this is only for the sstables whose content needs
     /// nothing done to it. A source that has no such form gives the trie as above.
     @Nullable
     default DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie(@Nullable Range<Token> range, boolean storedBranches)

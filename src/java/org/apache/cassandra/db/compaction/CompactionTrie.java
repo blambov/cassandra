@@ -96,11 +96,18 @@ import org.apache.cassandra.utils.Throwables;
 /// writer has no use for their keys, and if no writer switch can fall among them. A writer of trie sstables needs
 /// their keys for its filter, unless this can be made of the filters of the sources.
 ///
-/// What is copied is not walked: it is not counted among the rows and partitions that the compaction reports, and
-/// its statistics in the result are made from the ones of its sstable (see
-/// [org.apache.cassandra.io.sstable.format.SSTableWriter#append(PartitionTrieSections, PartitionTrieSections.SectionEnd)]).
-/// The progress of the compaction, its rate limit and the requests to stop it are dealt with when a partition is
-/// started or ended; when partitions are copied whole, one is walked every now and then for this.
+/// Where several of these sources have something, e.g. new versions of the same rows, the writer merges the bytes that
+/// they have stored, which takes choosing between the serialized versions of a row's liveness or of a cell and copying
+/// the one that wins ([org.apache.cassandra.db.partitions.PartitionTriePayloads], "Merging stored branches" in
+/// `OnDiskTrie.md`). It does so under the same conditions, except that different versions of a counter are always
+/// walked.
+///
+/// What is copied or merged like this is not walked, and its statistics in the result are made from the ones of its
+/// sstables (see [org.apache.cassandra.io.sstable.format.SSTableWriter#append(PartitionTrieSections, PartitionTrieSections.SectionEnd)]).
+/// The partitions and rows that are merged are among the ones that the compaction reports as merged from several
+/// sources, but the ones that are copied are not counted. The progress of the compaction, its rate limit and the
+/// requests to stop it are dealt with when a partition is started or ended; when partitions are taken whole, one is
+/// walked every now and then for this.
 ///
 /// ### Columns
 ///
@@ -123,7 +130,7 @@ public class CompactionTrie implements AutoCloseable
 {
     private static final long NANOS_TO_UPDATE_PROGRESS = 100_000_000L;
 
-    /// Told of the partitions as the walk leaves them.
+    /// Told of the partitions as the walk leaves them. The ones that are taken in stored form are not walked.
     public interface PartitionListener
     {
         /// @param written whether anything is left of the partition, i.e. whether it is written
@@ -141,7 +148,7 @@ public class CompactionTrie implements AutoCloseable
     /// The ones of them whose branches the result can take in the form that they are stored in, see
     /// [#canCopyBranches].
     private final List<SSTableReader> storedSources;
-    /// For each of them, the estimate of the data that precedes what is compacted of it.
+    /// For each of the sources, the estimate of the data that precedes what is compacted of it.
     private final long[] dataBeforeStart;
     /// The total of what is compacted of them.
     private final long totalBytesOfTries;
@@ -243,15 +250,16 @@ public class CompactionTrie implements AutoCloseable
         this.sections = new Sections(merged, metadata, columns);
     }
 
-    /// Whether what only the given source has can go to the result in the form that the source stores it in, i.e.
-    /// without being walked, where the format of the two is one that can do this (see
+    /// Whether what the given source has can go to the result in the form that the source stores it in, i.e. without
+    /// being walked, where the format of the two is one that can do this (see
     /// [PartitionTrieSource#partitionTrie(Range, boolean)]). This takes a source
     /// - that has no tombstones and nothing that expires: nothing of it can be purged or turn into a tombstone, so
     ///   the walk would give all of it to the result as it is (see `Sections`);
     /// - that numbers its columns as the result does, as the numbers are in the keys of the cells.
     ///
-    /// What another source deletes, or has another version of, is not something that only this source has: the
-    /// merge presents as stored only the branches that no other source has anything in or over.
+    /// What only one source has is copied, and what several sources for which this holds have is merged in the form that
+    /// they store it in. What a source for which it does not hold also has something of, or a deletion of one applies to,
+    /// is walked.
     private static boolean canCopyBranches(SSTableReader sstable, RegularAndStaticColumns columns)
     {
         return CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.getBoolean()
@@ -599,6 +607,9 @@ public class CompactionTrie implements AutoCloseable
         /// of a partition.
         private long storedPartitionsTaken;
         private long storedInPartitionsTaken;
+        /// The number of partitions and rows that were merged in the form that they are stored in.
+        private long storedPartitionsMerged;
+        private long storedRowsMerged;
 
         Sections(BasicDeletionAwareTrie<Object, TrieTombstoneMarker> merged, TableMetadata metadata, RegularAndStaticColumns columns)
         {
@@ -667,6 +678,29 @@ public class CompactionTrie implements AutoCloseable
         }
 
         @Override
+        public void storedMerged(long[] partitionsByVersions, long[] rowsByVersions)
+        {
+            long mergedPartitions = addMerged(partitionsByVersions, mergedPartitionsHistogram);
+            partitions += mergedPartitions;
+            storedPartitionsMerged += mergedPartitions;
+            long mergedRows = addMerged(rowsByVersions, mergedRowsHistogram);
+            rows += mergedRows;
+            storedRowsMerged += mergedRows;
+        }
+
+        /// Adds the numbers by versions to the given histogram, and returns their sum.
+        private long addMerged(long[] byVersions, long[] histogram)
+        {
+            long total = 0;
+            for (int versions = 2; versions < byVersions.length && versions <= histogram.length; ++versions)
+            {
+                histogram[versions - 1] += byVersions[versions];
+                total += byVersions[versions];
+            }
+            return total;
+        }
+
+        @Override
         public Collection<SSTableReader> storedSources()
         {
             return storedSources;
@@ -696,12 +730,20 @@ public class CompactionTrie implements AutoCloseable
         }
     }
 
+    /// The number of partitions of the result that were not walked, but merged in the form that they are stored in. The
+    /// listener is not told of these.
+    long storedPartitionsMerged()
+    {
+        return sections.storedPartitionsMerged;
+    }
+
     /// Called when the walk is complete.
     void complete()
     {
         bytesRead = totalBytes;
         STORED_TAKEN_WITH_PARTITIONS.addAndGet(sections.storedPartitionsTaken);
         STORED_TAKEN_IN_PARTITIONS.addAndGet(sections.storedInPartitionsTaken);
+        STORED_ROWS_MERGED.addAndGet(sections.storedRowsMerged);
     }
 
     /// The number of times that the compactions of this node have copied something in the form that a source stores
@@ -711,4 +753,7 @@ public class CompactionTrie implements AutoCloseable
     public static final AtomicLong STORED_TAKEN_WITH_PARTITIONS = new AtomicLong();
     @VisibleForTesting
     public static final AtomicLong STORED_TAKEN_IN_PARTITIONS = new AtomicLong();
+    /// The number of rows that they have merged in that form.
+    @VisibleForTesting
+    public static final AtomicLong STORED_ROWS_MERGED = new AtomicLong();
 }

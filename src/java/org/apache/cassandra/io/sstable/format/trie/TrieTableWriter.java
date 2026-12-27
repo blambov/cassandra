@@ -70,6 +70,7 @@ import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskNodeWriter;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
+import org.apache.cassandra.db.tries.StoredBranchMerger;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.index.Index;
@@ -794,7 +795,34 @@ public class TrieTableWriter extends SSTableWriter
         }
 
         @Override
+        public StoredBranchMerger storedBranchMerger()
+        {
+            return serializer.storedBranchMerger();
+        }
+
+        @Override
+        public void contextBelow(long[] contexts, int preferred, int offset)
+        {
+            serializer.contextBelow(contexts, preferred, offset);
+        }
+
+        @Override
         public void storedTaken(OnDiskCursor<?> source, long node, byte[] path, int pathLength, long length)
+        {
+            // A branch is taken where the walk is. The children of a node are taken when the walk reaches the node,
+            // ahead of the partitions that it finds below the node's other children.
+            collectStored(node >= 0, path, pathLength, length);
+            serializer.storedTaken(source, node, path, pathLength, length);
+        }
+
+        @Override
+        public void storedMerged(byte[] path, int pathLength, long length)
+        {
+            collectStored(true, path, pathLength, length);
+            serializer.storedMerged(path, pathLength, length);
+        }
+
+        private void collectStored(boolean isChild, byte[] path, int pathLength, long length)
         {
             if (partitionsReached > 0)
             {
@@ -809,13 +837,10 @@ public class TrieTableWriter extends SSTableWriter
                 if (first == null)
                     firstKeyUnknown = true;
                 lastKeyUnknown = true;
-                // A branch is taken where the walk is. The children of a node are taken when the walk reaches the
-                // node, ahead of the partitions that it finds below the node's other children.
-                if (node >= 0)
+                if (isChild)
                     lastKeyBehindTaken = true;
-                filterWriter.storedTaken(path, node >= 0 ? pathLength - 1 : pathLength);
+                filterWriter.storedTaken(path, isChild ? pathLength - 1 : pathLength);
             }
-            serializer.storedTaken(source, node, path, pathLength, length);
         }
 
         @Override
@@ -990,7 +1015,8 @@ public class TrieTableWriter extends SSTableWriter
         ContentCollector collector;
         try
         {
-            PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers(TrieFormat.storedForm(descriptor.version, header.columns()));
+            PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers(TrieFormat.storedForm(descriptor.version, header.columns()),
+                                                                                              metadata().isCounter());
             collector = new ContentCollector(serializers.live(), () -> false, rowsPerByte, cellsPerByte);
             OnDiskDeletionAwareTrieWriter.write(partitions.nextSection(sectionEnd),
                                                 collector,
@@ -999,6 +1025,7 @@ public class TrieTableWriter extends SSTableWriter
                                                 NODE_WRITER,
                                                 PartitionTrieSections::shouldPreserveLiveWithoutChildren,
                                                 PartitionTrieSections::shouldPreserveDeletionWithoutChildren);
+            partitions.storedMerged(serializers.mergedPartitions(), serializers.mergedRows());
             boolean hasStored = partitions.sectionHasStored();
             if (firstKeyUnknown || lastKeyUnknown)
                 readUnknownKeys();

@@ -547,7 +547,7 @@ public class PartitionTriePayloadsTest
     public void testContextOfCopiedBranches()
     {
         assertNull(PartitionTriePayloads.serializers().live().storedFormat());
-        OnDiskTrieWriter.DataSerializer<Object> live = PartitionTriePayloads.serializers("form").live();
+        OnDiskTrieWriter.DataSerializer<Object> live = PartitionTriePayloads.serializers("form", false).live();
         assertEquals(live.storedFormat(), PartitionTriePayloads.liveDeserializer(helper, false, "form").storedFormat());
         assertNotEquals(live.storedFormat(), PartitionTriePayloads.liveDeserializer(helper, false, "other form").storedFormat());
         assertNull(PartitionTriePayloads.liveDeserializer(helper, false).storedFormat());

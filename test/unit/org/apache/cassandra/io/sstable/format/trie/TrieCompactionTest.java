@@ -26,6 +26,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,6 +39,9 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.google.common.util.concurrent.RateLimiter;
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.awaitility.Awaitility;
@@ -45,29 +49,39 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.db.compaction.CompactionController;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
+import org.apache.cassandra.db.compaction.CompactionProgress;
+import org.apache.cassandra.db.compaction.CompactionTask;
 import org.apache.cassandra.db.compaction.CompactionTasks;
 import org.apache.cassandra.db.compaction.CompactionTrie;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.compaction.TableOperationObserver;
+import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.PartitionTrieSections;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.dht.Token;
@@ -83,10 +97,13 @@ import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.BloomFilter;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.CounterId;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
@@ -208,7 +225,7 @@ public class TrieCompactionTest extends CQLTester
 
     private Object[][] allRows() throws Throwable
     {
-        return getRows(execute(ALL_ROWS));
+        return getRows(execute(cfs().metadata().isCounter() ? "SELECT * FROM %s" : ALL_ROWS));
     }
 
     private List<SSTableReader> liveSSTables()
@@ -329,8 +346,12 @@ public class TrieCompactionTest extends CQLTester
         final List<String> operations;
         final Object[][] rows;
         final Map<Integer, Long> partitionsMerged;
+        /// The number of rows that were in as many sstables as the index plus one.
+        final long[] rowsMerged;
+        /// The number of partitions that the compaction reports to have written.
+        final long partitionsWritten;
 
-        Result(List<SSTableReader> sstables, List<String> operations, Object[][] rows, Map<Integer, Long> partitionsMerged)
+        Result(List<SSTableReader> sstables, List<String> operations, Object[][] rows, Map<Integer, Long> partitionsMerged, long[] rowsMerged, long partitionsWritten)
         {
             for (SSTableReader sstable : sstables)
             {
@@ -345,6 +366,8 @@ public class TrieCompactionTest extends CQLTester
             this.operations = operations;
             this.rows = rows;
             this.partitionsMerged = partitionsMerged;
+            this.rowsMerged = rowsMerged;
+            this.partitionsWritten = partitionsWritten;
         }
 
         /// The tasks that are parts of one compaction show the progress that they share, which does not tell.
@@ -416,6 +439,11 @@ public class TrieCompactionTest extends CQLTester
             assertEquals(before.size(), inputs.size());
 
         List<String> operations = new ArrayList<>();
+        Set<CompactionProgress> progress = Collections.newSetFromMap(new IdentityHashMap<>());
+        ListAppender<ILoggingEvent> log = new ListAppender<>();
+        log.start();
+        Logger logger = (Logger) LoggerFactory.getLogger(CompactionTask.class);
+        logger.addAppender(log);
         long gcBefore = cfs.gcBefore(FBUtilities.nowInSeconds());
         try (CompactionTasks tasks = major ? cfs.getCompactionStrategy().getMaximalTasks(gcBefore, false, Integer.MAX_VALUE)
                                            : cfs.getCompactionStrategy().getUserDefinedTasks(inputs, gcBefore))
@@ -424,6 +452,7 @@ public class TrieCompactionTest extends CQLTester
             // the tasks that are parts of one compaction must have the same observer
             TableOperationObserver observer = operation -> {
                 operations.add(operation.getProgress().getClass().getSimpleName());
+                progress.add((CompactionProgress) operation.getProgress());
                 return () -> {};
             };
             for (AbstractCompactionTask task : tasks)
@@ -432,12 +461,26 @@ public class TrieCompactionTest extends CQLTester
                 task.execute();
             }
         }
+        finally
+        {
+            logger.detachAppender(log);
+        }
+
+        long[] rowsMerged = new long[inputs.size()];
+        for (CompactionProgress operation : progress)
+            for (int i = 0; i < operation.rowsHistogram().length; ++i)
+                rowsMerged[i] += operation.rowsHistogram()[i];
+        // "... total partitions merged to {}. Partition merge counts were {}."
+        long partitionsWritten = 0;
+        for (ILoggingEvent event : log.list)
+            if (event.getMessage().startsWith("Compacted ("))
+                partitionsWritten += (Long) event.getArgumentArray()[event.getArgumentArray().length - 2];
 
         List<SSTableReader> results = liveSSTables();
         results.removeAll(before);
         for (SSTableReader input : inputs)
             assertFalse(cfs.getLiveSSTables().contains(input));
-        return new Result(results, operations, allRows(), lastPartitionsMerged());
+        return new Result(results, operations, allRows(), lastPartitionsMerged(), rowsMerged, partitionsWritten);
     }
 
     /// Compacts the sstables that the given predicate accepts with tries, and then the same sstables with iterators.
@@ -804,16 +847,18 @@ public class TrieCompactionTest extends CQLTester
     }
 
     /// The number of times that the compactions so far have copied something as it is stored: with whole
-    /// partitions in it, and as a part of a partition.
+    /// partitions in it, and as a part of a partition; and the number of rows that they have merged as they are stored.
     private static long[] copied()
     {
-        return new long[]{ CompactionTrie.STORED_TAKEN_WITH_PARTITIONS.get(), CompactionTrie.STORED_TAKEN_IN_PARTITIONS.get() };
+        return new long[]{ CompactionTrie.STORED_TAKEN_WITH_PARTITIONS.get(),
+                           CompactionTrie.STORED_TAKEN_IN_PARTITIONS.get(),
+                           CompactionTrie.STORED_ROWS_MERGED.get() };
     }
 
     /// Compacts all sstables of the table three times from the same state: with tries that copy what they can in
     /// the form that it is stored in, with tries that walk everything, and with iterators. The three must make the
     /// same of them. Returns the result of the first, the number of times that it copied whole partitions and parts
-    /// of partitions, and the result of the last.
+    /// of partitions with the number of rows that it merged as they are stored, and the result of the last.
     private Object[] compactCopying() throws Throwable
     {
         for (SSTableReader sstable : liveSSTables())
@@ -850,8 +895,18 @@ public class TrieCompactionTest extends CQLTester
         assertEquals(fromIterators.contents, walking.contents);
         assertEquals(fromIterators.statistics, walking.statistics);
         assertEquals(fromIterators.contents, copying.contents);
+        assertEquals(fromIterators.partitionsMerged, walking.partitionsMerged);
+        // The same is reported of what several sstables have. What is copied is not counted.
+        for (int versions = 2; versions <= walking.rowsMerged.length; ++versions)
+        {
+            assertEquals(walking.partitionsMerged.get(versions), copying.partitionsMerged.get(versions));
+            assertEquals(walking.rowsMerged[versions - 1], copying.rowsMerged[versions - 1]);
+        }
+        assertThat(copying.partitionsMerged.getOrDefault(1, 0L)).isLessThanOrEqualTo(walking.partitionsMerged.getOrDefault(1, 0L));
+        assertThat(copying.rowsMerged[0]).isLessThanOrEqualTo(walking.rowsMerged[0]);
+        assertEquals(copying.partitionsMerged.values().stream().mapToLong(Long::longValue).sum(), copying.partitionsWritten);
         assertRowsEqual(rowsBefore, fromIterators.rows);
-        return new Object[]{ copying, new long[]{ after[0] - before[0], after[1] - before[1] }, fromIterators };
+        return new Object[]{ copying, new long[]{ after[0] - before[0], after[1] - before[1], after[2] - before[2] }, fromIterators };
     }
 
     /// Sstables without deletions or expiring data whose partitions have many rows: a compaction copies the runs of
@@ -891,11 +946,101 @@ public class TrieCompactionTest extends CQLTester
         assertEquals(1, copying.contents.size());
         // Some of the partitions that only one sstable has are copied whole, the others in parts.
         assertThat(copied[0]).isBetween(1L, 8L);
-        assertThat(copied[1]).isGreaterThan(100);
+        assertThat(copied[1]).isGreaterThan(20);
+        // The rows that they all have are merged as they are stored, except where they are next to what ends a piece.
+        assertThat(copied[2]).isBetween(80L, 100L);
         // The partitions are counted, and the times of what is copied are within the ones of its sstable.
         assertEquals(fromIterators.statistics, copying.statistics);
         assertThat(execute("SELECT v, writetime(v) FROM %s WHERE pk = 200 AND ck = 7").one().getString("v")).isEqualTo("version3");
         assertThat(execute("SELECT count(*) FROM %s WHERE pk = 102 AND ck >= 1000 AND ck < 2000").one().getLong("count")).isEqualTo(1000);
+    }
+
+    /// New versions of rows that other sstables have are merged with them in the form that they are stored in. This
+    /// makes of them what a walk and the iterators do, and reports the same partitions and rows as merged: for cells that
+    /// were written together with their row, by themselves or as a part of a collection, with the same and with different
+    /// timestamps, for static rows, and where not all of the sstables have a partition, a row or a column.
+    @Test
+    public void testOverwrites() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie'");
+        disableCompaction();
+        Random rand = new Random(1);
+        // The first partition is always walked. It is in one sstable only.
+        int first = 0;
+        for (int pk = 1; pk < 3000; ++pk)
+            if (cfs().getPartitioner().getToken(Int32Type.instance.decompose(pk)).compareTo(cfs().getPartitioner().getToken(Int32Type.instance.decompose(first))) < 0)
+                first = pk;
+        execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, 1, 'first', 1) USING TIMESTAMP 1000", first);
+        for (int sstable = 0; sstable < 4; ++sstable)
+        {
+            for (int pk = 0; pk < 3000; ++pk)
+            {
+                if (pk == first)
+                    continue;
+                if (pk % 20 == 0)
+                    execute("INSERT INTO %s (pk, s) VALUES (?, ?) USING TIMESTAMP ?", pk, rand.nextInt(100), 1000L + rand.nextInt(4));
+                for (int ck = pk % 100 == 0 ? 60 : pk % 3; ck >= 0; --ck)
+                {
+                    switch (rand.nextInt(5))
+                    {
+                        case 0:
+                            break;
+                        case 1:
+                            execute("UPDATE %s USING TIMESTAMP ? SET v = ? WHERE pk = ? AND ck = ?", 1000L + rand.nextInt(4), "updated" + rand.nextInt(100), pk, ck);
+                            break;
+                        case 2:
+                            execute("UPDATE %s USING TIMESTAMP ? SET m = m + ? WHERE pk = ? AND ck = ?", 1000L + rand.nextInt(4), Map.of(rand.nextInt(4), "entry" + rand.nextInt(100)), pk, ck);
+                            break;
+                        default:
+                            execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, ck, "inserted" + sstable, rand.nextInt(100), 1000L + 2 * sstable);
+                    }
+                }
+            }
+            flush();
+        }
+        assertEquals(4, liveSSTables().size());
+
+        Object[] results = compactCopying();
+        Result copying = (Result) results[0];
+        long[] copied = (long[]) results[1];
+        Result fromIterators = (Result) results[2];
+        assertEquals(1, copying.contents.size());
+        assertThat(copied[2]).isGreaterThan(5000);
+        assertThat(copying.partitionsMerged.get(1)).isPositive();
+        for (int versions = 2; versions <= 4; ++versions)
+            assertThat(copying.partitionsMerged.get(versions)).isGreaterThan(100);
+        // The partitions are counted by the tokens of the filter, and the first and the last are the same.
+        String exact = fromIterators.statistics.get(0);
+        assertThat(copying.statistics.get(0)).endsWith(exact.substring(exact.indexOf(", partition deletions ")));
+    }
+
+    /// Different versions of a counter have to be added up, which is done by walking them.
+    @Test
+    public void testOverwrittenCounters() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, c counter, d counter, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        TableMetadata metadata = cfs().metadata();
+        ColumnMetadata column = metadata.getColumn(ByteBufferUtil.bytes("c"));
+        for (int sstable = 0; sstable < 3; ++sstable)
+        {
+            for (int pk = 0; pk < 300; ++pk)
+            {
+                // what another node has added to the counter
+                ByteBuffer context = CounterContext.instance().createGlobal(CounterId.fromInt(sstable + 1), 1, pk);
+                Row row = BTreeRow.singleCellRow(Clustering.make(Int32Type.instance.decompose(1)), BufferCell.live(column, 1000 + sstable, context));
+                new Mutation(PartitionUpdate.singleRowUpdate(metadata, metadata.partitioner.decorateKey(Int32Type.instance.decompose(pk)), row)).applyUnsafe();
+                // counters that only one of the sstables has, some of them in a row that all have
+                execute("UPDATE %s SET d = d + ? WHERE pk = ? AND ck = ?", (long) sstable, pk, pk % 3 == sstable ? 1 : 2 + sstable);
+            }
+            flush();
+        }
+        assertEquals(3, liveSSTables().size());
+
+        Object[] results = compactCopying();
+        assertEquals(1, ((Result) results[0]).contents.size());
+        assertThat(execute("SELECT c FROM %s WHERE pk = 100 AND ck = 1").one().getLong("c")).isEqualTo(300);
+        assertThat(execute("SELECT d FROM %s WHERE pk = 101 AND ck = 1").one().getLong("d")).isEqualTo(2);
     }
 
     /// Without a bloom filter nothing needs the keys of the partitions, and what only one sstable has is copied
@@ -1217,7 +1362,7 @@ public class TrieCompactionTest extends CQLTester
         if (!deletions)
         {
             Object[] results = compactCopying();
-            assertThat(((long[]) results[1])[0]).isGreaterThan(1000);
+            assertThat(((long[]) results[1])[0]).isGreaterThan(500);
             return;
         }
 
@@ -1236,7 +1381,7 @@ public class TrieCompactionTest extends CQLTester
         CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(true);
         Result copying = compact(true, sstable -> true, true);
         copying.assertCompactedByTries(true);
-        assertThat(copied()[0] - before[0]).isGreaterThan(1000);
+        assertThat(copied()[0] - before[0]).isGreaterThan(500);
         assertEquals(keys.size() - deleted.size(), execute("SELECT DISTINCT pk FROM %s").size());
 
         restoreInputs();

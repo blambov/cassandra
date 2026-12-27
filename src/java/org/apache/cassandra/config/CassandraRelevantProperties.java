@@ -1268,12 +1268,12 @@ public enum CassandraRelevantProperties
     // i.e. that all replicas except for at most one in the cluster (across all DCs) must accept the write for it to be successful.
     THREE_MEANS_ALL_BUT_ONE("dse.consistency_level.three_means_all_but_one", "false"),
     TOLERATE_SSTABLE_SIZE("cassandra.tolerate_sstable_size"),
-    /** To be used for tests: whether trie cursors should be verified for correctness. */
     /**
      * Whether the trie compactions copy what only one of their sources has in the form that the source stores it in,
-     * where nothing has to be done to it.
+     * where nothing has to be done to it, and merge what several of them have in that form.
      */
     TRIE_COMPACTION_COPIES_STORED_BRANCHES("cassandra.trie_compaction_copies_stored_branches", "true"),
+    /** To be used for tests: whether trie cursors should be verified for correctness. */
     TRIE_DEBUG("cassandra.debug_tries"),
     /**
      * Allows to set custom current trie index format. This node will produce sstables in this format.
