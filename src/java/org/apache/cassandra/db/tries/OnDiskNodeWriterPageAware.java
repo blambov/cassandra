@@ -82,9 +82,10 @@ import org.apache.cassandra.utils.Hex;
 /// For a reader to know such a branch without reading all of it, every node of which this does not hold is written
 /// with something that says so: a relay in the place of its closest child, a span node, or else a scattered marker
 /// (see [OnDiskWriteNodeType#SCATTERED_BITS]). These are the nodes that have something below them that is not where
-/// one piece would have it, or an alternate branch, or a node with a span node. Where the pieces are is followed
-/// together with the sizes of the nodes ([Buffered#pieceStart]): what is written at once is one, and so is what
-/// happens to be written in several goes with nothing in between.
+/// one piece would have it, or a node with a span node. Where the pieces are is followed together with the sizes of
+/// the nodes ([Buffered#pieceStart]): what is written at once is one, and so is what happens to be written in several
+/// goes with nothing in between. An alternate branch is a part of the piece if it is one itself and is directly before
+/// the children of its node, which is where it is when they are written at once.
 ///
 /// ### Spans
 ///
@@ -105,7 +106,7 @@ import org.apache.cassandra.utils.Hex;
 /// and writes all its children (one that is done later, for a node that has outgrown a page, follows what its
 /// siblings wrote), and if no nested trie that belongs to a node above was written to the output in between. The
 /// writers of nested tries record none. A node without a recorded span, and all that is not below a node with one,
-/// can still be taken piece by piece.
+/// can still be taken piece by piece. The span of a node that has an alternate branch has that branch in it too.
 ///
 /// The pieces inside a span were placed to fit the pages of the trie that they were written in. A long span is
 /// copied to the same place in a page that it started at, so that this still holds; a short one is not, as that can
@@ -389,9 +390,10 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         int depth;
         /// Where the piece of the output begins that has the branch rooted at this node and nothing else, if the
         /// branch is one: i.e. if every node of it is directly preceded by its children, in the order that it lists
-        /// them, and none has an alternate branch or a span node. [#NOT_ONE_PIECE] if it is not. For a node that is
-        /// not written yet this is set together with `size`, for the position that the size was calculated for, and
-        /// is [#OWN_START] if the piece begins with the first byte that is still to be written of the branch.
+        /// them, and these by its alternate branch if it has one, and none has a span node. [#NOT_ONE_PIECE] if it is
+        /// not. For a node that is not written yet this is set together with `size`, for the position that the size
+        /// was calculated for, and is [#OWN_START] if the piece begins with the first byte that is still to be written
+        /// of the branch.
         long pieceStart = NOT_ONE_PIECE;
         static final long NOT_ONE_PIECE = -1;
         static final long OWN_START = -2;
@@ -399,17 +401,12 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         boolean scattered;
 
         /// Whether the children of this node are all written. What its size depends on is then the same at every
-        /// position, and kept: the positions of the closest child and of the furthest of the others, where the
-        /// piece of the children begins if they are one (as `pieceStart`, without regard to where the node is), and
-        /// whether any of their branches has an alternate branch.
+        /// position, and kept: the positions of the closest child and of the furthest of the others, and where the
+        /// piece of the children begins if they are one (as `pieceStart`, without regard to where the node is).
         boolean childrenWritten;
         long closestChild;
         long furthestChild;
         long childrenPieceStart;
-        boolean childrenHaveAlternate;
-        /// Whether the branch rooted at this node has an alternate branch in it. Set together with `size`, and kept
-        /// when the node is written.
-        boolean hasAlternate;
 
         boolean isWritten()
         {
@@ -481,6 +478,26 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     }
 
     @Override
+    void attachStoredAlternateBranch(Node<T> node, OnDiskCursor<?> source, long start, long end)
+    {
+        PathNode<T> pathNode = (PathNode<T>) node;
+        assert pathNode.alternateBranch == null;
+        pathNode.alternateBranch = storedUnit(ALTERNATE_BRANCH_TRANSITION, source, start, end);
+    }
+
+    /// A node that is to be written as the bytes that the source has from `start` to `end`, which are a node of its trie
+    /// with everything below it: they take the place of the children of a node that has nothing else.
+    private static Buffered storedUnit(int transition, OnDiskCursor<?> source, long start, long end)
+    {
+        Buffered unit = new Buffered();
+        unit.transition = transition;
+        byte[] stored = new byte[(int) (end - start)];
+        source.copyStoredBytes(start, end, stored, 0);
+        unit.storedChildren = stored;
+        return unit;
+    }
+
+    @Override
     boolean hasBranch(Node<T> node)
     {
         return ((PathNode<T>) node).alternateBranch != null;
@@ -502,12 +519,12 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     private static final byte[] ZEROS = new byte[256];
 
     @Override
-    long attachStoredSpan(Node<T> node, OnDiskCursor<?> source, long[] positions, byte[] transitions, int count) throws IOException
+    long attachStoredSpan(Node<T> node, OnDiskCursor<?> source, long[] positions, byte[] transitions, int count, long alternateBranch) throws IOException
     {
         PathNode<T> pathNode = (PathNode<T>) node;
-        assert pathNode.childCount == 0 && pathNode.storedChildren == null && pathNode.spanStart < 0;
+        assert pathNode.childCount == 0 && pathNode.storedChildren == null && pathNode.alternateBranch == null && pathNode.spanStart < 0;
         long sourceStart = source.storedSpanStart();
-        long sourceEnd = 0;
+        long sourceEnd = Math.max(alternateBranch, 0);
         for (int i = 0; i < count; ++i)
             sourceEnd = Math.max(sourceEnd, positions[i]);
         long length = sourceEnd - sourceStart;
@@ -538,6 +555,14 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             child.position = positions[index] + shift;
             child.earliest = start;
             pathNode.addChild(child, forwardWalk);
+        }
+        if (alternateBranch >= 0)
+        {
+            Buffered root = new Buffered();
+            root.transition = ALTERNATE_BRANCH_TRANSITION;
+            root.position = alternateBranch + shift;
+            root.earliest = start;
+            pathNode.alternateBranch = root;
         }
         pathNode.spanStart = start;
         return length;
@@ -602,14 +627,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
                 continue;
             }
 
-            // The node of the child with all that is below it, in the place of the children of a node that has
-            // nothing else.
-            Buffered child = new Buffered();
-            child.transition = transition;
-            byte[] stored = new byte[length];
-            source.copyStoredBytes(starts[unit], ends[unit], stored, 0);
-            child.storedChildren = stored;
-            pathNode.addChild(child, forwardWalk);
+            pathNode.addChild(storedUnit(transition, source, starts[unit], ends[unit]), forwardWalk);
         }
     }
 
@@ -851,7 +869,6 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         present[0] = present[1] = present[2] = present[3] = 0;
         int count = source.writtenCount;
         long earliest = Long.MAX_VALUE;
-        boolean alternate = false;
         for (int i = 0; i < count; ++i)
         {
             int transition = source.writtenTransitions[i] & 0xFF;
@@ -869,7 +886,6 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
                 present[child.transition >> 6] |= 1L << child.transition;
                 if (child.earliest >= 0)
                     earliest = Math.min(earliest, child.earliest);
-                alternate |= child.hasAlternate;
                 ++count;
             }
 
@@ -927,7 +943,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
 
             nodeType.writeChildren(out, positions, transitions, count, base);
             if (span)
-                OnDiskWriteNodeType.writeSpan(out, earliest, alternate);
+                OnDiskWriteNodeType.writeSpan(out, earliest);
             else if (marker)
                 out.writeByte(OnDiskWriteNodeType.SCATTERED_BITS);
             if (node.payloadSize > 0)
@@ -939,7 +955,6 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             node.position = out.position();
             node.pieceStart = piece ? pieceStart : Buffered.NOT_ONE_PIECE;
             node.earliest = earliest;
-            node.hasAlternate = alternate;
             node.children = null;
             node.descentContent = null;
             node.ascentContent = null;
@@ -954,8 +969,8 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
     ///
     /// What a nested writer wrote since the first byte of the children can be a part of the nested trie of a node
     /// above this one, which is not the children's; no span is recorded then. (What it wrote of a nested trie that
-    /// belongs to a node below this one is counted among what was written of the children, like the rest of the
-    /// branch of that node.)
+    /// belongs to this node or to one below it is a part of the branch of that node, and in the span like the rest of
+    /// it, see [#attachBranch].)
     private void recordSpan(Buffered node)
     {
         if (node.isWritten() || node.children == null || node.spanStart >= 0)
@@ -1078,6 +1093,9 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         assert pathNode.alternateBranch == null;
         root.transition = ALTERNATE_BRANCH_TRANSITION;
         pathNode.alternateBranch = root;
+        // What was written of the nested trie is now a part of the branch of the node, and of the ones above it. The
+        // walk is at the node, so that no other is still to be completed among its descendants.
+        lastNestedWriteEnd = 0;
     }
 
     @Override
@@ -1130,7 +1148,6 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         node.sizeValidUntil = Long.MAX_VALUE;
         node.depth = 1;
         node.scattered = false;
-        node.hasAlternate = node.alternateBranch != null;
         // Note: this size is probably also valid for earlier positions; in particular, setting `start` here under the
         // sizing call of a node that ends up being larger that the page limit means that the node will likely be
         // re-sized again during the `layout` call.
@@ -1140,6 +1157,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
 
         // The alternate branch is written first if it has not been written yet.
         long alternatePos = sizeAlternateBranch(node, start);
+        long alternateSize = node.size;
 
         // Unwritten children are written next, in order, with the node that addresses them. The ones taken as a
         // stored branch are the same bytes wherever they are written, and are one piece.
@@ -1170,7 +1188,12 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             node.size += 1;
         // A node that has a span node is not treated as the end of a piece by what is above it, even where its
         // children directly precede it: the readers do not look past a span node to tell.
-        node.pieceStart = node.alternateBranch == null && node.spanStart < 0 ? childrenStart : Buffered.NOT_ONE_PIECE;
+        if (node.spanStart >= 0)
+            node.pieceStart = Buffered.NOT_ONE_PIECE;
+        else if (node.alternateBranch == null)
+            node.pieceStart = childrenStart;
+        else
+            node.pieceStart = pieceStartWithBranch(node, childrenStart == Buffered.OWN_START ? start + alternateSize : childrenStart, alternatePos);
 
         // The payload, with the pointer to the alternate branch follows.
         node.size += node.payloadSize + sizeAlternateBranchPointer(node, start, alternatePos);
@@ -1180,6 +1203,20 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             node.size += OnDiskWriteNodeType.sizeChain(node.chain.length) + (node.folded ? 1 : 0);
 
         return node.size;
+    }
+
+    /// Where the piece begins that has the branch of a node with an alternate branch, whose children are a piece that
+    /// begins at `childrenStart`, or are not one if this is negative: it is one with them if it is a piece and ends
+    /// there. For a node with no children that is where the node begins. (The readers find this without a marker: the
+    /// node has the distance to the alternate branch, see [OnDiskReadNodeType#pieceStart].)
+    private static long pieceStartWithBranch(Buffered node, long childrenStart, long alternatePos)
+    {
+        if (childrenStart != alternatePos)
+            return Buffered.NOT_ONE_PIECE;
+        // Next to one that is already written this only holds at this position.
+        if (node.alternateBranch.isWritten())
+            node.sizeValidUntil = Math.min(node.sizeValidUntil, node.sizeValidFrom + 1);
+        return node.alternateBranch.pieceStart;
     }
 
     /// Adds the unwritten children of the node and the node that lists them to its size. Returns where the piece
@@ -1204,7 +1241,6 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             OnDiskWriteNodeType nodeType = OnDiskWriteNodeType.selectChildrenType(furthestDelta, firstDelta, count, children[0].folded);
             node.size += nodeType.sizeChildren(count);
             node.sizeValidUntil = Math.min(node.sizeValidUntil, addValidFor(start, nodeType.sizeValidFor(furthestDelta, firstDelta, true)));
-            node.hasAlternate |= node.childrenHaveAlternate;
             boolean onePiece = node.childrenPieceStart >= 0 && firstDelta == 0;
             node.scattered = !onePiece && node.spanStart < 0 && !(nodeType instanceof OnDiskWriteNodeType.WithRelay);
             if (!onePiece)
@@ -1219,7 +1255,6 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             long first = 0;
             boolean anyWritten = false;
             boolean anyUnwritten = false;
-            boolean anyAlternate = false;
             boolean onePiece = true;
             long previousEnd = 0;
             for (int i = 0; i < count; ++i)
@@ -1250,7 +1285,6 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
                 else if (i == 0)
                     piecesStart = childPiece;
                 previousEnd = childPos;
-                anyAlternate |= child.hasAlternate;
 
                 if (i < count - 1)
                     furthest = Math.min(furthest, childPos);
@@ -1266,14 +1300,12 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
             node.size += nodeType.sizeChildren(count);
             if (anyWritten)
                 node.sizeValidUntil = Math.min(node.sizeValidUntil, addValidFor(start, nodeType.sizeValidFor(furthestDelta, firstDelta, children[count - 1].isWritten())));
-            node.hasAlternate |= anyAlternate;
             if (!anyUnwritten)
             {
                 node.childrenWritten = true;
                 node.closestChild = first;
                 node.furthestChild = furthest;
                 node.childrenPieceStart = onePiece ? piecesStart : Buffered.NOT_ONE_PIECE;
-                node.childrenHaveAlternate = anyAlternate;
             }
             onePiece &= previousEnd == base;
             node.scattered = !onePiece && node.spanStart < 0 && !(nodeType instanceof OnDiskWriteNodeType.WithRelay);
@@ -1563,7 +1595,7 @@ public final class OnDiskNodeWriterPageAware<T> extends OnDiskNodeWriter<T>
         }
 
         if (node.spanStart >= 0)
-            OnDiskWriteNodeType.writeSpan(out, node.spanStart, node.hasAlternate);
+            OnDiskWriteNodeType.writeSpan(out, node.spanStart);
         else if (node.scattered)
             out.writeByte(OnDiskWriteNodeType.SCATTERED_BITS);
 

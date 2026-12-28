@@ -45,10 +45,10 @@ import java.util.Map;
 ///   node that can list their children, i.e. neither a leaf nor another prefix node);
 /// - every logical node that is no larger than a page lies within a single page;
 /// - what the absence of a scattered marker says of a node is true: a reader that finds neither a marker nor a relay
-///   (nor an alternate branch) on its way from a node down to the first that was written of its branch, taking the
-///   last child that each node lists, concludes that the node is directly preceded by all that is below it, as one
-///   piece with nothing else in it. Wherever a reader would conclude this, the nodes must be so placed; and a node
-///   that has a marker must not be the end of such a piece.
+///   on its way from a node down to the first that was written of its branch, taking the last child that each node
+///   lists, and the deletion branch of a node that has one if that ends where the children begin, concludes that the
+///   node is directly preceded by all that is below it, as one piece with nothing else in it. Wherever a reader would
+///   conclude this, the nodes must be so placed; and a node that has a marker must not be the end of such a piece.
 ///
 /// ### Encoded and logical nodes
 ///
@@ -961,8 +961,8 @@ final class OnDiskTrieVerifier
         /// The edge of the node that referred to this one that leads to it.
         int edgeOfParent;
         /// For each edge that has been walked, where the piece that the node at its end has with everything below
-        /// it begins, if these are stored as one piece that ends with that node and has nothing else and no deletion
-        /// branch in it ([#NOT_A_PIECE] if not), and whether a reader would conclude that they are.
+        /// it begins, if these are stored as one piece that ends with that node and has nothing else in it
+        /// ([#NOT_A_PIECE] if not), and whether a reader would conclude that they are.
         long[] childPieces;
         boolean[] childClaims;
         /// The same for the node of this frame, once all its edges are walked.
@@ -1013,11 +1013,19 @@ final class OnDiskTrieVerifier
                 frame.claim = frame.childClaims[0];
                 break;
             case PREFIX:
+            {
+                int child = node.deletionBranch >= 0 ? 1 : 0;
+                frame.piece = edges == child ? node.start : frame.childPieces[child];
+                frame.claim = edges == child || frame.childClaims[child];
                 if (node.deletionBranch >= 0)
-                    break;
-                frame.piece = edges == 0 ? node.start : frame.childPieces[0];
-                frame.claim = edges == 0 || frame.childClaims[0];
+                {
+                    // The distance tells the reader whether the deletion branch is next to the rest.
+                    boolean adjacent = frame.piece == node.deletionBranch;
+                    frame.piece = adjacent ? frame.childPieces[0] : NOT_A_PIECE;
+                    frame.claim &= adjacent && frame.childClaims[0];
+                }
                 break;
+            }
             default:
             {
                 // The children are listed from the closest one, which is the first. In one piece each of them ends
@@ -1126,12 +1134,8 @@ final class OnDiskTrieVerifier
                         Arrays.fill(parent.childPieces, NOT_A_PIECE);
                         parent.childClaims = new boolean[parent.node.targets.length];
                     }
-                    // The deletion branch of a node is not part of what is below it in its trie.
-                    if (node.referencedAs != Ref.DELETION_BRANCH)
-                    {
-                        parent.childPieces[frame.edgeOfParent] = frame.piece;
-                        parent.childClaims[frame.edgeOfParent] = frame.claim;
-                    }
+                    parent.childPieces[frame.edgeOfParent] = frame.piece;
+                    parent.childClaims[frame.edgeOfParent] = frame.claim;
                     parent.branchBytes += frame.branchBytes;
                     if (!topOfLogicalNode)
                     {

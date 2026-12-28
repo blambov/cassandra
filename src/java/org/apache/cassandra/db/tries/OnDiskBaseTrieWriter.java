@@ -195,7 +195,8 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     /// stored in the form that the serializer writes, the branch must be in one piece, or the children of the
     /// position in one span, that the node writer can take, and the readers of the result must have the context
     /// that the branch was written with when they reach it, for which content may be added at the position (see
-    /// [OnDiskTrieWriter.DataSerializer#hasContext]).
+    /// [OnDiskTrieWriter.DataSerializer#hasContext]). If the stored trie has an alternate branch at the position, it is
+    /// taken with what is below the position, and the same holds for it.
     ///
     /// Returns false if the branch is not taken, in which case it has to be walked. If it is taken, the walk must
     /// not be given anything below the position. All content of the position must have been given beforehand.
@@ -205,6 +206,9 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
         if (!hasFormatOf(source))
             return false;
 
+        long alternateBranch = source.contentStyle == OnDiskCursor.ContentStyle.ALTERNATE_BRANCH ? source.alternateBranch() : OnDiskCursor.NO_CHILD;
+        boolean hasAlternateBranch = alternateBranch != OnDiskCursor.NO_CHILD;
+        long alternateBranchStart = 0;
         // A node with a span has its children elsewhere, and is not in one piece with them.
         boolean span = source.storedSpanStart() >= 0;
         long start = -1;
@@ -219,7 +223,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
                 storedTransitions = new byte[256];
             }
             count = source.storedSpanChildren(storedPositions, storedTransitions);
-            if (count <= 0)
+            if (count <= 0 || hasAlternateBranch && alternateBranch <= source.storedSpanStart())
                 return false;
         }
         else
@@ -230,11 +234,19 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             start = source.storedBranchStart(maxLength);
             if (start < 0)
                 return false;
+            if (hasAlternateBranch)
+            {
+                alternateBranchStart = source.storedAlternateBranchStart(alternateBranch, maxLength);
+                if (alternateBranchStart < 0)
+                    return false;
+            }
         }
 
         if (source.contexts != null)
         {
             int context = source.storedBranchContext();
+            if (hasAlternateBranch && !serializer.hasAlternateBranchContext(source.contexts, context))
+                return false;
             if (!serializer.hasContext(source.contexts, context))
             {
                 if (hasContentAtCurrentPosition())
@@ -246,13 +258,21 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             }
         }
 
+        OnDiskNodeWriter.Node<T> node = nodeAtCurrentPosition();
+        long length;
         if (span)
-            serializer.storedTaken(source, -1, keyBytes, keyPos, nodeWriter.attachStoredSpan(nodeAtCurrentPosition(), source, storedPositions, storedTransitions, count));
+            length = nodeWriter.attachStoredSpan(node, source, storedPositions, storedTransitions, count, alternateBranch);
         else
         {
-            nodeWriter.attachStoredBranch(nodeAtCurrentPosition(), source, start);
-            serializer.storedTaken(source, -1, keyBytes, keyPos, source.storedBranchLength(start));
+            nodeWriter.attachStoredBranch(node, source, start);
+            length = source.storedBranchLength(start);
+            if (hasAlternateBranch)
+            {
+                nodeWriter.attachStoredAlternateBranch(node, source, alternateBranchStart, alternateBranch);
+                length += alternateBranch - alternateBranchStart;
+            }
         }
+        serializer.storedTaken(source, -1, keyBytes, keyPos, length);
         return true;
     }
 

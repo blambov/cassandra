@@ -29,6 +29,9 @@ public interface OnDiskContentForm
     ///   bytes, and
     /// - everything that the meaning of a branch depends on other than its bytes and its context must be the same.
     ///
+    /// If the trie has alternate branches, they are copied with the branches that they are in, so this is also about
+    /// their content, which has a serializer and a deserializer of its own.
+    ///
     /// Null, the default, if branches are not to be copied: from the trie, for a deserializer, and into the trie
     /// that is being written, for a serializer. The content of a branch that is copied is not seen by the
     /// serializer.

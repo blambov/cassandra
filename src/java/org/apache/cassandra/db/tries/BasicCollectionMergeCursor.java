@@ -674,14 +674,21 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
         public OnDiskCursor<?> storedBranch()
         {
             // A deletion of another source that covers the position applies to what its branch has. One of the same
-            // source does not, but what it becomes after the branch is only known by walking it.
-            return coveringCount == 0 && (currentPosition & Cursor.MAY_HAVE_DELETION_BIT) == 0 ? super.storedBranch() : null;
+            // source does not, but what it becomes after the branch is only known by walking it, unless the branch
+            // has all of it.
+            return coveringCount == 0
+                   && ((currentPosition & Cursor.MAY_HAVE_DELETION_BIT) == 0 || BasicDeletionAwareCursor.isDeletionBranchRoot(currentPosition))
+                   ? super.storedBranch()
+                   : null;
         }
 
         @Override
         public long skipBranch()
         {
-            leavePosition();
+            // A deletion at the position is part of the branch, see storedBranch, and applies to nothing after it.
+            assert coveringCount == 0;
+            stateCollected = false;
+            state = null;
             return super.skipBranch();
         }
 

@@ -154,7 +154,7 @@ public class StoredBranchMergerTest
 
     private static void assertOnePiece(byte[] stored)
     {
-        assertEquals(0, OnDiskReadNodeType.branchStart(stored, stored[stored.length - 1] & 0xFF, stored.length - 1, 0, Integer.MAX_VALUE));
+        assertEquals(0, OnDiskReadNodeType.branchStart(stored, stored[stored.length - 1] & 0xFF, stored.length - 1, 0, Integer.MAX_VALUE, OnDiskCursor.ContentStyle.UNORDERED));
     }
 
     private static Trie<byte[]> open(byte[] stored)
@@ -536,7 +536,7 @@ public class StoredBranchMergerTest
     }
 
     /// What one branch has is not lost with what is damaged in another one: if a bit of that is wrong, there is an error,
-    /// or a result that has it.
+    /// or a result that has it, or no result.
     @Test
     public void testDamagedBranch() throws IOException
     {
@@ -562,8 +562,9 @@ public class StoredBranchMergerTest
                 try
                 {
                     result = j % 2 == 0 ? mergeStored(merger, PAGE_SIZE, stored, damaged) : mergeStored(merger, PAGE_SIZE, damaged, stored);
-                    assertNotNull(result);
-                    ++results;
+                    // There is none if a node now has something in its ascent-side slot.
+                    if (result != null)
+                        ++results;
                 }
                 catch (UncheckedIOException e)
                 {

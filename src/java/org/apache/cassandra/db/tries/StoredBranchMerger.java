@@ -471,6 +471,9 @@ public abstract class StoredBranchMerger
                 branch.node = afterTransitions(branch.bytes, branch.node, chainLength);
             if (hasContent(branch.node))
             {
+                // An alternate branch is not merged.
+                if ((branch.node & 0xFF) >= OnDiskWriteNodeType.PREFIX_BITS && (branch.node & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0)
+                    return false;
                 Content content = contents[contentCount++];
                 content.branch = i;
                 takeContent(branch, content);
@@ -644,7 +647,7 @@ public abstract class StoredBranchMerger
         }
         else
         {
-            // A piece has no spans, scattered markers, alternate branches and relays in it.
+            // A piece has no spans, scattered markers and relays in it.
             if ((code & ~OnDiskWriteNodeType.PREFIX_HAS_CHILD) != (OnDiskWriteNodeType.PREFIX_BITS | OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT))
                 throw OnDiskCursor.corrupt("node with code " + code + " inside one piece");
             // The length is a vint that is stored reversed.

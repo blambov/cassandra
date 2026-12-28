@@ -227,8 +227,8 @@ after the relay to an only child whose transition is folded into its chain), bef
 relay it is not a node of the trie: readers note the span and go on to the node before it.
 
 The span ends where the last of the children does. Everything in it belongs to the branches of the children, and
-nothing of these branches is outside it. The top bit of the distance is set if any of these branches has an alternate
-branch in it.
+nothing of these branches is outside it. The alternate branch of the node, if it has one, counts as one of the children
+here.
 
 ### Scattered markers (code `11110000`)
 
@@ -237,11 +237,14 @@ branch in it.
 A scattered marker is one byte in the place of a span node. It says that the node which lists the children is not
 the end of _one piece_ that has everything below the node and nothing else. What is below a node is one piece if the
 branch of its closest child ends where the node that lists the children begins, the branch of every other child ends
-where the branch of the child listed before it begins, the same holds for every node in these branches, and none of
-them has an alternate branch: there is then no relay, no span node, no marker and no padding in it. (The alternate
-branch of the node itself is not among what is below it.) A node that has a span node, or a relay in the place of
+where the branch of the child listed before it begins, and the same holds for every node in these branches, whose
+alternate branches, where they have one, are pieces themselves and end where the branch of the last child begins: there
+is then no relay, no span node, no marker and no padding in it. A node that has a span node, or a relay in the place of
 its closest child, is thereby known not to end such a piece, and has no marker. Like a span node, the marker is not
 a node of the trie.
+
+The marker says nothing of the alternate branch of its own node, which can be seen to be directly before the children
+from the distance to it.
 
 All writers keep to this exactly: a node that has none of the three is the end of one piece, and one that has a
 marker or a relay is not. A span node is recorded when the children of a node are placed; what is below such a node
@@ -706,23 +709,22 @@ The cursors say where this can be done: `BasicCursor.storedBranch` gives the cur
 below the current position is a branch of that trie, presented as it is. A cursor over a file gives itself. A merge
 gives what its source gives for a branch that none of its other sources has anything in, and that no deletion of
 another source covers; an intersection for a branch that is wholly inside it; the view of a deletion-aware trie as a
-basic one where the walk is not under the root of a deletion branch. Views that change what they present give
-nothing. The trie writer asks at every position, after the position's own content is dealt with, and takes what it
-is offered if it can:
+basic one where the walk is not inside a deletion branch, which includes the root of one: that whole deletion branch
+is then taken with the rest. Views that change what they present give nothing. The trie writer asks at every position,
+after the position's own content is dealt with, and takes what it is offered if it can:
 
 - A branch that was written as a whole is one piece of the file that ends with the node listing the children of the
-  position. That it is one, with nothing else and no alternate branch in it, is what the absence of a scattered
-  marker, a span node and a relay says (see "Scattered markers" above), so the branch is not read to establish it.
+  position. That it is one, with nothing else in it, is what the absence of a scattered marker, a span node and a
+  relay says (see "Scattered markers" above), so the branch is not read to establish it.
   The piece begins where the child that was written first does, which is the one that the node lists last, and so
   on down from that child: only the nodes on that way are read. The piece is copied and placed like any other
   branch that the writer has completed. A position inside a chain node has no node code of its own in the file; the
   rest of the chain is copied with the code that it would have. Only pieces that are no longer than a page of the
-  result are taken.
-- The children of a node with a span node are copied as their span, whatever its length, and a node listing them
-  where the copy has them is made in place of the one that the source has. Spans of 16 pages or more are placed at
-  the offset in the page that they have in their source, to keep what is in them within pages; shorter ones are
-  placed where the output is, and some of what is in them then crosses pages. A span that has an alternate branch
-  in it is not taken.
+  result are taken. If the position has an alternate branch, that has to be such a piece as well.
+- The children of a node with a span node are copied as their span, whatever its length, with the alternate branch if
+  the node has one, and a node listing them where the copy has them is made in place of the one that the source has.
+  Spans of 16 pages or more are placed at the offset in the page that they have in their source, to keep what is in
+  them within pages; shorter ones are placed where the output is, and some of what is in them then crosses pages.
 
 After a branch is taken the walk continues with `BasicCursor.skipBranch`.
 
@@ -755,12 +757,16 @@ Everything else is walked: the nodes above these, and what is not stored as one 
 What is copied was written by the serializer of another trie. The two must write the same bytes for the same content,
 which they tell by `storedFormat`: the writer takes branches only from cursors whose deserializer gives an object that
 is equal to the one of its serializer. If the content depends on the content above it, a copied branch was written
-against the context that its source had at that point. The serializer is asked whether the trie that is being
-written gives the same one there (`hasContext`), and can provide content that makes it so (`contextContent`), which
-the writer places at the root of what it copies if the position has no content; otherwise the branch is walked. The
-units of a source for which this is not so are given to what merges units, which writes them for the context that the
-result has, or are walked if there is no such thing. Of the sources of a node, the one with the most to take is asked
-first: where the content above has yet to settle what it gives, the first one asked decides.
+against the context that its source had at that point. The serializer is asked whether the trie that is being written
+gives the same one there (`hasContext`), and can provide content that makes it so (`contextContent`), which the writer
+places at the root of what it copies if the position has no content; otherwise the branch is walked. The units of a
+source for which this is not so are given to what merges units, which writes them for the context that the result has,
+or are walked if there is no such thing. Of the sources of a node, the one with the most to take is asked first: where
+the content above has yet to settle what it gives, the first one asked decides.
+
+An alternate branch at the position can depend on another part of the context, for which nothing can be provided, and is
+asked about on its own (`hasAlternateBranchContext`). The ones further down have what they depend on in what is copied
+with them.
 
 The serializer is told of everything that is taken (`storedTaken`), with its path and the cursor that has it. The
 children of a position are told when the walk reaches the position, before any of its other children is walked,

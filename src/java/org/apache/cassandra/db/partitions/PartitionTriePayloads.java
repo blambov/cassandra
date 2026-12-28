@@ -436,11 +436,16 @@ public final class PartitionTriePayloads
             public boolean hasContext(long[] context, int offset)
             {
                 // A payload above that has yet to take what it carries takes it from this, like from a payload. The
-                // timestamp of the partition is not compared: only deletions are read with it, and a branch that
-                // has any is not taken.
+                // timestamp of the partition is not compared: only deletions are read with it.
                 long timestamp = context[offset + CONTEXT_TIMESTAMP];
                 int ttl = (int) context[offset + CONTEXT_TTL];
                 return timestampAbove(size - 1, timestamp) == timestamp && ttlAbove(size - 1, ttl) == ttl;
+            }
+
+            @Override
+            public boolean hasAlternateBranchContext(long[] context, int offset)
+            {
+                return deletions.hasPartitionTimestamp(context[offset + CONTEXT_PARTITION_TIMESTAMP]);
             }
 
             @Override
@@ -596,6 +601,22 @@ public final class PartitionTriePayloads
                     --partition;
             }
 
+            /// Whether the deletions of a deletion branch that belongs to the position of the walk are read with the
+            /// given timestamp of their partition.
+            boolean hasPartitionTimestamp(long timestamp)
+            {
+                started();
+                return partitionTimestamp(timestamp) == timestamp;
+            }
+
+            /// The timestamp that the marker of the partition gives to a deletion that has the timestamp `needed`.
+            private long partitionTimestamp(long needed)
+            {
+                if (partition >= 0)
+                    states[partition] |= USED_BY_DELETIONS;
+                return timestampAbove(partition, needed);
+            }
+
             @Override
             public void serialize(DataOutputPlus out, TrieTombstoneMarker marker) throws IOException
             {
@@ -631,9 +652,7 @@ public final class PartitionTriePayloads
             private void serializeDeletion(TrieTombstoneMarker.Covering deletion, DataOutputPlus out) throws IOException
             {
                 long timestamp = deletion.markedForDeleteAt();
-                long timestampAbove = timestampAbove(partition, timestamp);
-                if (partition >= 0)
-                    states[partition] |= USED_BY_DELETIONS;
+                long timestampAbove = partitionTimestamp(timestamp);
                 long localTime = deletion.localDeletionTime() - impliedLocalDeletionTime(timestamp, 0);
 
                 int flags = deletion.deletionKind().ordinal();

@@ -193,6 +193,14 @@ public abstract class OnDiskNodeWriter<T>
     /// other node.
     abstract void attachStoredBranch(Node<T> node, OnDiskCursor<?> source, long start) throws IOException;
 
+    /// Make the alternate branch of the position of the given cursor of a stored trie the one of `node`, a node on the
+    /// trie writer's path that has none, by copying its stored form, which begins at `start` (see
+    /// [OnDiskCursor#storedAlternateBranchStart]) and ends at `end`, and is no longer than [#maxStoredBranchLength].
+    void attachStoredAlternateBranch(Node<T> node, OnDiskCursor<?> source, long start, long end) throws IOException
+    {
+        throw new UnsupportedOperationException();
+    }
+
     /// Whether this writer takes stored spans (see [#attachStoredSpan]) of tries whose nodes list their children in
     /// the given order.
     boolean takesStoredSpans(OnDiskCursor.ChildOrder childOrder)
@@ -203,9 +211,10 @@ public abstract class OnDiskNodeWriter<T>
     /// Make the children of the position of the given cursor of a stored trie, which has a span
     /// ([OnDiskCursor#storedSpanStart]), the children of `node`, a node on the trie writer's path that has no
     /// children, by copying the span to the output as it is and listing the children where the copy has them.
-    /// `positions` and `transitions` give the `count` children as [OnDiskCursor#storedSpanChildren] lists them. No
-    /// child will be attached to the node. Returns the length of the span.
-    long attachStoredSpan(Node<T> node, OnDiskCursor<?> source, long[] positions, byte[] transitions, int count) throws IOException
+    /// `positions` and `transitions` give the `count` children as [OnDiskCursor#storedSpanChildren] lists them.
+    /// `alternateBranch` is the position of the alternate branch of the position, which becomes the one of the node, or
+    /// [OnDiskCursor#NO_CHILD] if there is none. No child will be attached to the node. Returns the length of the span.
+    long attachStoredSpan(Node<T> node, OnDiskCursor<?> source, long[] positions, byte[] transitions, int count, long alternateBranch) throws IOException
     {
         throw new UnsupportedOperationException();
     }

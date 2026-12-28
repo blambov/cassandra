@@ -790,6 +790,12 @@ public class TrieTableWriter extends SSTableWriter
         }
 
         @Override
+        public boolean hasAlternateBranchContext(long[] context, int offset)
+        {
+            return serializer.hasAlternateBranchContext(context, offset);
+        }
+
+        @Override
         public Object contextContent(long[] context, int offset)
         {
             return serializer.contextContent(context, offset);

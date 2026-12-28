@@ -104,6 +104,9 @@ interface BasicCursor<T> extends Closeable
     /// walking it, and move on with [#skipBranch]. What the cursor presents at the current position itself, e.g. its
     /// content, is not part of the branch. The returned cursor is only to be used to read the branch, and must not
     /// be moved.
+    ///
+    /// At the root of a deletion branch ([BasicDeletionAwareCursor]) this is about that branch too: the stored trie
+    /// has it as the deletion branch of the position, with the deletion that the position itself may have.
     default OnDiskCursor<?> storedBranch()
     {
         return null;
@@ -123,7 +126,8 @@ interface BasicCursor<T> extends Closeable
     /// combined by nothing more than taking the union of their paths, gives the cursors of these tries that have
     /// something below the position: they are placed in `sources` from `offset`, each positioned on the root of
     /// its branch, and their number is returned, which can be 0. Returns -1, the default, if this is not the case,
-    /// or if the array has no room for them. Where [#storedBranch] gives a cursor, this gives that one.
+    /// or if the array has no room for them. Where [#storedBranch] gives a cursor, this gives that one, except where there
+    /// are deletions ([BasicDeletionAwareCursor]): it gives -1 there.
     ///
     /// Like [#storedBranch], this is for consumers that write the trie in the form that it is stored in: where
     /// several sources of a merge have a position, they can make the node of that position from the nodes of the

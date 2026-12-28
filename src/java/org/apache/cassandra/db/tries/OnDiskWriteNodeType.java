@@ -328,15 +328,15 @@ abstract class OnDiskWriteNodeType
     static final int SPAN_BYTES = 6;
     /// The size of a span node.
     static final int SPAN_SIZE = SPAN_BYTES + 1;
-    /// Set in the distance of a span node whose span has an alternate branch in it, i.e. a trie of another kind.
-    static final long SPAN_HAS_ALTERNATE = 1L << (SPAN_BYTES * 8 - 1);
 
     /// The code of the scattered marker, a node of this one byte: a prefix node with neither content nor a child,
     /// which the writers of content do not write. It is written in the place of a span node, i.e. directly after
     /// the node that lists the children of a node, and says that this node is not the end of one piece that has
     /// everything below the node and nothing else: one in which every node is directly preceded by the branches of
-    /// its children, in the order that it lists them, and none has an alternate branch. A node that has a span
-    /// node, or a relay in the place of its closest child, is not the end of such a piece either, and has no marker.
+    /// its children, in the order that it lists them, and these by its alternate branch if it has one. A node that has
+    /// a span node, or a relay in the place of its closest child, is not the end of such a piece either, and has no
+    /// marker. The marker is about the children of its node: where the node's own alternate branch is can be seen from
+    /// the distance to it.
     ///
     /// The node writers keep to this exactly, so that a node is known to end such a piece, without the piece
     /// being read, if it has none of the three: see [OnDiskCursor#storedBranchStart].
@@ -450,19 +450,17 @@ abstract class OnDiskWriteNodeType
     /// Write a span node for a node whose children were all written before it, away from it, where `spanStart` is the
     /// position of the first byte of the span that they are in: everything between that position and the end of the
     /// last of the children is theirs, i.e. belongs to the branch of one of them, and nothing of their branches is
-    /// anywhere else. The span node is written directly after the node that lists the children (or the relay to an
-    /// only child), before the payload, and gives the start of the span as the distance from its own.
+    /// anywhere else. If the node has an alternate branch, that is in the span like one of the children. The span node
+    /// is written directly after the node that lists the children (or the relay to an only child), before the payload,
+    /// and gives the start of the span as the distance from its own.
     ///
     /// This is what lets all that is below a node be copied in one piece and its node be made anew to refer to the
     /// copy, see [OnDiskCursor#storedSpanStart].
-    ///
-    /// `hasAlternate` says whether any of the branches in the span has an alternate branch in it, which is recorded
-    /// with the distance ([#SPAN_HAS_ALTERNATE]).
-    static void writeSpan(DataOutputPlus out, long spanStart, boolean hasAlternate) throws IOException
+    static void writeSpan(DataOutputPlus out, long spanStart) throws IOException
     {
         long delta = out.position() - spanStart;
-        assert delta > 0 && delta < SPAN_HAS_ALTERNATE : "Span start " + spanStart + " for a node at " + out.position();
-        OnDiskBaseTrieWriter.writeReversedSized(out, hasAlternate ? delta | SPAN_HAS_ALTERNATE : delta, SPAN_BYTES);
+        assert delta > 0 && delta < 1L << SPAN_BYTES * 8 : "Span start " + spanStart + " for a node at " + out.position();
+        OnDiskBaseTrieWriter.writeReversedSized(out, delta, SPAN_BYTES);
         out.writeByte(SPAN_BITS);
     }
 

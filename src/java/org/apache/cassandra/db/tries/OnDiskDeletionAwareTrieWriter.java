@@ -380,8 +380,16 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
                     // The live content of the root of a deletion branch comes first: the serializer of the branch
                     // is told that the branch starts when the one of the live trie has been given it.
                     liveContent(c, position);
-                    if (branchDepth < 0 && BasicDeletionAwareCursor.isDeletionBranchRoot(position))
-                        enterBranch(position);
+                    if (branchDepth < 0)
+                    {
+                        if (takesStoredBranches && takeStoredBranch(c))
+                        {
+                            position = moveTo(c.skipBranch(), position);
+                            continue;
+                        }
+                        if (BasicDeletionAwareCursor.isDeletionBranchRoot(position))
+                            enterBranch(position);
+                    }
 
                     D deletion = BasicDeletionAwareCursor.deletion(c, position);
                     if (deletion != null)
@@ -394,13 +402,10 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
 
                     if (branchDepth >= 0)
                         position = stepInBranch(c, position);
-                    else if (!takesStoredBranches)
-                        position = step(c, position);
-                    else if (takeStoredBranch(c))
-                        position = moveTo(c.skipBranch(), position);
                     else
                     {
-                        takeStoredNode(c);
+                        if (takesStoredBranches)
+                            takeStoredNode(c);
                         position = step(c, position);
                     }
                 }
@@ -410,8 +415,9 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
             return rootPosition;
         }
 
-        /// Takes what is below the position of the cursor in its stored form, if the cursor has it as that and it can
-        /// be written as it is (see [BasicCursor#storedBranch] and [OnDiskBaseTrieWriter#takeStoredBranch]).
+        /// Takes what is below the position of the cursor in its stored form, with the deletion branch that is rooted
+        /// at the position if there is one, if the cursor has it as that and it can be written as it is (see
+        /// [BasicCursor#storedBranch] and [OnDiskBaseTrieWriter#takeStoredBranch]).
         private boolean takeStoredBranch(BasicDeletionAwareCursor<T, D> c) throws IOException
         {
             OnDiskCursor<?> stored = c.storedBranch();

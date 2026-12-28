@@ -105,6 +105,15 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
             return false;
         }
 
+        /// As [#hasContext], for the alternate branch of the position, whose content was written with the same context:
+        /// returns whether the readers of the trie that is being written will have one for the alternate branch of the
+        /// position that means the same to its content. Called before [#hasContext] when a stored branch is taken for
+        /// a position together with the position's alternate branch.
+        default boolean hasAlternateBranchContext(long[] context, int offset)
+        {
+            return false;
+        }
+
         /// Content that gives the given context to what is below it and is nothing else, i.e. for which the
         /// deserializer changes the context and returns null. The writer places it at a position that has no content
         /// when the branch that it takes for the position needs it (see [#hasContext]), and gives it to [#reached]

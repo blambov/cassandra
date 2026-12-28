@@ -233,6 +233,33 @@ public class OnDiskStoredBranchTest
             return points;
         }
 
+        /// The number of deletion branches of what was written that the writer said it took as stored.
+        int takenDeletionBranches(OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> written)
+        {
+            byte[] path = new byte[256];
+            int count = 0;
+            try (DeletionAwareCursor<LivePoint, DeletionMarker> cursor = written.cursor(Direction.FORWARD))
+            {
+                for (long position = cursor.encodedPosition(); !Cursor.isExhausted(position); position = cursor.advance())
+                {
+                    int depth = Cursor.depth(position);
+                    if (depth > 0)
+                        path[depth - 1] = (byte) Cursor.incomingTransition(position);
+                    if ((position & Cursor.MAY_HAVE_DELETION_BRANCH_BIT) == 0)
+                        continue;
+                    boolean taken = false;
+                    for (int length = 0; length <= depth && !taken; ++length)
+                    {
+                        ByteBuffer prefix = ByteBuffer.wrap(Arrays.copyOf(path, length));
+                        taken = takenChildren.contains(prefix) || takenBelow.contains(prefix);
+                    }
+                    if (taken)
+                        ++count;
+                }
+            }
+            return count;
+        }
+
         @Override
         public Object storedFormat()
         {
@@ -1145,6 +1172,13 @@ public class OnDiskStoredBranchTest
         }
 
         @Override
+        public boolean hasAlternateBranchContext(long[] context, int offset)
+        {
+            // The deletions are written without a context.
+            return true;
+        }
+
+        @Override
         public LivePoint contextContent(long[] context, int offset)
         {
             return givesContexts ? new ContextPoint((int) context[offset], (int) context[offset + 1]) : null;
@@ -1446,18 +1480,19 @@ public class OnDiskStoredBranchTest
         assertTrue("Children merged: " + merged, mergesStored ? merged > 1000 : merged == 0);
     }
 
-    /// Tries with deletions: a branch that has a deletion branch in it is not taken in one piece, and what is below
-    /// the root of a deletion branch is walked together with the deletions.
+    /// Tries with deletions: the deletion branches are taken with the branches that they are in, and with what is below
+    /// the position that they belong to.
     @Test
     public void testDeletions() throws TrieSpaceExhaustedException
     {
         assumeNothingIsMerged();
         long stored = 0;
+        long branches = 0;
         for (int i = 0; i < ITERATIONS; ++i)
         {
             Random rand = new Random(4000 + i);
             InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand, 1 + rand.nextInt(1500), 4, 2 + rand.nextInt(40), true);
-            addDeletionBranches(trie, rand, rand.nextInt(4));
+            addDeletionBranches(trie, rand, rand.nextInt(8));
 
             for (int page : PAGE_SIZES)
             {
@@ -1470,9 +1505,11 @@ public class OnDiskStoredBranchTest
                 assertTriesEqual(copy(source, withSpans, page, new Live(null, page)), copy);
                 assertTriesEqual(copy, copy(copy, withSpans, page, new Live(FORMAT, page)));
                 stored += live.pieces + live.spans;
+                branches += live.takenDeletionBranches(copy);
             }
         }
-        assertTrue("Taken as stored: " + stored, stored > 1000);
+        assertTrue("Taken as stored: " + stored, stored > 500);
+        assertTrue("Deletion branches taken: " + branches, branches > 200);
     }
 
     /// A merge of tries with deletions: nothing is offered at a position that has a deletion, or that a deletion of
@@ -1517,7 +1554,9 @@ public class OnDiskStoredBranchTest
                     if (deletion != null || open != null)
                     {
                         assertEquals("At " + Cursor.toString(position), -1, cursor.storedSources(found, 0));
-                        assertNull("At " + Cursor.toString(position), cursor.storedBranch());
+                        // The deletion at the root of a deletion branch is a part of what is stored for the position.
+                        if (open != null || !BasicDeletionAwareCursor.isDeletionBranchRoot(position))
+                            assertNull("At " + Cursor.toString(position), cursor.storedBranch());
                         ++covered;
                     }
                     else if (cursor.storedSources(found, 0) > 0)
@@ -1551,9 +1590,8 @@ public class OnDiskStoredBranchTest
 
     /// What the node writers record about the nodes is what reading the trie finds: at every position of tries
     /// written in every way, with and without deletion branches, walked or copied from others, a cursor that goes
-    /// by the scattered markers, the span nodes and the relays finds a piece exactly where the whole of the branch
-    /// is one, a node has a marker only if its branch is not, and a span is said to have an alternate branch in
-    /// it exactly if it has.
+    /// by the scattered markers, the span nodes, the relays and the distances to the alternate branches finds a piece
+    /// exactly where the whole of the branch is one, and a node has a marker only if its branch is not.
     @Test
     public void testMarkers() throws TrieSpaceExhaustedException
     {
@@ -1565,8 +1603,7 @@ public class OnDiskStoredBranchTest
             InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = rand.nextBoolean()
                                                                         ? randomTrie(rand)
                                                                         : randomTrie(rand, 1 + rand.nextInt(1500), 4, 2 + rand.nextInt(40), true);
-            boolean deletions = rand.nextBoolean();
-            if (deletions)
+            if (rand.nextBoolean())
                 addDeletionBranches(trie, rand, 1 + rand.nextInt(4));
 
             for (OnDiskNodeWriter.Type type : OnDiskNodeWriter.Type.values())
@@ -1577,11 +1614,11 @@ public class OnDiskStoredBranchTest
                     // From the full cursor, in reverse, with each deletion branch walked before its node's children.
                     OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> written = write(trie, type, pageOrNone, FORMAT);
                     assertTriesEqual(trie, written);
-                    checkMarkers(written, type == OnDiskNodeWriter.Type.IMMEDIATE && !deletions, counts);
+                    checkMarkers(written, type == OnDiskNodeWriter.Type.IMMEDIATE, counts);
 
                     // From the basic cursor, forward, with the deletions among the live content.
                     OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> walked = copy(trie, type, pageOrNone, new Live(FORMAT, 0));
-                    checkMarkers(walked, type == OnDiskNodeWriter.Type.IMMEDIATE && !deletions, counts);
+                    checkMarkers(walked, type == OnDiskNodeWriter.Type.IMMEDIATE, counts);
 
                     // With what the source has as stored taken as it is, once and again.
                     if (type != OnDiskNodeWriter.Type.IMMEDIATE)
@@ -1597,12 +1634,12 @@ public class OnDiskStoredBranchTest
         assertTrue("Pieces found: " + counts[0], counts[0] > 10000);
         assertTrue("Nodes with a scattered marker: " + counts[1], counts[1] > 1000);
         assertTrue("Spans: " + counts[2], counts[2] > 1000);
-        assertTrue("Spans with an alternate branch: " + counts[3], counts[3] > 100);
+        assertTrue("Pieces and spans with an alternate branch: " + counts[3], counts[3] > 1000);
         assertTrue("Nodes whose children are next to each other: " + counts[4], counts[4] > 10000);
     }
 
     /// Checks every position of the trie, see [#testMarkers], and adds to the counts of the pieces, the scattered
-    /// markers, the spans and the spans with an alternate branch that it has.
+    /// markers, the spans and the pieces and spans with an alternate branch that it has.
     private static void checkMarkers(OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> trie, boolean noneScattered, long[] counts)
     {
         long[] listed = new long[256];
@@ -1621,9 +1658,8 @@ public class OnDiskStoredBranchTest
                 if (stored.spanStart >= 0)
                 {
                     assertEquals(at, -1, start);
-                    assertEquals(at, hasAlternate(cursor), stored.spanHasAlternate);
                     ++counts[2];
-                    if (stored.spanHasAlternate)
+                    if (hasAlternate(cursor))
                         ++counts[3];
                 }
                 else if (stored.scattered)
@@ -1637,7 +1673,11 @@ public class OnDiskStoredBranchTest
                 {
                     assertEquals(at, found, start);
                     if (start >= 0)
+                    {
                         ++counts[0];
+                        if (hasAlternate(cursor))
+                            ++counts[3];
+                    }
                     // A node that lists several children and has neither of the two, and no relay in the place of
                     // its closest child, ends one piece: that its children are next to each other is relied on
                     // without looking. (What says so of a chain is found where the chain leads.)
@@ -1663,7 +1703,7 @@ public class OnDiskStoredBranchTest
         }
     }
 
-    /// Whether the node at the position of the cursor, or anything below it, has a deletion branch.
+    /// Whether anything below the position of the cursor has a deletion branch, or the position itself.
     private static boolean hasAlternate(DeletionAwareCursor<LivePoint, DeletionMarker> cursor)
     {
         try (DeletionAwareCursor<LivePoint, DeletionMarker> tail = cursor.tailCursor(Direction.FORWARD))

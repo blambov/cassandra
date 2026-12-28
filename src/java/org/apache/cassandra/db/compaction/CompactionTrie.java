@@ -95,8 +95,9 @@ import org.apache.cassandra.utils.Throwables;
 /// number their columns as the result does ([#canCopyBranches]). What is copied can be a part of a partition, e.g. a
 /// run of rows that the other sources have nothing among, or any number of whole partitions; the latter only if the
 /// writer has no use for their keys, and if no writer switch can fall among them. A writer of trie sstables needs
-/// their keys for its filter, unless this can be made of the filters of the sources. Partitions that have deletions of
-/// more than single cells are always walked.
+/// their keys for its filter, unless this can be made of the filters of the sources. The deletions in a partition
+/// that is copied go with it; one that is not copied whole is walked if any source has deletions of more than single
+/// cells in it.
 ///
 /// Where several of these sources have something, e.g. new versions of the same rows, the writer merges the bytes that
 /// they have stored, which takes choosing between the serialized versions of a row's liveness or of a cell and copying

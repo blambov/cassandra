@@ -185,8 +185,14 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
 
         void sstable()
         {
+            sstable(0, 1);
+        }
+
+        /// An sstable that only has partitions whose key gives the given remainder.
+        void sstable(int remainder, int divisor)
+        {
             TableMetadata metadata = cfs().metadata();
-            for (int pk = 0; pk < partitions; ++pk)
+            for (int pk = remainder; pk < partitions; pk += divisor)
                 if (chance(density))
                     new Mutation(partition(metadata, pk)).applyUnsafe();
             flush();
@@ -299,6 +305,26 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
             Result copying = (Result) results[0];
             long[] copied = (long[]) results[1];
             assertThat(copied[2]).as("rows merged, seed %d", seed).isGreaterThan(1000);
+        }
+    }
+
+    /// Partitions that have deletions which cannot be purged yet are copied whole where only one sstable has them.
+    @Test
+    public void testPartitionsWithDeletionsAreCopied() throws Throwable
+    {
+        for (int kind = 0; kind < 4; ++kind)
+        {
+            createTable();
+            Content content = new Content(500 + kind);
+            content.deletedPartitions = kind == 0 ? 1 : 0;
+            content.deletedRanges = kind == 1 ? 1 : 0;
+            content.deletedRows = kind == 2 ? 1 : 0;
+            content.deletedCollections = kind == 3 ? 1 : 0;
+            for (int i = 0; i < 3; ++i)
+                content.sstable(i, 3);
+
+            long[] copied = (long[]) compactCopying()[1];
+            assertThat(copied[0]).as("times whole partitions were copied, kind %d", kind).isGreaterThan(400);
         }
     }
 

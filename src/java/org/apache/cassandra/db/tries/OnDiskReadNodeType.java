@@ -609,8 +609,6 @@ enum OnDiskReadNodeType
                 // A span node, which can follow a payload: note the span and go on to the node that it precedes.
                 long spanNodeStart = state.postCodePos - OnDiskWriteNodeType.SPAN_BYTES;
                 long delta = spanNodeStart > 0 ? state.readSizedInt(state.postCodePos, OnDiskWriteNodeType.SPAN_BYTES) : 0;
-                state.spanHasAlternate = (delta & OnDiskWriteNodeType.SPAN_HAS_ALTERNATE) != 0;
-                delta &= ~OnDiskWriteNodeType.SPAN_HAS_ALTERNATE;
                 if (delta <= 0 || delta > spanNodeStart)
                     throw OnDiskCursor.corrupt("span node before position " + (state.postCodePos + 1) + " with distance " + delta);
                 state.spanStart = spanNodeStart - delta;
@@ -971,23 +969,23 @@ enum OnDiskReadNodeType
 
     /// The index in `bytes` where the stored form of the branch rooted at the given node begins, if all of the branch
     /// is stored in one piece that ends with the node: i.e. if every node of the branch is directly preceded by its
-    /// children, each child ending where the ones that follow it in the node's list begin. Such a piece refers to
-    /// nothing outside itself, as all pointers are distances to children, and is thus the same branch wherever its
-    /// bytes are placed.
+    /// children, each child ending where the ones that follow it in the node's list begin, and these by the node's
+    /// alternate branch if it has one, in the same form. Such a piece refers to nothing outside itself, as all pointers
+    /// are distances to children, and is thus the same branch wherever its bytes are placed.
     ///
     /// The node is given by its code and by the index that the code is (or, for a position inside a chain node,
     /// would be) at; the bytes of the node are the ones before that index.
     ///
     /// Returns [#NOT_ONE_PIECE] if the branch is not stored like this, which is the case if a node writer placed some
-    /// of it elsewhere (see [OnDiskNodeWriterPageAware]); also if it is more than `depthLeft` branching nodes deep,
-    /// and if any of its nodes has something in its ascent-side slot, i.e. an alternate branch, which is a trie of
-    /// another kind that this does not follow. Returns [#BEFORE_LIMIT] if what is before the index `limit`, which is
-    /// not read, would be needed to tell.
+    /// of it elsewhere (see [OnDiskNodeWriterPageAware]); also if it is more than `depthLeft` branching nodes deep.
+    /// Returns [#BEFORE_LIMIT] if what is before the index `limit`, which is not read, would be needed to tell.
+    ///
+    /// `contentStyle` is the one of the trie, which says what the nodes have in their ascent-side slots.
     ///
     /// This reads the nodes as the methods of the types above do, without a cursor and from an array, and visits all
     /// nodes of the branch. It establishes what the node writers say of a branch by leaving out the markers (see
     /// [#pieceStart], which is what finds the branches that are taken), and is what that is checked against.
-    static int branchStart(byte[] bytes, int nodeCode, int postCode, int limit, int depthLeft)
+    static int branchStart(byte[] bytes, int nodeCode, int postCode, int limit, int depthLeft, OnDiskCursor.ContentStyle contentStyle)
     {
         while (true)
         {
@@ -1009,18 +1007,36 @@ enum OnDiskReadNodeType
                     // Content, directly preceded by the node that lists the children if there are any. One without
                     // content is a span node, whose children are elsewhere, or a scattered marker, which this does
                     // not go by: it finds out what the marker claims.
-                    if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0 || nodeCode == OnDiskWriteNodeType.SPAN_BITS)
+                    if (nodeCode == OnDiskWriteNodeType.SPAN_BITS)
                         return NOT_ONE_PIECE;
                     next = postCode;
                     if (nodeCode == OnDiskWriteNodeType.SCATTERED_BITS)
                         break;
+                    boolean hasChild = (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_CHILD) != 0;
                     if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) != 0)
                     {
                         next = skipContent(bytes, next, limit);
                         if (next < 0)
                             return next;
                     }
-                    if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_CHILD) == 0)
+                    if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0)
+                    {
+                        int slotStart = skipContent(bytes, next, limit);
+                        if (slotStart < 0)
+                            return slotStart;
+                        if (contentStyle == OnDiskCursor.ContentStyle.ALTERNATE_BRANCH)
+                        {
+                            // The alternate branch must end where the children begin.
+                            int childrenStart = hasChild ? branchStartAt(bytes, slotStart, limit, depthLeft, contentStyle) : slotStart;
+                            if (childrenStart < 0 || childrenStart != slotStart - sizedInt(bytes, next - 1, next - 1 - slotStart))
+                                return childrenStart == BEFORE_LIMIT ? BEFORE_LIMIT : NOT_ONE_PIECE;
+                            return branchStartAt(bytes, childrenStart, limit, depthLeft, OnDiskCursor.ContentStyle.RANGE);
+                        }
+                        if (contentStyle != OnDiskCursor.ContentStyle.RANGE)
+                            return NOT_ONE_PIECE;
+                        next = slotStart;
+                    }
+                    if (!hasChild)
                         return next;
                     break;
                 }
@@ -1028,7 +1044,7 @@ enum OnDiskReadNodeType
                     // What a relay leads to is stored elsewhere.
                     return NOT_ONE_PIECE;
                 default:
-                    return branchStartOfChildren(bytes, nodeCode, postCode, limit, depthLeft);
+                    return branchStartOfChildren(bytes, nodeCode, postCode, limit, depthLeft, contentStyle);
             }
 
             // On to the node that ends at `next`, which has at least its code.
@@ -1042,15 +1058,16 @@ enum OnDiskReadNodeType
     /// The index in `bytes` where the stored form of the branch rooted at the given node begins, going by what the
     /// node writers guarantee: a node that has neither a scattered marker ([OnDiskWriteNodeType#SCATTERED_BITS]) nor
     /// a span node, and no relay in the place of its closest child, is directly preceded by everything that is
-    /// below it, as one piece with nothing else in it and no alternate branch. The piece begins where the branch of
-    /// the child that was written first does, which is the last one that the node lists, so only the nodes on the
-    /// way to that are read.
+    /// below it, as one piece with nothing else in it. The piece begins where the branch of the child that was written
+    /// first does, which is the last one that the node lists, so only the nodes on the way to that are read. If the
+    /// node has an alternate branch, that is a part of the piece if it ends where the children begin, and the piece
+    /// then begins where the alternate branch does.
     ///
     /// The node is given as for [#branchStart], and must be one that a cursor has found to have no marker or span
     /// node of its own (a cursor moves on from them when it loads the node); the ones of the nodes below it are
     /// found here. Returns [#NOT_ONE_PIECE] if the branch is not stored in one such piece, and [#BEFORE_LIMIT] if
     /// what is before the index `limit`, which is not read, would be needed to tell.
-    static int pieceStart(java.nio.ByteBuffer bytes, int nodeCode, int postCode, int limit)
+    static int pieceStart(java.nio.ByteBuffer bytes, int nodeCode, int postCode, int limit, OnDiskCursor.ContentStyle contentStyle)
     {
         while (true)
         {
@@ -1071,11 +1088,44 @@ enum OnDiskReadNodeType
                 {
                     // Content, directly preceded by the node that lists the children if there are any. A span node
                     // and a scattered marker have neither kind of content.
-                    if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) == 0
-                        || (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0)
+                    next = postCode;
+                    if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) != 0)
+                    {
+                        next = skipContent(bytes, next, limit);
+                        if (next < 0)
+                            return next;
+                    }
+                    else if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) == 0)
                         return NOT_ONE_PIECE;
-                    next = skipContent(bytes, postCode, limit);
-                    if (next < 0 || (nodeCode & OnDiskWriteNodeType.PREFIX_HAS_CHILD) == 0)
+                    if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0)
+                    {
+                        int slotStart = skipContent(bytes, next, limit);
+                        if (slotStart < 0)
+                            return slotStart;
+                        if (contentStyle == OnDiskCursor.ContentStyle.ALTERNATE_BRANCH)
+                        {
+                            // The slot has the distance to the alternate branch, followed by the number of its bytes.
+                            long branchEnd = slotStart - sizedInt(bytes, next - 1, next - 1 - slotStart);
+                            int childrenStart = slotStart;
+                            if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_CHILD) != 0)
+                            {
+                                if (slotStart <= limit)
+                                    return BEFORE_LIMIT;
+                                childrenStart = pieceStart(bytes, bytes.get(slotStart - 1) & 0xFF, slotStart - 1, limit, contentStyle);
+                                if (childrenStart < 0)
+                                    return childrenStart;
+                            }
+                            if (childrenStart != branchEnd)
+                                return NOT_ONE_PIECE;
+                            next = childrenStart;
+                            contentStyle = OnDiskCursor.ContentStyle.RANGE;
+                            break;
+                        }
+                        if (contentStyle != OnDiskCursor.ContentStyle.RANGE)
+                            return NOT_ONE_PIECE;
+                        next = slotStart;
+                    }
+                    if ((nodeCode & OnDiskWriteNodeType.PREFIX_HAS_CHILD) == 0)
                         return next;
                     break;
                 }
@@ -1198,7 +1248,7 @@ enum OnDiskReadNodeType
     }
 
     /// [#branchStart] for a sparse, dense or bitmap node.
-    private static int branchStartOfChildren(byte[] bytes, int nodeCode, int postCode, int limit, int depthLeft)
+    private static int branchStartOfChildren(byte[] bytes, int nodeCode, int postCode, int limit, int depthLeft, OnDiskCursor.ContentStyle contentStyle)
     {
         if (depthLeft <= 0)
             return NOT_ONE_PIECE;
@@ -1227,7 +1277,7 @@ enum OnDiskReadNodeType
                 for (int i = 0; i < length && start >= 0; ++i)
                 {
                     long delta = i == 0 ? 0 : sizedInt(bytes, pointersEnd - (i - 1) * bytesPerPointer, bytesPerPointer);
-                    start = base - delta == start ? branchStartAt(bytes, start, limit, depthLeft) : NOT_ONE_PIECE;
+                    start = base - delta == start ? branchStartAt(bytes, start, limit, depthLeft, contentStyle) : NOT_ONE_PIECE;
                 }
                 return start;
             }
@@ -1245,7 +1295,7 @@ enum OnDiskReadNodeType
                     long delta = sizedInt(bytes, postCode - i * bytesPerPointer, bytesPerPointer);
                     if (delta == notPresent)
                         continue;
-                    start = base - delta == start ? branchStartAt(bytes, start, limit, depthLeft) : NOT_ONE_PIECE;
+                    start = base - delta == start ? branchStartAt(bytes, start, limit, depthLeft, contentStyle) : NOT_ONE_PIECE;
                 }
                 return start;
             }
@@ -1262,7 +1312,7 @@ enum OnDiskReadNodeType
                 for (int i = 0; i < length && start >= 0; ++i)
                 {
                     long delta = i == 0 ? 0 : sizedInt(bytes, pointersEnd - (i - 1) * bytesPerPointer, bytesPerPointer);
-                    start = base - delta == start ? branchStartAt(bytes, start, limit, depthLeft) : NOT_ONE_PIECE;
+                    start = base - delta == start ? branchStartAt(bytes, start, limit, depthLeft, contentStyle) : NOT_ONE_PIECE;
                 }
                 return start;
             }
@@ -1270,12 +1320,12 @@ enum OnDiskReadNodeType
     }
 
     /// [#branchStart] for the node that ends at the given index.
-    private static int branchStartAt(byte[] bytes, int nodeEnd, int limit, int depthLeft)
+    private static int branchStartAt(byte[] bytes, int nodeEnd, int limit, int depthLeft, OnDiskCursor.ContentStyle contentStyle)
     {
         // A node is at least its code.
         if (nodeEnd <= limit)
             return BEFORE_LIMIT;
-        return branchStart(bytes, bytes[nodeEnd - 1] & 0xFF, nodeEnd - 1, limit, depthLeft - 1);
+        return branchStart(bytes, bytes[nodeEnd - 1] & 0xFF, nodeEnd - 1, limit, depthLeft - 1, contentStyle);
     }
 
     /// The index where the content item that ends at `end` with its length begins, [#BEFORE_LIMIT] if that is
