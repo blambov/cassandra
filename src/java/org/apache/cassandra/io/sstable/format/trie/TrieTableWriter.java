@@ -532,9 +532,10 @@ public class TrieTableWriter extends SSTableWriter
         try
         {
             PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers();
+            ContentCollector contents = new ContentCollector(serializers.live(), stop, null);
             OnDiskDeletionAwareTrieWriter.write(flushSet.trie(),
-                                                new ContentCollector(serializers.live(), stop, null),
-                                                new DeletionCollector(serializers.deletions()),
+                                                contents,
+                                                new DeletionCollector(serializers.deletions(), contents),
                                                 dataWriter,
                                                 NODE_WRITER);
         }
@@ -799,6 +800,12 @@ public class TrieTableWriter extends SSTableWriter
         }
 
         @Override
+        public boolean alternateBranchesAtFixedPoints()
+        {
+            return serializer.alternateBranchesAtFixedPoints();
+        }
+
+        @Override
         public boolean needsMerger(Object storedFormat)
         {
             return serializer.needsMerger(storedFormat);
@@ -808,6 +815,12 @@ public class TrieTableWriter extends SSTableWriter
         public void contextBelow(long[] contexts, int preferred, int offset)
         {
             serializer.contextBelow(contexts, preferred, offset);
+        }
+
+        @Override
+        public void contextInAlternateBranch(long[] contexts, int preferred, int offset)
+        {
+            serializer.contextInAlternateBranch(contexts, preferred, offset);
         }
 
         @Override
@@ -828,11 +841,11 @@ public class TrieTableWriter extends SSTableWriter
 
         private void collectStored(boolean isChild, byte[] path, int pathLength, long length)
         {
-            stored.taken(length, partitionsReached > 0, isInsideRow);
             if (partitionsReached > 0)
-                partitionSize += length;
+                collectStoredInPartition(length);
             else
             {
+                stored.taken(length, false, false);
                 // Whole partitions, whose keys are not seen. The filter has them from the ones of the sources.
                 if (first == null)
                     firstKeyUnknown = true;
@@ -841,6 +854,12 @@ public class TrieTableWriter extends SSTableWriter
                     lastKeyBehindTaken = true;
                 filterWriter.storedTaken(path, isChild ? pathLength - 1 : pathLength);
             }
+        }
+
+        private void collectStoredInPartition(long length)
+        {
+            stored.taken(length, true, isInsideRow);
+            partitionSize += length;
         }
 
         @Override
@@ -912,10 +931,20 @@ public class TrieTableWriter extends SSTableWriter
     private final class DeletionCollector implements OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker>
     {
         private final OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> serializer;
+        /// Collects the live content of the same trie.
+        private final ContentCollector contents;
 
-        DeletionCollector(OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> serializer)
+        DeletionCollector(OnDiskTrieWriter.DataSerializer<TrieTombstoneMarker> serializer, ContentCollector contents)
         {
             this.serializer = serializer;
+            this.contents = contents;
+        }
+
+        @Override
+        public void storedMerged(byte[] path, int pathLength, long length)
+        {
+            contents.collectStoredInPartition(length);
+            serializer.storedMerged(path, pathLength, length);
         }
 
         @Override
@@ -1001,9 +1030,10 @@ public class TrieTableWriter extends SSTableWriter
                                                                                               metadata().isCounter(),
                                                                                               partitions.storedPurger(),
                                                                                               stored);
+            ContentCollector contents = new ContentCollector(serializers.live(), () -> false, stored);
             OnDiskDeletionAwareTrieWriter.write(partitions.nextSection(sectionEnd),
-                                                new ContentCollector(serializers.live(), () -> false, stored),
-                                                new DeletionCollector(serializers.deletions()),
+                                                contents,
+                                                new DeletionCollector(serializers.deletions(), contents),
                                                 dataWriter,
                                                 NODE_WRITER,
                                                 PartitionTrieSections::shouldPreserveLiveWithoutChildren,

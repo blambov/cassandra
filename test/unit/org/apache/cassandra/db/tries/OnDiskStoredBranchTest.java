@@ -26,9 +26,12 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 
+import com.google.common.primitives.Bytes;
 import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -37,6 +40,7 @@ import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.compress.BufferType;
+import org.apache.cassandra.io.util.ByteBufferRebufferer;
 import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -151,6 +155,187 @@ public class OnDiskStoredBranchTest
         }
     }
 
+    /// Merges live points as [LiveMerger] does, and the deletions of several tries as [DeletionMarker] does.
+    private static class WithDeletions extends StoredDeletionAwareBranchMerger
+    {
+        /// The time of the deletion that applies in each of the tries, -1 for none.
+        private int[] deletions = new int[0];
+        /// Whether something of the trie can be merged. Otherwise it can only have a deletion.
+        private boolean[] isStored = new boolean[0];
+        /// The length of everything that was made, and the number of times that this was done inside a deletion branch.
+        long length;
+        int inside;
+        private boolean isInside;
+        /// The number of merges that were tried in vain.
+        int failed;
+
+        WithDeletions()
+        {
+            super(0);
+        }
+
+        @Override
+        protected void setSource(int source, Object storedFormat)
+        {
+            assertTrue(storedFormat == null || storedFormat.equals(FORMAT));
+            if (isStored.length <= source)
+                isStored = Arrays.copyOf(isStored, source + 1);
+            isStored[source] = storedFormat != null;
+            setExamined(source, false);
+            setTimestamps(source, Long.MIN_VALUE, Long.MAX_VALUE);
+        }
+
+        @Override
+        protected int mergeContents(Content[] contents, int count, boolean isAll, long[] contexts, int resultContext, int contextsBelow, byte[] target, int targetStart)
+        {
+            for (int i = 0; i < count; ++i)
+                assertTrue(isStored[contents[i].source]);
+            return new LiveMerger().mergeContents(contents, count, isAll, contexts, resultContext, contextsBelow, target, targetStart);
+        }
+
+        @Override
+        protected int applyDeletions(byte[] content, int start, int length, long[] contexts, int context)
+        {
+            return ByteBuffer.wrap(content).getInt(start) < strongest(-1) ? NO_CONTENT : length;
+        }
+
+        @Override
+        protected boolean isKeptWithoutChildren(byte[] content, int start)
+        {
+            return true;
+        }
+
+        @Override
+        protected boolean mergesDeletions()
+        {
+            return true;
+        }
+
+        @Override
+        protected void startDeletions(int sources)
+        {
+            deletions = new int[sources];
+            Arrays.fill(deletions, -1);
+            isInside = false;
+        }
+
+        @Override
+        protected void setDeletion(int source, Object deletion)
+        {
+            deletions[source] = timestamp((DeletionMarker) deletion);
+        }
+
+        @Override
+        protected void deletionsSet()
+        {
+            isInside = true;
+        }
+
+        private static int left(Content marker)
+        {
+            return ByteBuffer.wrap(marker.bytes).getInt(marker.start);
+        }
+
+        private static int right(Content marker)
+        {
+            return ByteBuffer.wrap(marker.bytes).getInt(marker.start + Integer.BYTES);
+        }
+
+        @Override
+        protected boolean isSameDeletionAfter(Content marker, long[] contexts)
+        {
+            return right(marker) == deletions[marker.source];
+        }
+
+        @Override
+        protected int mergeMarkers(Content[] markers, int count, long[] contexts, int resultContext, byte[] target)
+        {
+            int right = strongest(-1);
+            for (int i = 0; i < count; ++i)
+            {
+                assertTrue(isStored[markers[i].source]);
+                assertEquals(deletions[markers[i].source], right(markers[i]));
+                passMarker(markers[i], contexts);
+            }
+            int left = strongest(-1);
+            if (left == right)
+                return NO_CONTENT;
+            Content last = markers[count - 1];
+            System.arraycopy(last.bytes, last.start, target, 0, last.end - last.start);
+            ByteBuffer.wrap(target).putInt(left).putInt(right);
+            return last.end - last.start;
+        }
+
+        @Override
+        protected boolean passMarker(Content marker, long[] contexts)
+        {
+            deletions[marker.source] = left(marker);
+            return true;
+        }
+
+        private int strongest(int except)
+        {
+            int strongest = -1;
+            for (int i = 0; i < deletions.length; ++i)
+                if (i != except)
+                    strongest = Math.max(strongest, deletions[i]);
+            return strongest;
+        }
+
+        @Override
+        protected long deletedUpTo()
+        {
+            return deletedUpToByOthers(-1);
+        }
+
+        @Override
+        protected long deletedUpToByOthers(int source)
+        {
+            int strongest = strongest(source);
+            return strongest < 0 ? NOT_DELETED : strongest - 1;
+        }
+
+        @Override
+        protected boolean isSameDeletionContext(long[] contexts, int start1, int start2)
+        {
+            return true;
+        }
+
+        @Override
+        protected boolean isMarkerKeptWithoutChildren(byte[] marker, int start)
+        {
+            return true;
+        }
+
+        @Override
+        protected void ended(boolean successful, int lengthNotCopied)
+        {
+            if (successful)
+            {
+                length += lengthNotCopied + copiedLength();
+                inside += isInside ? 1 : 0;
+            }
+            else
+                ++failed;
+            isInside = false;
+        }
+    }
+
+    /// The serialized form of deletions, which counts what is merged of them inside deletion branches.
+    private static class Markers extends OnDiskDeletionAwareTrieTest.MarkerSerDe
+    {
+        int merged;
+        long mergedBytes;
+
+        @Override
+        public void storedMerged(byte[] path, int pathLength, long length)
+        {
+            assertTrue(length > 0);
+            ++merged;
+            mergedBytes += length;
+        }
+    }
+
     /// Merges live points as [LiveMerger] does, and leaves out the ones before a given time, which only some of the tries
     /// have. It does not merge deletions.
     private static class LeavingOut extends StoredDeletionAwareBranchMerger
@@ -212,6 +397,24 @@ public class OnDiskStoredBranchTest
         }
 
         @Override
+        protected void setDeletion(int source, Object deletion)
+        {
+            throw new AssertionError();
+        }
+
+        @Override
+        protected void deletionsSet()
+        {
+            throw new AssertionError();
+        }
+
+        @Override
+        protected boolean isSameDeletionAfter(Content marker, long[] contexts)
+        {
+            throw new AssertionError();
+        }
+
+        @Override
         protected int mergeMarkers(Content[] markers, int count, long[] contexts, int resultContext, byte[] target)
         {
             throw new AssertionError();
@@ -257,13 +460,15 @@ public class OnDiskStoredBranchTest
         int pieces;
         int spans;
         int units;
-        /// The number of children that were merged from what several tries have stored.
+        /// The number of children that were merged from what several tries have stored, and how long they are.
         int merged;
+        long mergedBytes;
         long storedBytes;
         /// What merges them, null if nothing does.
         private final StoredBranchMerger merger;
         /// The forms of which the branches can only be given to the merger.
         private Set<Object> onlyMerged = Set.of();
+        private boolean alternateBranchesAtFixedPoints;
         /// The longest of what is taken as one piece.
         private final int maxPiece;
         /// The paths of the points that were serialized, and the paths that the writer said it took something as
@@ -294,6 +499,12 @@ public class OnDiskStoredBranchTest
         public boolean needsMerger(Object storedFormat)
         {
             return onlyMerged.contains(storedFormat);
+        }
+
+        @Override
+        public boolean alternateBranchesAtFixedPoints()
+        {
+            return alternateBranchesAtFixedPoints;
         }
 
         /// The number of times that something was taken.
@@ -401,6 +612,7 @@ public class OnDiskStoredBranchTest
         {
             assertTrue(length > 0 && length <= maxPiece);
             storedBytes += length;
+            mergedBytes += length;
             takenChildren.add(ByteBuffer.wrap(Arrays.copyOf(path, pathLength)));
             ++merged;
         }
@@ -499,9 +711,18 @@ public class OnDiskStoredBranchTest
                                                                         int pageSize,
                                                                         Live live)
     {
+        return copy(trie, type, pageSize, live, OnDiskDeletionAwareTrieTest.MARKER);
+    }
+
+    private static OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> copy(BasicDeletionAwareTrie<LivePoint, DeletionMarker> trie,
+                                                                        OnDiskNodeWriter.Type type,
+                                                                        int pageSize,
+                                                                        Live live,
+                                                                        OnDiskDeletionAwareTrieTest.MarkerSerDe markers)
+    {
         try (DataOutputBuffer out = output(pageSize))
         {
-            long root = OnDiskDeletionAwareTrieWriter.write(trie, live, OnDiskDeletionAwareTrieTest.MARKER, out, type);
+            long root = OnDiskDeletionAwareTrieWriter.write(trie, live, markers, out, type);
             return open(out.asNewBuffer(), root, live.storedFormat(), type.childOrder(Direction.FORWARD));
         }
         catch (IOException e)
@@ -592,6 +813,24 @@ public class OnDiskStoredBranchTest
         }
         assertTrue(bytes + " bytes, " + bytesInPages + " in pages", bytes < bytesInPages * 19 / 20);
         assertTrue("Spans copied: " + spans, spans > 100);
+    }
+
+    /// The first node of a file can have nothing but its code, if its content takes no bytes.
+    @Test
+    public void testUnitOfOneByteAtStart()
+    {
+        // a leaf at 'a', and a chain node with that
+        ByteBuffer file = ByteBuffer.wrap(new byte[]{ 0, 'a', 0x40 });
+        try (OnDiskCursor<String> cursor = new OnDiskCursor<>((in, length) -> "content of " + length + " bytes", new ByteBufferRebufferer(file), VERSION,
+                                                              Direction.FORWARD, OnDiskCursor.ContentStyle.ORDERED, OnDiskCursor.ChildOrder.FIRST_CLOSEST, 3))
+        {
+            assertEquals(0, cursor.storedUnitStart(3));
+            assertEquals(0, cursor.storedUnitStart(1, 1));
+            cursor.advance();
+            assertEquals("content of 0 bytes", cursor.content());
+            assertEquals(0, cursor.storedUnitStart(1));
+            assertEquals(1, cursor.storedUnitEnd());
+        }
     }
 
     /// What is taken of a stored trie does not depend on the buffers that it is read through: a piece that is in
@@ -1274,6 +1513,48 @@ public class OnDiskStoredBranchTest
         assertTrue(numbers, nothingLeft > 0);
     }
 
+    /// Once the deletions that several tries have in a part of a deletion branch were found not to fit a page together, no
+    /// more merges of such parts are tried, whether they have live content too or not.
+    @Test
+    public void testDeletionsThatDoNotFit() throws TrieSpaceExhaustedException
+    {
+        Assume.assumeTrue(mergesStored);
+        for (boolean withLive : new boolean[]{ true, false })
+        {
+            List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources = new ArrayList<>();
+            for (int s = 0; s < 2; ++s)
+            {
+                InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = InMemoryDeletionAwareTrie.shortLived(VERSION);
+                var mutator = trie.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+                for (int part = 0; part < 20; ++part)
+                {
+                    for (int i = 0; i < 70; ++i)
+                    {
+                        ByteComparable position = ByteComparable.preencoded(VERSION, new byte[]{ (byte) part, (byte) (2 * i + s) });
+                        mutator.apply(DeletionAwareTrie.deletionBranch(ByteComparable.preencoded(VERSION, new byte[]{ 1 }),
+                                                                       VERSION,
+                                                                       RangeTrie.branch(position, VERSION, new DeletionMarker(position, 1, 1))));
+                    }
+                    if (withLive)
+                    {
+                        ByteComparable key = ByteComparable.preencoded(VERSION, new byte[]{ 1, (byte) part, (byte) (200 + s) });
+                        mutator.apply(DeletionAwareTrie.singleton(key, VERSION, new LivePoint(key, 1)));
+                    }
+                }
+                sources.add(write(trie, withSpans, 4096, FORMAT));
+            }
+            BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(sources,
+                                                                                                     LivePoint::combineCollection,
+                                                                                                     DeletionMarker::combineCollection,
+                                                                                                     DeletionMarker::applyTo);
+            WithDeletions merger = new WithDeletions();
+            Live live = new Live(FORMAT, 4096, merger);
+            live.alternateBranchesAtFixedPoints = true;
+            assertTriesEqual(copy(merged, withSpans, 4096, new Live(null, 4096)), copy(merged, withSpans, 4096, live, new Markers()));
+            assertEquals(1, merger.failed);
+        }
+    }
+
     /// A part of a trie takes the branches that are inside it.
     @Test
     public void testSubtrie()
@@ -1755,26 +2036,79 @@ public class OnDiskStoredBranchTest
         assertTrue("Deletion branches taken: " + branches, branches > 200);
     }
 
+    /// What a walk presents: everything that it has at a position, after the path of that and whether it is the return path.
+    private static List<String> walk(BasicDeletionAwareCursor<LivePoint, DeletionMarker> cursor, List<Integer> depths)
+    {
+        List<String> contents = new ArrayList<>();
+        StringBuilder path = new StringBuilder();
+        for (long position = cursor.encodedPosition(); !Cursor.isExhausted(position); position = cursor.advance())
+        {
+            moveTo(path, position);
+            LivePoint content = BasicCursor.content(cursor, position);
+            DeletionMarker deletion = BasicDeletionAwareCursor.deletion(cursor, position);
+            contents.add(path + (Cursor.isOnReturnPath(position) ? " after: " : ": ") + content + ", " + deletion);
+            depths.add(Cursor.depth(position));
+        }
+        return contents;
+    }
+
+    /// What the walk that `contents` and `depths` have the positions of presents below the one with the given index, with the
+    /// paths from that, leaving out positions that have nothing. What is on the return path of the position belongs to the
+    /// deletion branch that begins there, if one does.
+    private static List<String> below(List<String> contents, List<Integer> depths, int index, boolean withDeletionAtRoot)
+    {
+        int depth = depths.get(index);
+        List<String> below = new ArrayList<>();
+        if (withDeletionAtRoot)
+            below.add(contents.get(index).substring(contents.get(index).indexOf(", ")));
+        for (int i = index + 1; i < contents.size(); ++i)
+        {
+            boolean isAfter = withDeletionAtRoot && depths.get(i) == depth && contents.get(i).startsWith(contents.get(index).substring(0, 2 * depth) + " after");
+            if (depths.get(i) <= depth && !isAfter)
+                break;
+            if (!contents.get(i).endsWith(": null, null"))
+                below.add(contents.get(i).substring(2 * depth));
+        }
+        return below;
+    }
+
     /// A merge of tries with deletions: nothing is offered at a position that has a deletion, or that a deletion of
-    /// any source covers, where what the other sources have is not what the merge has; and what the writer makes
-    /// of the merge by taking what it can is what it makes by walking it.
+    /// another source covers, where what the other sources have is not what the merge has; what is offered is all that the
+    /// merge has; and what the writer makes of the merge by taking what it can is what it makes by walking it. If the
+    /// deletion branches of all tries begin at the same positions, it also takes branches inside them.
     @Test
     public void testMergeWithDeletions() throws TrieSpaceExhaustedException
     {
         long stored = 0;
         long covered = 0;
         long offered = 0;
-        for (int i = 0; i < ITERATIONS; ++i)
+        long offeredInside = 0;
+        long walkedInside = 0;
+        long takenInside = 0;
+        long mergedInside = 0;
+        long mergedDeletions = 0;
+        for (int i = 0; i < 2 * ITERATIONS; ++i)
         {
             Random rand = new Random(6000 + i);
             int count = 2 + rand.nextInt(3);
             int page = PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)];
+            boolean atFixedPoints = i % 2 == 1;
             List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources = new ArrayList<>();
             for (int s = 0; s < count; ++s)
             {
                 InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand, 1 + rand.nextInt(1500), 4, 2 + rand.nextInt(40), true);
-                addDeletionBranches(trie, rand, rand.nextInt(4));
-                sources.add(write(trie, withSpans, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)], FORMAT));
+                if (atFixedPoints)
+                {
+                    addDeletedRanges(trie, rand, rand.nextInt(6));
+                    addDeletedPositions(trie, rand, rand.nextInt(100));
+                }
+                else
+                    addDeletionBranches(trie, rand, rand.nextInt(4));
+                // One of the tries can be in memory, or stored in another form.
+                if (s == 0 && i % 6 == 3)
+                    sources.add(trie);
+                else
+                    sources.add(write(trie, withSpans, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)], s == 0 && i % 6 == 5 ? "other" : FORMAT));
             }
             BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(sources,
                                                                                                      LivePoint::combineCollection,
@@ -1783,27 +2117,64 @@ public class OnDiskStoredBranchTest
             Live live = merging(page);
             OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> taking = copy(merged, withSpans, page, live);
             live.assertAccountsFor(taking);
-            assertTriesEqual(copy(merged, withSpans, page, new Live(null, page)), taking);
+            OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> expected = copy(merged, withSpans, page, new Live(null, page));
+            assertTriesEqual(expected, taking);
             stored += live.pieces + live.spans + live.units + live.merged;
+            if (atFixedPoints)
+            {
+                WithDeletions merger = new WithDeletions();
+                Live inside = new Live(FORMAT, page, mergesStored ? merger : null);
+                inside.alternateBranchesAtFixedPoints = true;
+                Markers markers = new Markers();
+                taking = copy(merged, withSpans, page, inside, markers);
+                inside.assertAccountsFor(taking);
+                assertTriesEqual(expected, taking);
+                assertEquals(merger.length, inside.mergedBytes + markers.mergedBytes);
+                mergedInside += merger.inside;
+                mergedDeletions += markers.merged;
+                walkedInside += live.serialized;
+                takenInside += live.serialized - inside.serialized;
+            }
+
+            List<String> contents;
+            List<Integer> depths = new ArrayList<>();
+            try (BasicDeletionAwareCursor<LivePoint, DeletionMarker> cursor = merged.basicCursor())
+            {
+                contents = walk(cursor, depths);
+            }
 
             OnDiskCursor<?>[] found = new OnDiskCursor<?>[count];
             try (BasicDeletionAwareCursor<LivePoint, DeletionMarker> cursor = merged.basicCursor())
             {
                 // the deletion that covers what follows the position of the walk
                 DeletionMarker open = null;
-                for (long position = cursor.encodedPosition(); !Cursor.isExhausted(position); position = cursor.advance())
+                int index = 0;
+                for (long position = cursor.encodedPosition(); !Cursor.isExhausted(position); position = cursor.advance(), ++index)
                 {
                     DeletionMarker deletion = BasicDeletionAwareCursor.deletion(cursor, position);
                     if (deletion != null || open != null)
                     {
                         assertEquals("At " + Cursor.toString(position), -1, cursor.storedSources(found, 0));
-                        // The deletion at the root of a deletion branch is a part of what is stored for the position.
-                        if (open != null || !BasicDeletionAwareCursor.isDeletionBranchRoot(position))
-                            assertNull("At " + Cursor.toString(position), cursor.storedBranch());
                         ++covered;
                     }
                     else if (cursor.storedSources(found, 0) > 0)
                         ++offered;
+
+                    OnDiskCursor<?> branch = cursor.storedBranch();
+                    if (branch != null)
+                    {
+                        // The deletion at the root of a deletion branch is a part of what is stored for the position.
+                        boolean isRoot = BasicDeletionAwareCursor.isDeletionBranchRoot(position);
+                        assertTrue("At " + Cursor.toString(position), deletion == null || isRoot);
+                        List<Integer> storedDepths = new ArrayList<>();
+                        @SuppressWarnings("unchecked")
+                        DeletionAwareCursor<LivePoint, DeletionMarker> tail = ((DeletionAwareCursor<LivePoint, DeletionMarker>) branch).tailCursor(Direction.FORWARD);
+                        try (BasicDeletionAwareCursor<LivePoint, DeletionMarker> basic = new DeletionAwareCursor.AsBasic<>(tail))
+                        {
+                            assertEquals("At " + Cursor.toString(position), below(contents, depths, index, isRoot), below(walk(basic, storedDepths), storedDepths, 0, isRoot));
+                        }
+                        offeredInside += open != null ? 1 : 0;
+                    }
                     if (deletion != null)
                         open = deletion.succedingState(Direction.FORWARD);
                 }
@@ -1812,6 +2183,358 @@ public class OnDiskStoredBranchTest
         assertTrue("Taken as stored: " + stored, stored > 1000);
         assertTrue("Positions with deletions and under them: " + covered, covered > 1000);
         assertTrue("Positions at which stored tries were given: " + offered, offered > 1000);
+        assertTrue("Positions under a deletion with a stored branch: " + offeredInside, offeredInside > 100);
+        assertTrue("Taken inside deletion branches: " + takenInside + " of " + walkedInside, takenInside > walkedInside / 10);
+        assertTrue("Merged inside deletion branches: " + mergedInside + ", with deletions: " + mergedDeletions,
+                   mergesStored ? mergedInside > 1000 && mergedDeletions > 100 : mergedInside == 0 && mergedDeletions == 0);
+    }
+
+    /// What one of the tries of [#testStoredUnits] has in the given set (everything, if this is null), as a walk presents
+    /// it: the paths of its live points and of its deletions, as hexadecimal digits, the latter with whether the deletion is
+    /// on the return path of its position.
+    private class Reference
+    {
+        final Object format = new String("form");
+        final DeletionAwareTrie<LivePoint, DeletionMarker> trie;
+        final boolean isPart;
+        final TreeMap<String, String> live = new TreeMap<>();
+        final List<String> deletionPaths = new ArrayList<>();
+        final List<Boolean> deletionsAfter = new ArrayList<>();
+        final List<DeletionMarker> deletions = new ArrayList<>();
+
+        Reference(DeletionAwareTrie<LivePoint, DeletionMarker> trie, int page, TrieSet set)
+        {
+            DeletionAwareTrie<LivePoint, DeletionMarker> written = write(trie, withSpans, page, format);
+            this.trie = set != null ? written.intersect(set) : written;
+            this.isPart = set != null;
+            StringBuilder path = new StringBuilder();
+            try (BasicDeletionAwareCursor<LivePoint, DeletionMarker> cursor = this.trie.basicCursor())
+            {
+                for (long position = cursor.encodedPosition(); !Cursor.isExhausted(position); position = cursor.advance())
+                {
+                    moveTo(path, position);
+                    LivePoint content = BasicCursor.content(cursor, position);
+                    if (content != null)
+                        live.put(path.toString(), content.toString());
+                    DeletionMarker deletion = BasicDeletionAwareCursor.deletion(cursor, position);
+                    if (deletion != null)
+                    {
+                        deletionPaths.add(path.toString());
+                        deletionsAfter.add(Cursor.isOnReturnPath(position));
+                        deletions.add(deletion);
+                    }
+                }
+            }
+        }
+
+        /// The deletion that applies before the position with the given path, or after its return path.
+        DeletionMarker covering(String path, boolean after)
+        {
+            DeletionMarker covering = null;
+            for (int i = 0; i < deletions.size(); ++i)
+            {
+                String other = deletionPaths.get(i);
+                boolean isBefore = path.startsWith(other) && !path.equals(other) ? !deletionsAfter.get(i)
+                                                                                : other.startsWith(path) ? after : other.compareTo(path) < 0;
+                if (isBefore)
+                    covering = deletions.get(i).succedingState(Direction.FORWARD);
+            }
+            return covering;
+        }
+
+        /// What the trie has at and below the position with the given path, in the order of a walk.
+        List<String> liveAt(String path)
+        {
+            List<String> found = new ArrayList<>();
+            for (Map.Entry<String, String> entry : live.tailMap(path).entrySet())
+                if (entry.getKey().startsWith(path))
+                    found.add(entry.getKey().substring(path.length()) + ": " + entry.getValue());
+            return found;
+        }
+
+        /// Whether a deletion on the return path of the position is all that the deletion branch has at and below it.
+        boolean hasDeletionOnlyAfter(String path)
+        {
+            List<String> found = deletionsAt(path);
+            return found.size() == 1 && found.get(0).startsWith(" after");
+        }
+
+        List<String> deletionsAt(String path)
+        {
+            List<String> found = new ArrayList<>();
+            for (int i = 0; i < deletions.size(); ++i)
+                if (deletionPaths.get(i).startsWith(path))
+                    found.add(deletionPaths.get(i).substring(path.length()) + (deletionsAfter.get(i) ? " after: " : ": ") + deletions.get(i));
+            return found;
+        }
+    }
+
+    /// Makes the path of the previous position of a walk, as hexadecimal digits, the one of the given position.
+    private static void moveTo(StringBuilder path, long position)
+    {
+        int depth = Cursor.depth(position);
+        path.setLength(Math.max(2 * depth - 2, 0));
+        if (depth > 0)
+            path.append(String.format("%02x", Cursor.incomingTransition(position)));
+    }
+
+    /// What a unit has that is copied from the position of the given cursor, null if it is not stored as one.
+    private static <T> List<String> unitAt(OnDiskCursor<?> cursor, OnDiskCursor.DataDeserializer<T> deserializer, OnDiskCursor.ContentStyle style)
+    {
+        long start = cursor.storedUnitStart(1 << 20);
+        if (start < 0)
+            return null;
+        int length = (int) (cursor.storedUnitEnd() - start);
+        byte[] bytes = new byte[length + 7];
+        cursor.copyStoredUnit(start, bytes, 7);
+        List<String> found = new ArrayList<>();
+        StringBuilder path = new StringBuilder();
+        ByteBuffer unit = ByteBuffer.wrap(Arrays.copyOfRange(bytes, 7, bytes.length));
+        try (OnDiskCursor<T> read = new OnDiskCursor<>(deserializer, new ByteBufferRebufferer(unit), VERSION, Direction.FORWARD, style,
+                                                       OnDiskCursor.ChildOrder.FIRST_CLOSEST, length))
+        {
+            for (long position = read.encodedPosition(); !Cursor.isExhausted(position); position = read.advance())
+            {
+                moveTo(path, position);
+                T content = BasicCursor.content(read, position);
+                if (content != null)
+                    found.add(path + (Cursor.isOnReturnPath(position) ? " after: " : ": ") + content);
+            }
+        }
+        return found;
+    }
+
+    /// Inside deletion branches, a merge gives what each of the tries has at a position: the stored form of its part of the
+    /// live trie and of the deletion branch, and the deletion that applies there. If the same deletions apply after the
+    /// position, it can be skipped with this. Nothing is given if one of the tries has a deletion that is only on the return
+    /// path of the position, or if only a part of what is stored for the position belongs to the source.
+    @Test
+    public void testStoredUnits() throws TrieSpaceExhaustedException
+    {
+        assumeNothingIsMerged();
+        long[] counts = new long[8];
+        for (int i = 0; i < ITERATIONS; ++i)
+        {
+            // The first numbers of generators with seeds that are close to each other are not random.
+            Random rand = new Random(i * 6364136223846793005L);
+            int count = 1 + rand.nextInt(4);
+            List<Reference> references = new ArrayList<>();
+            List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources = new ArrayList<>();
+            for (int s = 0; s < count; ++s)
+            {
+                InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand, 1 + rand.nextInt(300), 4, 2 + rand.nextInt(10), true);
+                addDeletedRanges(trie, rand, rand.nextInt(6));
+                addDeletedPositions(trie, rand, rand.nextInt(rand.nextInt(3) == 0 ? 30 : 1));
+                TrieSet set = null;
+                if (rand.nextInt(5) < 2)
+                {
+                    byte[][] bounds = randomBounds(rand);
+                    int first = rand.nextInt(4);
+                    set = TrieSet.range(VERSION,
+                                        ByteComparable.preencoded(VERSION, Bytes.concat(new byte[]{ (byte) rand.nextInt(first + 1) }, bounds[0])), true,
+                                        ByteComparable.preencoded(VERSION, Bytes.concat(new byte[]{ (byte) first }, bounds[1])), true);
+                }
+                Reference reference = new Reference(trie, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)], set);
+                references.add(reference);
+                sources.add(reference.trie);
+            }
+            BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(sources,
+                                                                                                     LivePoint::combineCollection,
+                                                                                                     DeletionMarker::combineCollection,
+                                                                                                     DeletionMarker::applyTo);
+            List<Integer> depths = new ArrayList<>();
+            List<String> contents;
+            try (BasicDeletionAwareCursor<LivePoint, DeletionMarker> cursor = merged.basicCursor())
+            {
+                contents = walk(cursor, depths);
+            }
+
+            StoredUnits units = new StoredUnits();
+            StringBuilder currentPath = new StringBuilder();
+            boolean skips = rand.nextInt(4) > 0;
+            boolean insideDeletionBranch = false;
+            try (BasicDeletionAwareCursor<LivePoint, DeletionMarker> cursor = merged.basicCursor())
+            {
+                int index = 0;
+                long position = cursor.encodedPosition();
+                while (!Cursor.isExhausted(position))
+                {
+                    moveTo(currentPath, position);
+                    String path = currentPath.toString();
+                    String at = "Seed " + i + " at " + path;
+                    if (path.length() <= 2)
+                    {
+                        insideDeletionBranch = BasicDeletionAwareCursor.isDeletionBranchRoot(position);
+                        if (insideDeletionBranch)
+                            assertFalse(at, cursor.storedUnits(units));
+                    }
+                    else if (insideDeletionBranch && !Cursor.isOnReturnPath(position))
+                    {
+                        units.clear();
+                        boolean areGiven = cursor.storedUnits(units);
+                        boolean isTold = references.stream().noneMatch(reference -> reference.hasDeletionOnlyAfter(path));
+                        if (references.stream().noneMatch(reference -> reference.isPart))
+                            assertEquals(at, isTold, areGiven);
+                        else
+                            assertTrue(at, isTold || !areGiven);
+                        counts[6] += areGiven ? 0 : 1;
+                        boolean isNeutral = areGiven && checkUnits(at, path, position, units, references, counts);
+                        if (isNeutral && skips && rand.nextInt(4) == 0)
+                        {
+                            // What was asked for at the position is not what the next one has.
+                            if (rand.nextBoolean())
+                            {
+                                BasicCursor.content(cursor, position);
+                                BasicDeletionAwareCursor.deletion(cursor, position);
+                            }
+                            int next = index + 1;
+                            while (next < depths.size()
+                                   && (depths.get(next) > depths.get(index)
+                                       || depths.get(next).equals(depths.get(index)) && contents.get(next).startsWith(path + " after")))
+                                ++next;
+                            position = cursor.skipPosition(rand.nextBoolean());
+                            assertEquals(at, next < depths.size(), !Cursor.isExhausted(position));
+                            index = next;
+                            ++counts[4];
+                            continue;
+                        }
+                    }
+
+                    assertEquals(at, (int) depths.get(index), Cursor.depth(position));
+                    String presented = BasicCursor.content(cursor, position) + ", " + BasicDeletionAwareCursor.deletion(cursor, position);
+                    // Where a deletion was made depends on which markers the walk has seen, and is of no interest.
+                    String madeAt = "\"[0-9a-f]*\"";
+                    assertEquals(at,
+                                 contents.get(index).replaceAll(madeAt, ""),
+                                 path + (Cursor.isOnReturnPath(position) ? " after: " : ": ") + presented.replaceAll(madeAt, ""));
+                    position = cursor.advance();
+                    ++index;
+                }
+                assertEquals(contents.size(), index);
+            }
+        }
+        assertTrue("Live units, units of deletion branches, tries with only a deletion, positions with several, skipped, not in one piece, not given, unknown deletions: " + Arrays.toString(counts),
+                   Arrays.stream(counts).allMatch(count -> count > 50));
+    }
+
+    private static int timestamp(DeletionMarker covering)
+    {
+        return covering != null ? covering.rightSide : -1;
+    }
+
+    /// Checks what a merge has given for a position. Returns whether the same deletions apply after the position as before.
+    private static boolean checkUnits(String at, String path, long position, StoredUnits units, List<Reference> references, long[] counts)
+    {
+        boolean isNeutral = true;
+        int expected = 0;
+        for (Reference reference : references)
+        {
+            List<String> live = reference.liveAt(path);
+            List<String> deletions = reference.deletionsAt(path);
+            DeletionMarker covering = reference.covering(path, false);
+            isNeutral &= timestamp(covering) == timestamp(reference.covering(path, true));
+            StoredUnits.Source source = null;
+            for (int s = 0; s < units.count(); ++s)
+            {
+                assertEquals(at, s < units.liveCount(), units.get(s).live != null);
+                if (units.get(s).storedFormat == reference.format)
+                {
+                    assertNull(at, source);
+                    source = units.get(s);
+                }
+            }
+            if (live.isEmpty() && deletions.isEmpty() && covering == null)
+            {
+                assertNull(at, source);
+                continue;
+            }
+
+            ++expected;
+            if (reference.isPart && source == null)
+            {
+                // Nothing is known of a deletion branch of which only a part belongs to the source.
+                assertTrue(at, live.isEmpty() && deletions.isEmpty());
+                boolean found = false;
+                for (int s = units.liveCount(); s < units.count(); ++s)
+                    found |= units.get(s).storedFormat == null && timestamp((DeletionMarker) units.get(s).covering) == timestamp(covering);
+                assertTrue(at, found);
+                ++counts[7];
+                continue;
+            }
+            assertEquals(at, timestamp(covering), timestamp((DeletionMarker) source.covering));
+            assertEquals(at, live.isEmpty(), source.live == null);
+            assertEquals(at, deletions.isEmpty(), source.deletions == null);
+            if (source.live != null)
+            {
+                assertEquals(at, 0, Cursor.compare(position, source.live.encodedPosition()));
+                List<String> unit = unitAt(source.live, new Live(null, 0), OnDiskCursor.ContentStyle.ALTERNATE_BRANCH);
+                if (unit != null)
+                    assertEquals(at, live, unit);
+                ++counts[unit != null ? 0 : 5];
+            }
+            if (source.deletions != null)
+            {
+                assertEquals(at, path.length() / 2 - 1, Cursor.depth(source.deletions.encodedPosition()));
+                assertEquals(at, Cursor.incomingTransition(position), Cursor.incomingTransition(source.deletions.encodedPosition()));
+                List<String> unit = unitAt(source.deletions, OnDiskDeletionAwareTrieTest.MARKER, OnDiskCursor.ContentStyle.RANGE);
+                if (unit != null)
+                    assertEquals(at, deletions, unit);
+                ++counts[unit != null ? 1 : 5];
+            }
+            if (live.isEmpty() && deletions.isEmpty())
+                ++counts[2];
+        }
+        assertEquals(at, expected, units.count());
+        counts[3] += expected > 1 ? 1 : 0;
+        return isNeutral;
+    }
+
+    /// Adds deletions of ranges inside the branches of some of the first bytes that paths can have.
+    private static void addDeletedRanges(InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie, Random rand, int count) throws TrieSpaceExhaustedException
+    {
+        var mutator = trie.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+        for (int d = count; d > 0; --d)
+        {
+            byte[][] bounds = randomBounds(rand);
+            ByteComparable left = ByteComparable.preencoded(VERSION, bounds[0]);
+            ByteComparable right = ByteComparable.preencoded(VERSION, bounds[1]);
+            // Without a bound that is not a part of the range there is always something on the descent path of its position.
+            boolean isOnePosition = Arrays.equals(bounds[0], bounds[1]);
+            boolean leftInclusive = isOnePosition || rand.nextInt(4) > 0;
+            boolean rightInclusive = isOnePosition || rand.nextInt(4) > 0;
+            int timestamp = 1 + rand.nextInt(1000);
+            mutator.apply(DeletionAwareTrie.deletionBranch(ByteComparable.preencoded(VERSION, new byte[]{ (byte) rand.nextInt(4) }),
+                                                           VERSION,
+                                                           RangeTrie.range(left, leftInclusive, right, rightInclusive, VERSION, new DeletionMarker(left, timestamp, timestamp))));
+        }
+    }
+
+    /// Adds deletions of what is at and below single positions to the same deletion branches.
+    private static void addDeletedPositions(InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie, Random rand, int count) throws TrieSpaceExhaustedException
+    {
+        var mutator = trie.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+        for (int d = count; d > 0; --d)
+        {
+            byte[] bytes = new byte[2 + rand.nextInt(2)];
+            for (int b = 0; b < bytes.length; ++b)
+                bytes[b] = (byte) rand.nextInt(10);
+            ByteComparable position = ByteComparable.preencoded(VERSION, bytes);
+            int timestamp = 1 + rand.nextInt(1000);
+            mutator.apply(DeletionAwareTrie.deletionBranch(ByteComparable.preencoded(VERSION, new byte[]{ (byte) rand.nextInt(4) }),
+                                                           VERSION,
+                                                           RangeTrie.branch(position, VERSION, new DeletionMarker(position, timestamp, timestamp))));
+        }
+    }
+
+    /// Two paths of the same length in their order.
+    private static byte[][] randomBounds(Random rand)
+    {
+        byte[][] bounds = new byte[2][1 + rand.nextInt(3)];
+        for (byte[] bound : bounds)
+            for (int b = 0; b < bound.length; ++b)
+                bound[b] = (byte) rand.nextInt(10);
+        Arrays.sort(bounds, Arrays::compareUnsigned);
+        return bounds;
     }
 
     private static void addDeletionBranches(InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie, Random rand, int count) throws TrieSpaceExhaustedException

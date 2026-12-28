@@ -606,6 +606,13 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
             }
 
             @Override
+            public long skipPosition(boolean anyWritten)
+            {
+                boundaryFetched = false;
+                return position = cursor.skipPosition(anyWritten);
+            }
+
+            @Override
             public void close()
             {
                 cursor.close();
@@ -675,20 +682,17 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
         @Override
         public OnDiskCursor<?> storedBranch()
         {
-            // A deletion of another source that covers the position applies to what its branch has. One of the same
-            // source does not, but what it becomes after the branch is only known by walking it, unless the branch
-            // has all of it.
-            return coveringCount == 0
-                   && ((currentPosition & Cursor.MAY_HAVE_DELETION_BIT) == 0 || BasicDeletionAwareCursor.isDeletionBranchRoot(currentPosition))
-                   ? super.storedBranch()
-                   : null;
+            // A deletion of another source that covers the position applies to what its branch has. One of the same source
+            // does not, and is not changed by the branch: a source only has one to give where the deletions in it, and one at
+            // the position itself, are the whole deletion branch of the position.
+            return coveringCount == 0 || coveringCount == 1 && head.covering != null ? super.storedBranch() : null;
         }
 
         @Override
         public long skipBranch()
         {
-            // A deletion at the position is part of the branch, see storedBranch, and applies to nothing after it.
-            assert coveringCount == 0;
+            // A deletion at the position is part of the branch, see storedBranch, and applies to nothing after it. The one
+            // that covers the position also covers what follows.
             stateCollected = false;
             state = null;
             return super.skipBranch();
@@ -700,6 +704,65 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
             // As for a branch that one source has: nothing of another source may cover what is below the position,
             // and a deletion at the position makes what follows it something that only a walk can tell.
             return coveringCount == 0 && (currentPosition & Cursor.MAY_HAVE_DELETION_BIT) == 0 ? super.storedSources(sources, offset) : -1;
+        }
+
+        /// Where [#storedUnits] collects what the sources have, null once one of them has nothing that could be added.
+        private StoredUnits collectedUnits;
+        private final SourceOp<T, Source<T, D>> collectUnits = new SourceOp<>()
+        {
+            @Override
+            public void apply(Source<T, D> source)
+            {
+                if (collectedUnits == null)
+                    return;
+                boolean isAtPosition = isAtCurrentPosition(source);
+                if (!isAtPosition && source.covering == null && !hasOnlyReturnPath(source))
+                    return;
+                // A deletion that a source only has on the return path of the position is not in anything that it could add.
+                if (!isAtPosition && hasOnlyReturnPath(source)
+                    || !source.cursor.storedUnits(collectedUnits, isAtPosition, source.covering))
+                    collectedUnits = null;
+            }
+
+            private boolean hasOnlyReturnPath(Source<T, D> source)
+            {
+                return Cursor.compare(source.position, Cursor.returnPathOf(currentPosition)) == 0;
+            }
+
+            @Override
+            public boolean shouldContinueWithChild(BasicCollectionMergeCursor<T, Source<T, D>> self, Source<T, D> child, Source<T, D> head)
+            {
+                return Cursor.compare(child.position, Cursor.returnPathOf(head.position)) <= 0;
+            }
+        };
+
+        @Override
+        public boolean storedUnits(StoredUnits units)
+        {
+            collectedUnits = units;
+            if (coveringCount == 0)
+                applyToSelectedSources(collectUnits);
+            else
+                applyToAllSources(collectUnits);
+            boolean collected = collectedUnits != null;
+            collectedUnits = null;
+            return collected;
+        }
+
+        /// Whether the consumer has written anything for the position that is skipped, for the sources that are told so.
+        private boolean skippedWritten;
+        private final AdvancingHeapOp<T, Source<T, D>> skipPosition = source -> source.skipPosition(skippedWritten);
+
+        @Override
+        public long skipPosition(boolean anyWritten)
+        {
+            // The deletions that cover the position also cover what follows.
+            stateCollected = false;
+            state = null;
+            contentCollected = false;
+            skippedWritten = anyWritten;
+            advanceSelectedAndRestoreHeap(skipPosition);
+            return maybeSwapHead(head.skipPosition(anyWritten));
         }
 
         /// The boundaries at the position that the walk is leaving determine the deletions that cover what follows.

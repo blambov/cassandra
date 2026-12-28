@@ -623,6 +623,12 @@ public final class PartitionTriePayloads
             }
 
             @Override
+            public boolean alternateBranchesAtFixedPoints()
+            {
+                return true;    // the roots of the partitions
+            }
+
+            @Override
             public boolean needsMerger(Object storedFormat)
             {
                 return ((StoredFormat) storedFormat).mustBeExamined(purger);
@@ -635,6 +641,15 @@ public final class PartitionTriePayloads
                 contexts[offset + CONTEXT_TIMESTAMP] = timestampAbove(size - 1, contexts[preferred + CONTEXT_TIMESTAMP]);
                 contexts[offset + CONTEXT_TTL] = ttlAbove(size - 1, (int) contexts[preferred + CONTEXT_TTL]);
                 for (int i = 0; purger != null && i < size; ++i)
+                    states[i] |= GIVEN_TO_MERGER;
+            }
+
+            @Override
+            public void contextInAlternateBranch(long[] contexts, int preferred, int offset)
+            {
+                contextBelow(contexts, preferred, offset);
+                contexts[offset + CONTEXT_PARTITION_TIMESTAMP] = deletions.partitionTimestamp(contexts[preferred + CONTEXT_PARTITION_TIMESTAMP]);
+                for (int i = 0; i < size; ++i)
                     states[i] |= GIVEN_TO_MERGER;
             }
 
@@ -783,15 +798,26 @@ public final class PartitionTriePayloads
             boolean hasPartitionTimestamp(long timestamp)
             {
                 started();
+                partitionTimestampUsed();
                 return partitionTimestamp(timestamp) == timestamp;
             }
 
             /// The timestamp that the marker of the partition gives to a deletion that has the timestamp `needed`.
             private long partitionTimestamp(long needed)
             {
+                return timestampAbove(partition, needed);
+            }
+
+            private void partitionTimestampUsed()
+            {
                 if (partition >= 0)
                     states[partition] |= USED_BY_DELETIONS;
-                return timestampAbove(partition, needed);
+            }
+
+            @Override
+            public void storedMerged(byte[] path, int pathLength, long length)
+            {
+                partitionTimestampUsed();
             }
 
             @Override
@@ -830,6 +856,7 @@ public final class PartitionTriePayloads
             {
                 long timestamp = deletion.markedForDeleteAt();
                 long timestampAbove = partitionTimestamp(timestamp);
+                partitionTimestampUsed();
                 long localTime = deletion.localDeletionTime() - impliedLocalDeletionTime(timestamp, 0);
 
                 int flags = deletion.deletionKind().ordinal();

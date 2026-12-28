@@ -219,6 +219,12 @@ implements Cursor<T>
         }
 
         @Override
+        public OnDiskCursor<?> storedUnit()
+        {
+            return state == State.SET_AHEAD ? source.storedUnit() : null;
+        }
+
+        @Override
         public int storedSources(OnDiskCursor<?>[] sources, int offset)
         {
             return state == State.SET_AHEAD ? source.storedSources(sources, offset) : -1;

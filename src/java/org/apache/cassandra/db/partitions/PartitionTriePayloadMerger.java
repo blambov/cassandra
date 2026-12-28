@@ -102,6 +102,18 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
             localTime = other.localTime;
         }
 
+        void set(TrieTombstoneMarker.Covering deletion)
+        {
+            if (deletion == null)
+            {
+                set(NOT_DELETED_AT_ALL);
+                return;
+            }
+            kind = deletion.deletionKind().ordinal();
+            timestamp = deletion.markedForDeleteAt();
+            localTime = deletion.localDeletionTime() - impliedLocalDeletionTime(timestamp, 0);
+        }
+
         /// Whether the times of the two are the same, or both are none.
         boolean hasTimesOf(Deletion other)
         {
@@ -161,7 +173,8 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
     }
 
     private static final Deletion NOT_DELETED_AT_ALL = new Deletion();
-    private static final int DELETION_KINDS = TrieTombstoneMarker.Kind.values().length;
+    private static final TrieTombstoneMarker.Kind[] KINDS = TrieTombstoneMarker.Kind.values();
+    private static final int DELETION_KINDS = KINDS.length;
 
     private final boolean isCounterTable;
     /// Both null if nothing is purged.
@@ -275,6 +288,12 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
     @Override
     protected void setSource(int source, Object storedFormat)
     {
+        if (storedFormat == null)
+        {
+            // Its deletion may have to be purged.
+            setExamined(source, purger != null);
+            return;
+        }
         PartitionTriePayloads.StoredFormat format = (PartitionTriePayloads.StoredFormat) storedFormat;
         setTimestamps(source, format.minTimestamp, format.maxTimestamp);
         setExamined(source, format.mustBeExamined(purger));
@@ -587,6 +606,28 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
             remaining[i].set(NOT_DELETED_AT_ALL);
         deletingSources = sources;
         strongest = NOT_DELETED_AT_ALL;
+    }
+
+    @Override
+    protected void setDeletion(int source, Object deletion)
+    {
+        deletions[source].set((TrieTombstoneMarker.Covering) deletion);
+    }
+
+    @Override
+    protected void deletionsSet()
+    {
+        updateStrongest();
+        // What the walk has left of the deletions that apply before the units is also what is left after them.
+        if (isExamining())
+            for (int i = 0; i < DELETION_KINDS; ++i)
+                remaining[i].set(purger.remaining(KINDS[i]));
+    }
+
+    @Override
+    protected boolean isSameDeletionAfter(Content marker, long[] contexts)
+    {
+        return readMarker(marker, contexts[marker.context + CONTEXT_PARTITION_TIMESTAMP]) && right.hasTimesOf(deletions[marker.source]);
     }
 
     /// Reads the deletions of a marker to [#left] and [#right]. Returns false if it is not one that this can merge.

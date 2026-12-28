@@ -160,6 +160,16 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
             return false;
         }
 
+        /// Whether the alternate branches of all tries whose content is stored in the form of this serializer
+        /// ([OnDiskContentForm#storedFormat]) begin at the same positions, i.e. whether none of them has one above or below a
+        /// position at which another has one (see [DeletionAwareTrie.MergeResolver#deletionsAtFixedPoints]). If this is not
+        /// known, which is the default, nothing is taken in its stored form where the walk is inside an alternate branch: it
+        /// could have alternate branches of its own, which would not be in the place where they have to be.
+        default boolean alternateBranchesAtFixedPoints()
+        {
+            return false;
+        }
+
         /// Called before branches of stored tries are merged for the children of a position (see
         /// [#storedBranchMerger]), when all content at or above the position has been [#reached], if the content
         /// depends on a context: puts the context that the readers of the trie that is being written will have below
@@ -170,11 +180,23 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
             throw new UnsupportedOperationException();
         }
 
+        /// As [#contextBelow], where the walk is inside an alternate branch and what is merged is what the two tries have at
+        /// its position and below it, where the serializer has been given nothing at the position: the context is the one
+        /// that the content of the position will be read with, and the one that the alternate branch is read with. Called for
+        /// the serializer of the trie that the alternate branch belongs to.
+        default void contextInAlternateBranch(long[] contexts, int preferred, int offset)
+        {
+            throw new UnsupportedOperationException();
+        }
+
         /// Tells the serializer that a child of the position that the walk is at was made by the
         /// [#storedBranchMerger], with everything below it and its own content, of what the sources of the trie have
         /// stored for it. The first `pathLength` bytes of `path`, which must not be changed or kept, are the path of
         /// the child, and `length` is the size of the result. This is called when the ones of the other children that
         /// are taken in their stored form are told ([#storedTaken]).
+        ///
+        /// Inside an alternate branch this is called for the position that the walk is at, and for each of the two tries that
+        /// has something there, with its own path.
         default void storedMerged(byte[] path, int pathLength, long length)
         {
         }

@@ -31,23 +31,37 @@ abstract class OnDiskBaseRangeCursor<S extends RangeState<S>> extends OnDiskCurs
     S activeRange;  // only non-null if activeIsSet
     S prevContent;  // can only be non-null if activeIsSet
 
+    /// If this is a deletion branch, the form that the live content of the trie that it is in is stored in, if the stored
+    /// branches of that trie can be copied (see [#storedFormat]). Null otherwise.
+    private final Object branchOf;
+
     /// A cursor positioned at `root`, the root of a range trie.
     OnDiskBaseRangeCursor(DataDeserializer<S> deserializer, RebuffererFactory rebuffererFactory, ByteComparable.Version byteComparableVersion, Direction direction, ChildOrder childOrder, long root)
     {
         super(deserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.RANGE, childOrder, root);
+        this.branchOf = null;
     }
 
     /// A cursor positioned at `root`, the root of a range trie whose content is read with the context at
-    /// `contextOffset` of `context` (see [DataDeserializer#contextSize]).
-    OnDiskBaseRangeCursor(DataDeserializer<S> deserializer, RebuffererFactory rebuffererFactory, ByteComparable.Version byteComparableVersion, Direction direction, ChildOrder childOrder, long root, long[] context, int contextOffset)
+    /// `contextOffset` of `context` (see [DataDeserializer#contextSize]). `branchOf` is the form that the live content of
+    /// the trie that this is a deletion branch of is stored in, or null (see [#storedUnit]).
+    OnDiskBaseRangeCursor(DataDeserializer<S> deserializer, RebuffererFactory rebuffererFactory, ByteComparable.Version byteComparableVersion, Direction direction, ChildOrder childOrder, long root, long[] context, int contextOffset, Object branchOf)
     {
         super(deserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.RANGE, childOrder, root, context, contextOffset);
+        this.branchOf = branchOf;
     }
 
     /// A cursor that is not yet positioned; the subclass descends into its root itself.
     OnDiskBaseRangeCursor(DataDeserializer<S> deserializer, RebuffererFactory rebuffererFactory, ByteComparable.Version byteComparableVersion, Direction direction, ChildOrder childOrder)
     {
         super(deserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.RANGE, childOrder);
+        this.branchOf = null;
+    }
+
+    @Override
+    Object unitFormat()
+    {
+        return branchOf;
     }
 
     /// Set the active state from the content at the cursor's root, which the cursor must be positioned on.

@@ -19,6 +19,7 @@ package org.apache.cassandra.db.partitions;
 import java.util.function.Supplier;
 
 import org.apache.cassandra.db.DeletionPurger;
+import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 
 /// Tells what is to be removed or changed in the branches that a writer takes in the form that other tries have them
 /// stored in (see [PartitionTriePayloads.Serializers]): tombstones and expired data that nothing needs any more are purged,
@@ -48,4 +49,8 @@ public interface StoredPurger extends DeletionPurger
     /// @param path gives the path that leads to the partition, i.e. the byte-comparable form of its key, if it is asked for
     ///             before the next call
     void startPartition(Supplier<byte[]> path);
+
+    /// What the walk has left of the deletions of the given kind and all broader ones that apply where it is, i.e. after the
+    /// last deletion that it has come to, null if that is nothing.
+    TrieTombstoneMarker.Covering remaining(TrieTombstoneMarker.Kind kind);
 }

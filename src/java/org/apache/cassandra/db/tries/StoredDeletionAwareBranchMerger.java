@@ -38,6 +38,13 @@ import java.util.Arrays;
 /// Something of a source may also have to be changed or left out for what it is, whatever the others have, e.g. because
 /// it has expired. If this can be so, nothing of the source is copied ([#setExamined]), and the subclass deals with all
 /// that it has like with the content that deletions can apply to. This can leave nothing of a merge.
+///
+/// A partition that takes more than a unit can has its deletion branch and the live data below the same position in
+/// several. What the sources have for one position inside the deletion branch can still be merged like this
+/// ([#mergeInside]): there is then a unit of the live branch and one of the deletion branch, and the merge begins with the
+/// deletions that apply where the units do. This is only done if these are also the ones that apply after the units, i.e.
+/// if every range that has one of its ends in a unit also has the other there, so that the walk can go on as if there had
+/// been no deletions.
 public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
 {
     /// The timestamp that stands for no deletion, see [#deletedUpTo].
@@ -75,6 +82,13 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     private int otherOutEnd;
     private int otherOutLimit;
 
+    /// For each source, the bytes of its unit of the deletion branch, as the ones of the live units.
+    private byte[][] deletionUnitBytes = new byte[0][];
+    /// What the units are of that are merged, if they are inside a deletion branch, null otherwise.
+    private StoredUnits unitsInside;
+    /// For [#mergeUnitsInside].
+    private final Content lastMarker = new Content();
+
     /// The depth of the level of the position whose content is given to [#mergeContents].
     private int positionDepth;
 
@@ -108,6 +122,16 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     /// Makes the deletion that a source has before the given marker the one that applies in the source. What the source
     /// has from this marker on is in the result as it is. Returns false if the marker cannot be read.
     protected abstract boolean passMarker(Content marker, long[] contexts);
+
+    /// Called after [#startDeletions] if what is merged is inside a deletion branch: makes the given deletion, which is what
+    /// the cursor of the trie presents, null for none, the one that applies in the given source.
+    protected abstract void setDeletion(int source, Object deletion);
+
+    /// Called when this was done for all sources.
+    protected abstract void deletionsSet();
+
+    /// Whether the deletion that a source has after the given marker is the one that applies in the source.
+    protected abstract boolean isSameDeletionAfter(Content marker, long[] contexts);
 
     /// The timestamp of the strongest of the deletions that apply in any of the sources, [#NOT_DELETED] if there is none.
     protected abstract long deletedUpTo();
@@ -221,9 +245,9 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         final byte[] ascentMarker = new byte[MAX_MARKER_LENGTH + SLACK];
 
         /// How the path of the position goes on from the one of the level above, if something is examined: with the
-        /// transition to a child, unless this is negative, and the `chainLength` ones before `chainEnd` in `chainBytes`,
-        /// starting with the last.
-        int transition;
+        /// transition to a child, unless this is negative as it always is for the first level, and the `chainLength` ones
+        /// before `chainEnd` in `chainBytes`, starting with the last.
+        int transition = -1;
         byte[] chainBytes;
         int chainEnd;
         int chainLength;
@@ -238,6 +262,13 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     }
 
     @Override
+    void start(int sources)
+    {
+        super.start(sources);
+        deletionLevel(0).count = 0;
+    }
+
+    @Override
     void ensureSources(int sources)
     {
         super.ensureSources(sources);
@@ -245,6 +276,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         minTimestamps = new long[sources];
         maxTimestamps = new long[sources];
         examined = new boolean[sources];
+        deletionUnitBytes = Arrays.copyOf(deletionUnitBytes, sources);
         Arrays.fill(deletionLevels, null);
     }
 
@@ -273,9 +305,104 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         otherOutLimit = limit;
     }
 
+    // Units inside a deletion branch
+
+    /// Adds the unit that a source has of its deletion branch to the ones to be merged next by [#mergeInside], as [#add] does
+    /// for live ones.
+    final byte[] addDeletions(int source, int length)
+    {
+        byte[] bytes = deletionUnitBytes[source];
+        if (bytes == null || bytes.length < length + 2 * SLACK)
+            deletionUnitBytes[source] = bytes = new byte[Math.max(length + 2 * SLACK, 1 << 10)];
+        DeletionLevel top = deletionLevel(0);
+        top.branches[top.count++].set(source, bytes, SLACK, SLACK + length, contextStart(source));
+        return bytes;
+    }
+
+    /// Merges the units that were added since [#start] for one position inside a deletion branch, as [#merge(int, byte[], int)]
+    /// does. `units` has a source for every one that this was started with. There can be two results: the one of the live
+    /// units is in [#mergedBytes], and the one of the deletions in [#mergedDeletions]. Returns false if the units cannot be
+    /// merged, or if one of the results would be longer than `maxLength`.
+    final boolean mergeInside(StoredUnits units, int maxLength, byte[] path, int pathLength) throws IOException
+    {
+        unitsInside = units;
+        DeletionLevel deletions = deletionLevel(0);
+        int total = 0;
+        for (int i = 0; i < deletions.count; ++i)
+            total += deletions.branches[i].node - deletions.branches[i].start;
+        try
+        {
+            return merge(maxLength, path, pathLength, deletions.count, total);
+        }
+        finally
+        {
+            unitsInside = null;
+        }
+    }
+
+    /// What the last [#mergeInside] has made of the deletions.
+    final byte[] mergedDeletions()
+    {
+        return otherOut;
+    }
+
+    final int mergedDeletionsLength()
+    {
+        return otherOutEnd;
+    }
+
+    @Override
+    int otherLength()
+    {
+        return unitsInside != null ? otherOutEnd : 0;
+    }
+
+    private boolean mergeUnitsInside(int resultContext) throws IOException
+    {
+        mergesDeletionBranch = true;
+        deletionContext = resultContext;
+        // What is purged of a deletion that only covers the units also matters for what is written of them.
+        examines = false;
+        for (int i = 0; i < sourceCount; ++i)
+            examines |= examined[i];
+        if (examines)
+            startExamining();
+        startDeletions(sourceCount);
+        for (int i = 0; i < sourceCount; ++i)
+            setDeletion(i, unitsInside.get(i).covering);
+        deletionsSet();
+
+        DeletionLevel deletions = deletionLevel(0);
+        for (int i = 0; i < deletions.count; ++i)
+        {
+            Branch branch = deletions.branches[i];
+            branch.node = nodeEndingAt(branch.bytes, branch.node);
+            // The one that applies before the unit has to apply after it too.
+            findMarker(branch, branch.node, false, lastMarker);
+            if (!isSameDeletionAfter(lastMarker, contexts))
+                return false;
+        }
+        startOtherOutput(maxUnitLength);
+        return mergeSelected(0, resultContext) != FAILED;
+    }
+
+    private void startOtherOutput(int maxLength)
+    {
+        otherOutEnd = 0;
+        otherOutLimit = maxLength;
+        if (otherOut.length < maxLength + SLACK)
+        {
+            otherOut = new byte[Math.max(maxLength + SLACK, otherOut.length * 2)];
+            otherOutput = new Output(otherOut);
+        }
+    }
+
     @Override
     boolean mergeUnits(int resultContext) throws IOException
     {
+        if (unitsInside != null)
+            return mergeUnitsInside(resultContext);
+
         mergesDeletionBranch = false;
         examines = false;
         for (int i = 0; i < levels[0].count; ++i)
@@ -287,7 +414,6 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         startDeletions(sourceCount);
         DeletionLevel deletions = deletionLevel(0);
         deletions.count = 0;
-        deletions.transition = -1;
         return mergeAll(0, resultContext) != FAILED;
     }
 
@@ -452,13 +578,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
             for (int i = 0; i < deletions.count; ++i)
                 deletions.branches[i].context = contextsBefore + deletions.branches[i].context * contextSize;
             deletionContext = resultContext;
-            otherOutEnd = 0;
-            otherOutLimit = outLimit - outEnd;
-            if (otherOut.length < otherOutLimit + SLACK)
-            {
-                otherOut = new byte[Math.max(otherOutLimit + SLACK, otherOut.length * 2)];
-                otherOutput = new Output(otherOut);
-            }
+            startOtherOutput(outLimit - outEnd);
         }
 
         // The deletions that apply before the end of what is below the position.
@@ -653,8 +773,15 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     private boolean passDeletions(Branch branch, int node)
     {
         // It is the one before the first marker.
-        byte[] bytes = branch.bytes;
         Content marker = ascentMarkers[0];
+        findMarker(branch, node, true, marker);
+        return passMarker(marker, contexts);
+    }
+
+    /// Finds the first or the last marker of what the given branch of a deletion branch has at and below the given node.
+    private void findMarker(Branch branch, int node, boolean isFirst, Content marker)
+    {
+        byte[] bytes = branch.bytes;
         while (true)
         {
             int code = node & 0xFF;
@@ -669,8 +796,8 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                 else
                 {
                     passed.set(branch.source, bytes, branch.start, node, branch.context);
-                    listChildren(passedChildren, passed, 0);
-                    node = passedChildren.childNodes[0];
+                    int children = listChildren(passedChildren, passed, 0);
+                    node = passedChildren.childNodes[isFirst ? 0 : children - 1];
                 }
                 continue;
             }
@@ -679,9 +806,18 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                 checkMarkerNode(code);
                 length = lengthEndingAt(bytes, end);
                 end -= vintLength(bytes, end - 1);
-                if ((code & (OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT | OnDiskWriteNodeType.PREFIX_HAS_CHILD)) == OnDiskWriteNodeType.PREFIX_HAS_CHILD)
+                // The marker of the descent path, which is the first, is before what is below the position, and the one of
+                // the ascent path after it.
+                boolean hasDescent = (code & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) != 0;
+                boolean hasAscent = (code & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0;
+                if (!isFirst && hasDescent && hasAscent)
                 {
-                    // The marker of the ascent path is after what is below the position.
+                    end -= length;
+                    length = lengthEndingAt(bytes, end);
+                    end -= vintLength(bytes, end - 1);
+                }
+                else if ((isFirst ? !hasDescent : !hasAscent) && (code & OnDiskWriteNodeType.PREFIX_HAS_CHILD) != 0)
+                {
                     node = nodeEndingAt(bytes, end - length);
                     continue;
                 }
@@ -689,7 +825,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
             if (end - length < branch.start)
                 throw OnDiskCursor.corrupt("marker that does not fit the piece that it is in");
             marker.set(branch, end - length, end);
-            return passMarker(marker, contexts);
+            return;
         }
     }
 

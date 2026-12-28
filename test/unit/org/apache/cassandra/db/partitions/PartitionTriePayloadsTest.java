@@ -459,10 +459,18 @@ public class PartitionTriePayloadsTest
             out.writeVInt(NOW_MICROS - TIMESTAMP_EPOCH);
         });
 
-        // The marker of a partition whose deletions are written cannot be left out: they are encoded against it.
+        // The marker of a partition whose deletions are written, merged or copied cannot be left out: they are encoded against
+        // it.
         live.reached(PARTITION_MARKER);
         serializers.deletions().started();
         bytes(out -> serializers.deletions().serialize(out, TrieTombstoneMarker.point(DeletionTime.build(NOW_MICROS, NOW), TrieTombstoneMarker.Kind.ROW)));
+        assertThrows(IllegalStateException.class, () -> live.dropped(PARTITION_MARKER));
+        live.reached(PARTITION_MARKER);
+        serializers.deletions().started();
+        serializers.deletions().storedMerged(new byte[]{ 1 }, 1, 10);
+        assertThrows(IllegalStateException.class, () -> live.dropped(PARTITION_MARKER));
+        live.reached(PARTITION_MARKER);
+        assertTrue(live.hasAlternateBranchContext(new long[]{ NOW_MICROS, 0, NOW_MICROS }, 0));
         assertThrows(IllegalStateException.class, () -> live.dropped(PARTITION_MARKER));
     }
 

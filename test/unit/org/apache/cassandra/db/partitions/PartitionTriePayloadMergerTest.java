@@ -24,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +33,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import com.google.common.collect.Iterables;
 import org.junit.BeforeClass;
@@ -80,6 +82,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -248,12 +251,19 @@ public class PartitionTriePayloadMergerTest
 
         OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> open()
         {
-            return PartitionTriePayloadMergerTest.open(pages, liveDeserializer(false));
+            return open("form");
         }
 
-        private OnDiskCursor.DataDeserializer<Object> liveDeserializer(boolean isCounterTable)
+        /// The trie with an object that says that it is stored in the given form. What is stored in another one than "form" is
+        /// only walked.
+        OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> open(String form)
         {
-            return PartitionTriePayloads.liveDeserializer(helper, isCounterTable, "form", minTimestamp, maxTimestamp, minLocalDeletionTime, maxTTL);
+            return PartitionTriePayloadMergerTest.open(pages, liveDeserializer(form));
+        }
+
+        private OnDiskCursor.DataDeserializer<Object> liveDeserializer(String form)
+        {
+            return PartitionTriePayloads.liveDeserializer(helper, false, form, minTimestamp, maxTimestamp, minLocalDeletionTime, maxTTL);
         }
 
         /// Another piece with the same bounds.
@@ -294,7 +304,7 @@ public class PartitionTriePayloadMergerTest
             for (int i = 0; i < pieces.length; ++i)
             {
                 Stored trie = tries.get(i);
-                OnDiskCursor.DataDeserializer<Object> deserializer = trie.liveDeserializer(false);
+                OnDiskCursor.DataDeserializer<Object> deserializer = trie.liveDeserializer("form");
                 deserializer.rootContext(rootContext, 0);
                 formats[i] = deserializer.storedFormat();
                 pieces[i] = trie.piece;
@@ -402,7 +412,7 @@ public class PartitionTriePayloadMergerTest
         PartitionTriePayloads.Serializers mergingSerializers = PartitionTriePayloads.serializers("form", isCounterTable);
         OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> expected = write(merge(tries, walked), walkingSerializers, isCounterTable, pageSize);
         OnDiskDeletionAwareTrie<Object, TrieTombstoneMarker> actual = write(merge(tries, notStored), mergingSerializers, isCounterTable, pageSize);
-        assertEquals(message, read(expected), read(actual));
+        assertEquals(message, readAll(expected), readAll(actual));
 
         // What was merged in one way or the other is what a walk merges.
         for (int versions = 2; versions < notStored.rows.length; ++versions)
@@ -830,6 +840,12 @@ public class PartitionTriePayloadMergerTest
         }
     }
 
+    /// The form that a trie of a random test is given: in some of the tests one of them has another than the rest.
+    private static String formOf(int seed, int trie)
+    {
+        return seed % 4 == 3 && trie == 0 ? "other" : "form";
+    }
+
     /// Tries that have deletions of all kinds, which apply to what the others have or do not.
     @Test
     public void testMergeWithDeletions() throws TrieSpaceExhaustedException, IOException
@@ -855,7 +871,7 @@ public class PartitionTriePayloadMergerTest
                 minTimestamp = Math.min(minTimestamp, stored.minTimestamp);
                 maxTimestamp = Math.max(maxTimestamp, stored.maxTimestamp);
                 sources.add(stored);
-                tries.add(stored.open());
+                tries.add(stored.open(formOf(i, t)));
             }
 
             String message = "Seed " + i;
@@ -1277,6 +1293,8 @@ public class PartitionTriePayloadMergerTest
 
         /// The path of the partition that is being walked, and of the one that this was last asked about.
         ByteBuffer walked = ByteBufferUtil.EMPTY_BYTE_BUFFER;
+        /// What purges the deletions that are walked.
+        TrieTombstonePurger tombstonePurger;
         private Supplier<byte[]> path;
         private ByteBuffer partition;
 
@@ -1357,6 +1375,12 @@ public class PartitionTriePayloadMergerTest
             assertNotNull(path);
             this.path = path;
             partition = null;
+        }
+
+        @Override
+        public TrieTombstoneMarker.Covering remaining(TrieTombstoneMarker.Kind kind)
+        {
+            return tombstonePurger.remaining(kind);
         }
 
         @Override
@@ -1451,6 +1475,7 @@ public class PartitionTriePayloadMergerTest
             this.purge = purge;
             this.presentsStored = presentsStored;
             this.tombstonePurger = new TrieTombstonePurger(purge::shouldPurgeWalked);
+            purge.tombstonePurger = tombstonePurger;
         }
 
         /// Writes the partitions, and returns nothing if nothing is left of them.
@@ -1720,7 +1745,7 @@ public class PartitionTriePayloadMergerTest
             for (int t = 0; t < count; ++t)
             {
                 sources.add(shape.trie(rand, t, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)]));
-                tries.add(sources.get(t).open());
+                tries.add(sources.get(t).open(formOf(i, t)));
             }
 
             String message = "Seed " + i;
@@ -1786,7 +1811,37 @@ public class PartitionTriePayloadMergerTest
         String message = "Walked " + partitionsWalkedWithStored + " of " + partitionsWalked + " partitions, " + partitionsPurged + " purged without, " + empty + " tries with nothing left";
         logger.info(message);
         // The first partition is always walked, and so are the ones next to it, which in small tries are most of them.
-        assertTrue(message, partitionsWalkedWithStored < partitionsWalked * 2 / 3 && partitionsPurged > 200 && empty > 10);
+        assertTrue(message, partitionsWalkedWithStored < partitionsWalked * 3 / 4 && partitionsPurged > 100 && empty > 10);
+    }
+
+    /// A deletion that the walk purges is not in what is merged below it either, also if it is one of a trie in another form
+    /// and nothing has to be looked at in the others.
+    @Test
+    public void testPurgedDeletionAroundParts() throws TrieSpaceExhaustedException
+    {
+        long timestamp = NOW * 1_000_000;
+        List<RangeTrie<TrieTombstoneMarker>> deletedRows = new ArrayList<>();
+        for (int row = 0; row < 1000; row += 10)
+        {
+            ByteBuffer path = Shape.clustering(path(), row, AT_ROW);
+            deletedRows.add(deletionInRow(path, path, TrieTombstoneMarker.covering(timestamp - 1, NOW, TrieTombstoneMarker.Kind.ROW)));
+        }
+        Stored rows = new Partitions().add(PARTITION, rows(timestamp, ByteBufferUtil.EMPTY_BYTE_BUFFER, IntStream.range(0, 1000).toArray()), deletedRows)
+                                      .store(4096);
+        Stored old = new Partitions().add(PARTITION, rows(timestamp, ByteBufferUtil.EMPTY_BYTE_BUFFER, 1000), List.of(rangeDeletion(timestamp - 2, NOW - 100, 200, 900)))
+                                     .store(4096);
+
+        Purge purge = new Purge(NOW, NOW - 50, Long.MAX_VALUE);
+        assertFalse(purge.mayChange(rows.minLocalDeletionTime, rows.maxTTL));
+        for (String form : new String[]{ "form", "other" })
+        {
+            List<BasicDeletionAwareTrie<Object, TrieTombstoneMarker>> tries = List.of(rows.open(), old.open(form));
+            List<String> expected = readPurged(new PurgedPartitions(merge(tries, new Resolver()), purge, false).store(PartitionTriePayloads.serializers(), 4096));
+            assertEquals(readAll(rows.open()).size() + 2, expected.size());
+            PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers("form", false, purge, purge);
+            assertEquals(form, expected, readPurged(new PurgedPartitions(merge(tries, new Resolver()), purge, true).store(serializers, 4096)));
+            assertThat(serializers.mergedRows()[1]).as(form).isGreaterThan(50);
+        }
     }
 
     /// Partitions whose rows and cells were all written at the given second, with the TTL that they are given.
@@ -1837,6 +1892,103 @@ public class PartitionTriePayloadMergerTest
     {
         ByteBuffer context = CounterContext.instance().createGlobal(CounterId.fromInt(id), clock, value);
         return new BufferCellData(context, timestamp, CellData.NO_DELETION_TIME, CellData.NO_TTL, true);
+    }
+
+    /// Tries with one partition that takes several pages, and has a deletion of a part of it that is older than everything.
+    /// Each trie has a version of all rows that was written at one time, which is another one than the ones of the others.
+    private static List<BasicDeletionAwareTrie<Object, TrieTombstoneMarker>> largePartitions(int tries, boolean isCounterTable, int deleting, long deletion) throws TrieSpaceExhaustedException
+    {
+        List<BasicDeletionAwareTrie<Object, TrieTombstoneMarker>> partitions = new ArrayList<>();
+        for (int t = 0; t < tries; ++t)
+        {
+            long timestamp = (NOW + t) * 1_000_000;
+            TreeMap<ByteBuffer, Object> live = new TreeMap<>();
+            for (int row = 0; row < 1000; ++row)
+            {
+                ByteBuffer path = Shape.clustering(path(), row, AT_ROW);
+                live.put(path, isCounterTable ? LivenessInfo.EMPTY : LivenessInfo.create(timestamp, NOW + t));
+                live.put(path(path, 1), isCounterTable ? counter(timestamp, t + 1, 10, row)
+                                                       : new BufferCellData(ByteBufferUtil.bytes(row), timestamp, CellData.NO_DELETION_TIME, CellData.NO_TTL, false));
+            }
+            List<RangeTrie<TrieTombstoneMarker>> deletions = t == deleting ? List.of(rangeDeletion(deletion, NOW, 300, 900)) : List.of();
+            Partitions partition = new Partitions().add(PARTITION, live, deletions);
+            partitions.add(open(store(partition.trie, PartitionTriePayloads.serializers(), 4096), isCounterTable, timestamp, timestamp));
+        }
+        return partitions;
+    }
+
+    /// If the deletions that several tries have in parts of a partition do not fit a page together, these are walked, most of
+    /// them without an attempt to merge them. The parts that have live content for the most part are still merged after that.
+    @Test
+    public void testDeletionsThatDoNotFit() throws TrieSpaceExhaustedException
+    {
+        for (boolean withLive : new boolean[]{ true, false })
+        {
+            List<BasicDeletionAwareTrie<Object, TrieTombstoneMarker>> tries = new ArrayList<>();
+            for (int t = 0; t < 2; ++t)
+            {
+                long timestamp = (NOW + t) * 1_000_000;
+                TreeMap<ByteBuffer, Object> live = new TreeMap<>();
+                List<RangeTrie<TrieTombstoneMarker>> deletions = new ArrayList<>();
+                // Deletions of rows that only this trie has, which take more than half of a page, and little live content,
+                // of which nothing is merged when this is walked
+                for (int part = 1; part <= 18; ++part)
+                {
+                    for (int i = 0; i < 250; ++i)
+                    {
+                        ByteBuffer row = path(64, part, 1 + i / 10, 1 + 2 * (i % 10) + t, AT_ROW);
+                        deletions.add(deletionInRow(row, row, TrieTombstoneMarker.covering(timestamp, NOW + t, TrieTombstoneMarker.Kind.ROW)));
+                    }
+                    if (withLive)
+                        live.put(path(64, part, 100 + t, 1, AT_ROW), LivenessInfo.create(timestamp, NOW + t));
+                }
+
+                // Rows that both have
+                CellData<?, ?> cell = new BufferCellData(ByteBuffer.allocate(100), timestamp, CellData.NO_DELETION_TIME, CellData.NO_TTL, false);
+                for (int i = 0; i < 300; ++i)
+                {
+                    ByteBuffer row = path(64, 20 + i / 5, 1 + i % 5, AT_ROW);
+                    live.put(row, LivenessInfo.create(timestamp, NOW + t));
+                    live.put(path(row, 1), cell);
+                }
+
+                Partitions partition = new Partitions().add(PARTITION, live, deletions);
+                tries.add(open(store(partition.trie, PartitionTriePayloads.serializers(), 4096), false, timestamp, timestamp));
+            }
+
+            Resolver walked = new Resolver();
+            Resolver notStored = new Resolver();
+            mergeBothWays("Deletions", tries, false, 4096, walked, notStored);
+            assertThat(walked.resolved).isGreaterThan(600);
+            assertThat(notStored.resolved).isLessThan(30);
+        }
+    }
+
+    /// The rows of a partition that is merged in parts are given the newest of the times above them, whatever the order of
+    /// the tries is.
+    @Test
+    public void testContextInsidePartition() throws TrieSpaceExhaustedException
+    {
+        List<BasicDeletionAwareTrie<Object, TrieTombstoneMarker>> tries = largePartitions(3, false, 1, NOW);
+        Resolver notStored = new Resolver();
+        ByteBuffer merged = store(merge(tries, notStored), PartitionTriePayloads.serializers("form", false), 4096);
+        assertThat(notStored.resolved).isLessThan(100);
+        List<String> expected = readAll(open(merged, false));
+        Collections.reverse(tries);
+        ByteBuffer reversed = store(merge(tries, new Resolver()), PartitionTriePayloads.serializers("form", false), 4096);
+        assertEquals(expected, readAll(open(reversed, false)));
+        assertEquals(ByteBufferUtil.bytesToHex(merged), ByteBufferUtil.bytesToHex(reversed));
+    }
+
+    /// The parts of a partition with deletions are not merged in counter tables: what a deletion covers in one of the tries
+    /// is still added to what is newer in the others.
+    @Test
+    public void testDeletionsOfCountersInsidePartition() throws TrieSpaceExhaustedException
+    {
+        // The deletion covers what the first one has. If there are two, nothing else has to be added up.
+        for (int tries = 2; tries <= 3; ++tries)
+            for (int deleting = 1; deleting < tries; ++deleting)
+                mergeBothWays("Deletion in " + deleting + " of " + tries, largePartitions(tries, true, deleting, NOW * 1_000_000 + 1), true, 4096, new Resolver(), new Resolver());
     }
 
     /// Different versions of a counter are added up by a walk. The rest of a trie that has such ones is still merged.

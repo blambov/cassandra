@@ -399,35 +399,37 @@ public class StoredBranchMergerTest
         byte[] storedOther = store(other);
         BytesMerger merger = new BytesMerger();
         merger.start(2);
-        assertFalse("Nothing is known yet", merger.isExpectedToExceed(1000, 100_000));
+        assertFalse("Nothing is known yet", merger.isExpectedToExceed(1000, 2, 100_000));
 
         // The same keys: the result is about half as long as what it is made of.
         assertNotNull(mergeStored(merger, PAGE_SIZE, stored, stored));
-        assertFalse(merger.isExpectedToExceed(1000, 1500));
-        assertTrue(merger.isExpectedToExceed(1000, 3000));
+        assertFalse(merger.isExpectedToExceed(1000, 2, 1500));
+        assertTrue(merger.isExpectedToExceed(1000, 2, 3000));
 
         // One unit, whether there is room for it or not, does not tell what several have in common.
         assertNotNull(mergeStored(merger, PAGE_SIZE, stored));
         assertNull(mergeStored(merger, stored.length - 1, stored));
-        assertFalse(merger.isExpectedToExceed(1000, 1500));
-        assertTrue(merger.isExpectedToExceed(1000, 3000));
+        assertFalse(merger.isExpectedToExceed(1000, 2, 1500));
+        assertTrue(merger.isExpectedToExceed(1000, 2, 3000));
+        // It is expected to fit as it does.
+        assertFalse(merger.isExpectedToExceed(1000, 1, 3000));
 
         // Different keys: about as long, which is found out also if there is no room for it.
         int length = stored.length + storedOther.length;
         assertNull(mergeStored(merger, length * 3 / 4, stored, storedOther));
-        assertTrue(merger.isExpectedToExceed(length * 3 / 4, length));
-        assertFalse(merger.isExpectedToExceed(length * 3 / 4, length / 2));
+        assertTrue(merger.isExpectedToExceed(length * 3 / 4, 2, length));
+        assertFalse(merger.isExpectedToExceed(length * 3 / 4, 2, length / 2));
 
         // What fails for another reason says nothing.
         merger.refused = 0;
         assertNull(mergeStored(merger, 10_000, stored, stored));
-        assertTrue(merger.isExpectedToExceed(length * 3 / 4, length));
-        assertFalse(merger.isExpectedToExceed(length * 3 / 4, length / 2));
+        assertTrue(merger.isExpectedToExceed(length * 3 / 4, 2, length));
+        assertFalse(merger.isExpectedToExceed(length * 3 / 4, 2, length / 2));
         merger.refused = -1;
 
         // The next result that there is room for is what counts.
         assertNotNull(mergeStored(merger, PAGE_SIZE, stored, stored));
-        assertFalse(merger.isExpectedToExceed(1000, 1500));
+        assertFalse(merger.isExpectedToExceed(1000, 2, 1500));
     }
 
     private static ByteBuffer key(int... bytes)

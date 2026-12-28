@@ -50,6 +50,13 @@ public final class TrieTombstonePurger
         Arrays.fill(remaining, null);
     }
 
+    /// What is left of the deletions of the given kind and all broader ones that apply after the last marker, null if that is
+    /// nothing.
+    public TrieTombstoneMarker.Covering remaining(TrieTombstoneMarker.Kind kind)
+    {
+        return remaining[kind.ordinal()];
+    }
+
     /// Returns what is left of the next marker of the partition, null if that is nothing.
     public TrieTombstoneMarker purge(TrieTombstoneMarker marker)
     {

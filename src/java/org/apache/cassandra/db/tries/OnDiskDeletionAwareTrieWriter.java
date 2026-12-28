@@ -330,6 +330,15 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
         /// Whether the serializer says that stored branches can be taken as they are, in which case the cursor is
         /// asked for them.
         private final boolean takesStoredBranches;
+        /// Whether this is so inside deletion branches too.
+        private final boolean takesStoredInBranches;
+        /// What merges the units that stored tries have for a position inside a deletion branch, null if such positions are
+        /// always walked.
+        private final StoredDeletionAwareBranchMerger unitMerger;
+        private final StoredUnits storedUnits = new StoredUnits();
+        /// Where the units begin: for each of the tries the live one, and the one of the deletion branch.
+        private long[] unitStarts = new long[8];
+        private final Attempts unitAttempts = new Attempts();
 
         /// Gives the transitions that the cursor takes inside a deletion branch to both writers.
         private final BasicCursor.TransitionsReceiver bothWriters = new BasicCursor.TransitionsReceiver()
@@ -361,6 +370,13 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
         {
             super(nodeWriter, deletionSerializer, shouldPreserveLiveWithoutChildren, shouldPreserveDeletionWithoutChildren);
             this.takesStoredBranches = nodeWriter.serializer.storedFormat() != null;
+            this.takesStoredInBranches = takesStoredBranches && nodeWriter.serializer.alternateBranchesAtFixedPoints();
+            StoredBranchMerger merger = takesStoredInBranches && nodeWriter.takesStoredUnits(OnDiskCursor.ChildOrder.FIRST_CLOSEST)
+                                        ? nodeWriter.serializer.storedBranchMerger()
+                                        : null;
+            this.unitMerger = merger instanceof StoredDeletionAwareBranchMerger && ((StoredDeletionAwareBranchMerger) merger).mergesDeletions()
+                              ? (StoredDeletionAwareBranchMerger) merger
+                              : null;
         }
 
         /// Serialize the given trie. A writer can write several tries this way, one after the other.
@@ -377,19 +393,28 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
                 start(Cursor.direction(position));
                 do
                 {
+                    if (unitMerger != null && branchDepth >= 0 && !Cursor.isOnReturnPath(position) && unitAttempts.tries(keyPos))
+                    {
+                        boolean taken = takeStoredUnits(c);
+                        storedUnits.clear();
+                        if (taken)
+                        {
+                            boolean anyWritten = unitMerger.mergedLength() + unitMerger.mergedDeletionsLength() > 0;
+                            position = movedInBranch(c.skipPosition(anyWritten), position);
+                            continue;
+                        }
+                    }
+
                     // The live content of the root of a deletion branch comes first: the serializer of the branch
                     // is told that the branch starts when the one of the live trie has been given it.
                     liveContent(c, position);
-                    if (branchDepth < 0)
+                    if ((branchDepth < 0 ? takesStoredBranches : takesStoredInBranches) && takeStoredBranch(c))
                     {
-                        if (takesStoredBranches && takeStoredBranch(c))
-                        {
-                            position = moveTo(c.skipBranch(), position);
-                            continue;
-                        }
-                        if (BasicDeletionAwareCursor.isDeletionBranchRoot(position))
-                            enterBranch(position);
+                        position = branchDepth < 0 ? moveTo(c.skipBranch(), position) : movedInBranch(c.skipBranch(), position);
+                        continue;
                     }
+                    if (branchDepth < 0 && BasicDeletionAwareCursor.isDeletionBranchRoot(position))
+                        enterBranch(position);
 
                     D deletion = BasicDeletionAwareCursor.deletion(c, position);
                     if (deletion != null)
@@ -401,7 +426,7 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
                     }
 
                     if (branchDepth >= 0)
-                        position = stepInBranch(c, position);
+                        position = movedInBranch(c.advanceMultiple(bothWriters), position);
                     else
                     {
                         if (takesStoredBranches)
@@ -445,6 +470,117 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
             Arrays.fill(storedSources, 0, Math.max(count, 0), null);
         }
 
+        /// Makes what the two tries have at the position of the cursor, which is inside a deletion branch, and below it from
+        /// what stored tries have there, if this is all that there is (see [BasicDeletionAwareCursor#storedUnits]) and it can be
+        /// merged ([StoredDeletionAwareBranchMerger#mergeInside]). Returns whether this was done; if not, the walk goes on as if
+        /// it had not been tried. Nothing must have been asked of the cursor for the position before.
+        private boolean takeStoredUnits(BasicDeletionAwareCursor<T, D> c) throws IOException
+        {
+            if (!c.storedUnits(storedUnits))
+            {
+                unitAttempts.tried(keyPos, false);
+                return false;
+            }
+
+            // Whether they are pieces that can be taken. If not, this says nothing about other positions.
+            int maxLength = nodeWriter.maxStoredBranchLength(OnDiskCursor.ChildOrder.FIRST_CLOSEST);
+            int count = storedUnits.count();
+            if (unitStarts.length < 2 * count)
+                unitStarts = new long[4 * count];
+            int units = 0;
+            int unitsOfDeletions = 0;
+            long total = 0;
+            long totalOfDeletions = 0;
+            for (int i = 0; i < count; ++i)
+            {
+                StoredUnits.Source source = storedUnits.get(i);
+                if (source.live == null && source.deletions == null)
+                    continue;
+                if (!canBeMerged(source.storedFormat))
+                {
+                    unitAttempts.tried(keyPos, false);
+                    return false;
+                }
+                if (source.live != null)
+                {
+                    if ((unitStarts[2 * i] = startOfUnit(source.live, maxLength)) < 0)
+                        return false;
+                    ++units;
+                    total += source.live.storedUnitEnd() - unitStarts[2 * i];
+                }
+                if (source.deletions != null)
+                {
+                    if ((unitStarts[2 * i + 1] = startOfUnit(source.deletions, maxLength)) < 0)
+                        return false;
+                    ++unitsOfDeletions;
+                    totalOfDeletions += source.deletions.storedUnitEnd() - unitStarts[2 * i + 1];
+                }
+            }
+            if (unitMerger.isExpectedToExceed(maxLength, Math.max(units, unitsOfDeletions), Math.max(total, totalOfDeletions)))
+                return false;
+
+            unitMerger.start(count);
+            for (int i = 0; i < count; ++i)
+            {
+                StoredUnits.Source source = storedUnits.get(i);
+                unitMerger.setSource(i, canBeMerged(source.storedFormat) ? source.storedFormat : null);
+                if (source.live != null)
+                    copyUnit(source.live, unitStarts[2 * i], unitMerger.add(i, unitLength(source.live, unitStarts[2 * i])));
+                if (source.deletions != null)
+                    copyUnit(source.deletions, unitStarts[2 * i + 1], unitMerger.addDeletions(i, unitLength(source.deletions, unitStarts[2 * i + 1])));
+            }
+            setContexts(count);
+            boolean merged = unitMerger.mergeInside(storedUnits, maxLength, keyBytes, keyPos);
+            unitAttempts.tried(keyPos, merged);
+            if (!merged)
+                return false;
+
+            if (unitMerger.mergedLength() > 0)
+                attachUnit(unitMerger.mergedBytes(), unitMerger.mergedLength());
+            if (unitMerger.mergedDeletionsLength() > 0)
+                branchWriter.attachUnit(unitMerger.mergedDeletions(), unitMerger.mergedDeletionsLength());
+            return true;
+        }
+
+        private static long startOfUnit(OnDiskCursor<?> cursor, int maxLength)
+        {
+            return cursor.childOrder == OnDiskCursor.ChildOrder.FIRST_CLOSEST ? cursor.storedUnitStart(maxLength) : -1;
+        }
+
+        private static int unitLength(OnDiskCursor<?> cursor, long start)
+        {
+            return (int) (cursor.storedUnitEnd() - start);
+        }
+
+        private static void copyUnit(OnDiskCursor<?> cursor, long start, byte[] target)
+        {
+            cursor.copyStoredUnit(start, target, StoredBranchMerger.SLACK);
+        }
+
+        /// Gives the merger the contexts that the sources have for the position, and the one of the result.
+        private void setContexts(int count)
+        {
+            int contextSize = unitMerger.contextSize;
+            if (contextSize == 0)
+                return;
+            long[] contexts = unitMerger.contexts;
+            // The ones that have something live come first, and are the ones that matter for what the result is to have. With
+            // the one of a source that only has a deletion that applies here nothing is read.
+            int known = -1;
+            for (int i = 0; i < count; ++i)
+            {
+                StoredUnits.Source source = storedUnits.get(i);
+                OnDiskCursor<?> cursor = source.live != null ? source.live : source.deletions;
+                if (cursor == null)
+                    continue;
+                System.arraycopy(cursor.contexts, cursor.storedUnitContext(), contexts, unitMerger.contextStart(i), contextSize);
+                if (known < 0)
+                    known = i;
+            }
+            int best = storedUnits.liveCount() > 0 ? unitMerger.bestContext(contexts, storedUnits.liveCount()) : known;
+            nodeWriter.serializer.contextInAlternateBranch(contexts, unitMerger.contextStart(best), unitMerger.contextStart(count));
+        }
+
         /// The walk is at the root of a deletion branch: prepare both writers for it.
         private void enterBranch(long position)
         {
@@ -455,11 +591,11 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
             branchPosition = Cursor.rootPosition(Cursor.direction(position));
         }
 
-        /// Advance the cursor inside a deletion branch, giving the step to both writers, and attach the branch if
-        /// the walk has left it. Returns the new position.
-        private long stepInBranch(BasicDeletionAwareCursor<T, D> c, long prevPosition) throws IOException
+        /// The cursor has advanced from `prevPosition`, which is inside a deletion branch, to `position`, having given the
+        /// transitions it took on the way to both writers: give them the step, and attach the branch if the walk has
+        /// left it. Returns the new position.
+        private long movedInBranch(long position, long prevPosition) throws IOException
         {
-            long position = c.advanceMultiple(bothWriters);
             // The position as the branch sees it, which is exhausted if the walk has left the branch.
             branchPosition = branchWriter.moveTo(DepthAdjustedCursor.fromAdjustedDepth(position, branchRootPosition),
                                                  branchPosition);

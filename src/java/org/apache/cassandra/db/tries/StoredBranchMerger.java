@@ -84,7 +84,8 @@ public abstract class StoredBranchMerger
     byte[] out = new byte[1 << 13];
     Output output = new Output(out);
     int outEnd;
-    /// Where the unit that is being made has to end, and whether it was found not to.
+    /// How long the unit that is being made can be, where it thus has to end, and whether it was found not to.
+    int maxUnitLength;
     int outLimit;
     private boolean outOfRoom;
     /// The number of bytes of the result of the merge in progress that were copied without a look at what they are.
@@ -135,7 +136,8 @@ public abstract class StoredBranchMerger
 
     /// Called for every source at the start of the merges of the children of a position, with the object that its trie
     /// gives for the form that it is stored in (see [OnDiskContentForm#storedFormat]). This is equal for all of them,
-    /// but can have more that is only about the one trie.
+    /// but can have more that is only about the one trie. It is null for a source that is known to have nothing but a
+    /// deletion that applies to what the others have (see [StoredUnits]).
     protected void setSource(int source, Object storedFormat)
     {
     }
@@ -251,7 +253,7 @@ public abstract class StoredBranchMerger
 
     /// Prepares for merging children of one position of the given number of sources, whose contexts must then be put in
     /// [#contexts], followed by the one of the result (see [#contextStart]).
-    final void start(int sources)
+    void start(int sources)
     {
         sourceCount = sources;
         outEnd = 0;
@@ -302,13 +304,14 @@ public abstract class StoredBranchMerger
         return bytes;
     }
 
-    /// Whether the result of merging units with the given total length is likely to be longer than `maxLength`, going
-    /// by the results of the merges before it. (How much the units have in common does not differ much between the parts
-    /// of a trie, but it does between tries that are merged for one having new versions of what the others have and ones
-    /// that have different things.) Such a merge is not done, as it takes most of it to find out.
-    final boolean isExpectedToExceed(int maxLength, long totalLength)
+    /// Whether the result of merging the given number of units with the given total length is likely to be longer than
+    /// `maxLength`, going by the results of the merges before it. (How much the units have in common does not differ much
+    /// between the parts of a trie, but it does between tries that are merged for one having new versions of what the others
+    /// have and ones that have different things.) Such a merge is not done, as it takes most of it to find out. One unit
+    /// fits as it is, and seldom gets much longer.
+    final boolean isExpectedToExceed(int maxLength, int units, long totalLength)
     {
-        return Math.round(totalLength * lengthRatio) > maxLength;
+        return units > 1 && Math.round(totalLength * lengthRatio) > maxLength;
     }
 
     /// Merges the units that were added since the last merge, and puts the result after the ones of the merges that
@@ -318,6 +321,14 @@ public abstract class StoredBranchMerger
     ///
     /// The first `pathLength` bytes of `path`, which are not changed or kept, are the path of the units.
     final boolean merge(int maxLength, byte[] path, int pathLength) throws IOException
+    {
+        return merge(maxLength, path, pathLength, 0, 0);
+    }
+
+    /// The same if there are also units that were not added to the first level, whose number and total length are given. What
+    /// is made of them does not go to the end of the output (see [#otherLength]), and must not be longer than `maxLength`
+    /// either.
+    final boolean merge(int maxLength, byte[] path, int pathLength, int otherUnits, int otherTotal) throws IOException
     {
         unitPath = path;
         unitPathLength = pathLength;
@@ -335,13 +346,14 @@ public abstract class StoredBranchMerger
             total += length;
             branch.node = nodeEndingAt(branch.bytes, branch.node);
         }
-        if (isExpectedToExceed(maxLength, total))
+        if (isExpectedToExceed(maxLength, Math.max(units, otherUnits), total))
         {
             top.count = 0;
             return false;
         }
 
         outLimit = resultStart + maxLength;
+        maxUnitLength = maxLength;
         outOfRoom = false;
         // A content is written before it is known whether there is room for it.
         int needed = outLimit + longest + MAX_CONTENT_GROWTH + SLACK;
@@ -369,14 +381,24 @@ public abstract class StoredBranchMerger
             unitPath = null;
             if (!successful)
                 outEnd = resultStart;
+            int length = outEnd - resultStart + otherLength();
             // One unit that is only made to fit another context does not tell what several have in common.
-            if (units > 1 && successful)
-                lengthRatio = (double) (outEnd - resultStart) / total;
-            else if (units > 1 && outOfRoom)
-                lengthRatio = Math.max(lengthRatio, (double) (maxLength + 1) / total);
-            ended(successful, outEnd - resultStart - copied);
+            if (Math.max(units, otherUnits) > 1)
+            {
+                if (successful)
+                    lengthRatio = (double) length / (total + otherTotal);
+                else if (outOfRoom)
+                    lengthRatio = Math.max(lengthRatio, (double) (maxLength + 1) / Math.max(total, otherTotal));
+            }
+            ended(successful, length - copied);
         }
         return successful;
+    }
+
+    /// The length of what was made of the units that were not added to the first level.
+    int otherLength()
+    {
+        return 0;
     }
 
     /// Merges the units of the first level, and writes the result, if anything is left, at the end of the output. Returns

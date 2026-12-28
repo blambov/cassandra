@@ -37,10 +37,11 @@ class OnDiskRangeCursor<S extends RangeState<S>> extends OnDiskBaseRangeCursor<S
 
     /// A cursor over a range trie whose content is read with the context at `contextOffset` of `context` (see
     /// [DataDeserializer#contextSize]), e.g. a deletion branch, which is given the context of the node that it
-    /// belongs to. A null `context` stands for the root context of the deserializer.
-    OnDiskRangeCursor(DataDeserializer<S> deserializer, RebuffererFactory rebuffererFactory, ByteComparable.Version byteComparableVersion, Direction direction, ChildOrder childOrder, long root, long[] context, int contextOffset)
+    /// belongs to. A null `context` stands for the root context of the deserializer. `branchOf` is the form that the live
+    /// content of the trie that it is a deletion branch of is stored in, if that is one that can be copied, or null.
+    OnDiskRangeCursor(DataDeserializer<S> deserializer, RebuffererFactory rebuffererFactory, ByteComparable.Version byteComparableVersion, Direction direction, ChildOrder childOrder, long root, long[] context, int contextOffset, Object branchOf)
     {
-        super(deserializer, rebuffererFactory, byteComparableVersion, direction, childOrder, root, context, contextOffset);
+        super(deserializer, rebuffererFactory, byteComparableVersion, direction, childOrder, root, context, contextOffset, branchOf);
         initActiveState();
     }
 }

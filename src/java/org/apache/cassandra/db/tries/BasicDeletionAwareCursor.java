@@ -60,6 +60,43 @@ interface BasicDeletionAwareCursor<T, D extends RangeState<D>> extends BasicCurs
         return (encodedPosition & Cursor.MAY_HAVE_DELETION_BRANCH_BIT) != 0;
     }
 
+    /// If the current position, which must not be on the return path, is inside a deletion branch, and what this cursor
+    /// presents at it, on its return path and below it is what stored tries have there, merged if there are several, adds
+    /// what each of these tries has to `units`. This includes the tries that only have a deletion that applies there, also
+    /// ones of which nothing else is known. Returns false, which is the default, if this is not so; what was added to
+    /// `units` then means nothing.
+    ///
+    /// This is for consumers that write the trie in the form that it is stored in, like [#storedSources], which is not
+    /// available where there can be deletions. The consumer can make the stored form of the position, with everything
+    /// below it, from the ones that the tries have, and move on with [#skipPosition].
+    default boolean storedUnits(StoredUnits units)
+    {
+        return false;
+    }
+
+    /// Does what [#storedUnits(StoredUnits)] does for a cursor that is a source of a merge.
+    ///
+    /// @param isAtPosition whether this cursor is at the position of the merge; if not, it is after it, and has nothing
+    ///                     there but the given deletion
+    /// @param covering the deletion of this cursor that applies where the position begins, null if there is none
+    default boolean storedUnits(StoredUnits units, boolean isAtPosition, D covering)
+    {
+        if (isAtPosition)
+            return false;
+        units.add(null, null, null, covering);
+        return true;
+    }
+
+    /// Advance past the current position, for which [#storedUnits(StoredUnits)] has given what there is, and everything
+    /// below it, including what is on its return path. The deletion of each source that applies after this must be the one
+    /// that applied before the position.
+    ///
+    /// @param anyWritten whether the consumer has written anything for the position
+    /// @return encoded position after the advance (see [#encodedPosition()]).
+    default long skipPosition(boolean anyWritten)
+    {
+        throw new UnsupportedOperationException();
+    }
 
     /// Process the trie using the given [BasicCursor.Walker].
     /// This method must only be called on a freshly constructed cursor.

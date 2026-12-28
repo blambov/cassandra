@@ -16,7 +16,9 @@
 
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -25,6 +27,7 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongPredicate;
@@ -35,6 +38,7 @@ import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
@@ -45,6 +49,7 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.compaction.CompactionController;
+import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.CompactionTrie;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -57,6 +62,7 @@ import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -67,6 +73,7 @@ import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 /// Compactions with tries of sstables that have tombstones and expiring data: where they copy or merge something in the
@@ -98,6 +105,14 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
         int partitions = 1000;
         /// The share of its partitions and rows that an sstable has.
         double density = 0.7;
+        /// The share of its partitions that it has if this is not to be the one of its rows.
+        double partitionDensity = -1;
+        /// The number of rows of every partition, if it is not to be different for each.
+        int rows = 0;
+        /// Whether the rows have one small value, so that many of them fit a page.
+        boolean smallRows = false;
+        /// The share of the values that are larger than a page.
+        double largeValues = 0;
 
         final Random rand;
 
@@ -137,7 +152,7 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
                 return BufferCell.tombstone(column, liveness.timestamp(), now + deletionTimes[rand.nextInt(deletionTimes.length)], path);
             int value = rand.nextInt(3);
             return new BufferCell(column, liveness.timestamp(), liveness.ttl(), liveness.localExpirationTime(),
-                                  column.name.toString().equals("v") || path != null ? bytes("some value " + value) : bytes(value),
+                                  column.name.toString().equals("v") || path != null ? bytes("some value ".repeat(chance(largeValues) ? 500 : 1) + value) : bytes(value),
                                   path);
         }
 
@@ -157,14 +172,14 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
                 row.addPrimaryKeyLivenessInfo(liveness);
             if (chance(deletedRows))
                 row.addRowDeletion(Row.Deletion.regular(deletion()));
-            if (rand.nextInt(5) > 0)
+            if (!smallRows && rand.nextInt(5) > 0)
                 row.addCell(cell(column(metadata, "v"), null, liveness));
             if (rand.nextInt(3) > 0)
                 row.addCell(cell(column(metadata, "w"), null, liveness));
             ColumnMetadata map = column(metadata, "m");
             if (chance(deletedCollections))
                 row.addComplexDeletion(map, deletion());
-            if (rand.nextInt(4) == 0)
+            if (!smallRows && rand.nextInt(4) == 0)
                 for (int i = rand.nextInt(4); i >= 0; --i)
                     row.addCell(cell(map, CellPath.create(bytes(rand.nextInt(6))), liveness));
             return row.build();
@@ -173,7 +188,7 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
         /// Most partitions have a few rows, some a page of them, and some many pages.
         int rows(int pk)
         {
-            return pk % 200 == 7 ? 1500 : pk % 20 == 3 ? 40 : 1 + pk % 3;
+            return rows > 0 ? rows : pk % 200 == 7 ? 1500 : pk % 20 == 3 ? 40 : 1 + pk % 3;
         }
 
         PartitionUpdate partition(TableMetadata metadata, int pk)
@@ -217,7 +232,7 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
         {
             TableMetadata metadata = cfs().metadata();
             for (int pk = remainder; pk < partitions; pk += divisor)
-                if (chance(density))
+                if (chance(partitionDensity >= 0 ? partitionDensity : density))
                     new Mutation(partition(metadata, pk)).applyUnsafe();
             flush();
         }
@@ -365,15 +380,131 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
         }
     }
 
-    /// Content with deletions of one kind, everywhere where there can be some.
+    /// Content with deletions of one kind, everywhere where there can be some, or with ones of rows in deleted partitions.
     private Content contentWithDeletions(int seed, int kind)
     {
         Content content = new Content(seed);
-        content.deletedPartitions = kind == 0 ? 1 : 0;
+        content.deletedPartitions = kind == 0 || kind == 4 ? 1 : 0;
         content.deletedRanges = kind == 1 ? 1 : 0;
-        content.deletedRows = kind == 2 ? 1 : 0;
+        content.deletedRows = kind == 2 || kind == 4 ? 1 : 0;
         content.deletedCollections = kind == 3 ? 1 : 0;
         return content;
+    }
+
+    /// Partitions of many pages are walked down to what can be merged in the form that it is stored in, also where there are
+    /// deletions, be there several sstables or one of which some deletions are purged.
+    @Test
+    public void testPartsOfPartitionsWithDeletionsAreMerged() throws Throwable
+    {
+        for (int kind = 0; kind < 5; ++kind)
+            for (int sstables = 1; sstables <= 3; ++sstables)
+            {
+                createTable();
+                Content content = contentWithDeletions(1100 + 10 * kind + sstables, kind);
+                content.partitions = 3;
+                content.density = 1;
+                content.rows = 1500;
+                // Some of the ranges are long, and too many would leave nothing.
+                content.deletedRanges = Math.min(content.deletedRanges, 0.01);
+                if (sstables != 2)
+                    content.deletionTimes = new long[]{ YOUNG[0], OLD[0] };
+                for (int i = 0; i < sstables; ++i)
+                    content.sstable();
+
+                assertFewRowsAreWalked(compactCopying(), "kind " + kind + ", " + sstables + " sstables");
+            }
+    }
+
+    /// Checks that a compaction that could copy and merge what is stored has walked less than a tenth of the rows.
+    private static void assertFewRowsAreWalked(Object[] results, String what)
+    {
+        long walked = Arrays.stream(((Result) results[0]).rowsMerged).sum() - ((long[]) results[1])[2];
+        long rows = Arrays.stream(((Result) results[3]).rowsMerged).sum();
+        assertThat(rows).as(what).isGreaterThan(1000);
+        assertThat(walked).as("rows walked of %d, %s", rows, what).isLessThan(rows / 10);
+    }
+
+    /// Sstables that have deletions and little or nothing else in the partitions of many pages that another one has.
+    @Test
+    public void testDeletionsForLargePartitionsOfOthers() throws Throwable
+    {
+        for (int kind = 0; kind < 4; ++kind)
+            for (boolean purged : new boolean[]{ false, true })
+            {
+                createTable();
+                Content content = new Content(1200 + kind);
+                content.partitions = 4;
+                content.partitionDensity = content.density = 1;
+                content.rows = 1500;
+                content.smallRows = kind % 2 == 1;
+                content.sstable();
+
+                content.density = kind < 2 ? 0 : 0.03;
+                content.deletedPartitions = kind == 0 ? 1 : 0;
+                content.deletedRanges = kind == 1 ? 0.02 : 0;
+                content.deletedRows = kind == 2 ? 1 : 0;
+                content.deletedCollections = kind == 3 ? 1 : 0;
+                content.deletionTimes = purged ? OLD : YOUNG;
+                content.sstable(0, 2);
+                content.sstable(0, 3);
+
+                assertFewRowsAreWalked(compactCopying(), "kind " + kind + ", purged " + purged);
+            }
+    }
+
+    /// Any mixture of what sstables can have, some of them of another format or without a column that others have, with or
+    /// without older data in an sstable that is not compacted.
+    @Test
+    public void testRandomContents() throws Throwable
+    {
+        double[] shares = { 0, 0, 0.01, 0.1, 0.6 };
+        for (int seed = 0; seed < 16; ++seed)
+        {
+            createTable();
+            Content content = new Content(1300 + 7919 * seed);
+            Random rand = content.rand;
+            content.partitions = rand.nextInt(3) == 0 ? 200 : 6;
+            content.partitionDensity = content.partitions > 100 ? 0.8 : 1;
+            content.rows = content.partitions > 100 ? 0 : 500 + rand.nextInt(1500);
+            content.expirationTimes = rand.nextBoolean() ? LATER : new long[]{ LATER[0], YOUNG[0], OLD[0] };
+            content.deletionTimes = rand.nextBoolean() ? YOUNG : new long[]{ YOUNG[0], OLD[0] };
+            boolean haveOlder = rand.nextInt(3) == 0;
+            if (haveOlder)
+            {
+                for (int pk = 0; pk < content.partitions; pk += 2)
+                    execute("INSERT INTO %s (pk, ck, w) VALUES (?, 5, 5) USING TIMESTAMP ?", pk, (now - 3000) * 1_000_000L - pk % 3);
+                flush();
+            }
+
+            int sstables = 1 + rand.nextInt(4);
+            for (int i = 0; i < sstables; ++i)
+            {
+                content.expiring = shares[rand.nextInt(shares.length)];
+                content.deletedCells = shares[rand.nextInt(shares.length)];
+                content.deletedRows = shares[rand.nextInt(shares.length)];
+                content.deletedRanges = shares[rand.nextInt(shares.length)];
+                content.deletedPartitions = shares[rand.nextInt(shares.length)];
+                content.deletedCollections = shares[rand.nextInt(shares.length)];
+                content.largeValues = rand.nextInt(4) == 0 ? 0.01 : 0;
+                content.smallRows = rand.nextInt(3) == 0;
+                content.density = rand.nextInt(3) == 0 ? 0.02 : 0.8;
+                if (i > 0 && rand.nextInt(5) == 0)
+                    alterTable("ALTER TABLE %s ADD added" + i + " int");
+                if (i > 0 && rand.nextInt(4) == 0)
+                    DatabaseDescriptor.setSelectedSSTableFormat(BtiFormat.getInstance());
+                content.sstable();
+                DatabaseDescriptor.setSelectedSSTableFormat(TrieFormat.getInstance());
+            }
+
+            try
+            {
+                compactCopying(sstable -> sstable.getMaxTimestamp() > (now - 3000) * 1_000_000L, !haveOlder);
+            }
+            catch (Throwable t)
+            {
+                throw new AssertionError("Seed " + seed, t);
+            }
+        }
     }
 
     /// Tombstones that are old enough to be purged are copied and merged too where the table's settings are such that they
@@ -695,6 +826,32 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
         assertThat(outcomes[1]).isGreaterThan(100);
     }
 
+    /// If the time that tombstones are kept is to be ignored for some partitions, a compaction that has already started keeps
+    /// their tombstones: it does not look for them in what it copies.
+    @Test
+    public void testGcGraceIgnoredAfterStart() throws Throwable
+    {
+        createTable();
+        Content content = new Content(1600);
+        content.partitions = 4;
+        content.partitionDensity = content.density = 1;
+        content.rows = 1500;
+        content.deletedRanges = 0.01;
+        content.deletedRows = 0.3;
+        for (int i = 0; i < 2; ++i)
+            content.sstable();
+
+        AtomicBoolean isIgnored = new AtomicBoolean();
+        CompactionRealm realm = (CompactionRealm) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{ CompactionRealm.class }, (proxy, method, arguments) ->
+            method.getName().contains("IgnoreGcGrace") ? isIgnored.get() : method.invoke(cfs(), arguments));
+        Map<String, String> expected = compactWith(sources -> new CompactionController(cfs(), sources, now - GC_GRACE), () -> {});
+        long before = copied()[2];
+        assertEquals(expected, compactWith(sources -> new CompactionController(realm, sources, now - GC_GRACE), () -> isIgnored.set(true)));
+        assertThat(copied()[2] - before).isGreaterThan(1000);
+        // if it is set before
+        assertNotEquals(expected, compactWith(sources -> new CompactionController(realm, sources, now - GC_GRACE), () -> {}));
+    }
+
     /// Where something may have to be purged, the sstables of a table with counters are walked, as their deletions cannot be
     /// merged in stored form, and so are the ones of a table whose rows are cached, as the cache must not keep partitions
     /// that nothing is left of.
@@ -754,6 +911,36 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
             double tombstones = count(walking.estimatedTombstoneDropTime);
             assertThat(tombstones).isGreaterThan(1000);
             assertThat(count(copying.estimatedTombstoneDropTime)).isBetween(tombstones * 0.88, tombstones * 1.12);
+        }
+    }
+
+    /// The numbers of rows and the sizes of partitions that are merged in parts, where much of what is stored are deletions,
+    /// and where one of the sstables may have some to purge.
+    @Test
+    public void testCountsOfMergedDeletions() throws Throwable
+    {
+        for (boolean purged : new boolean[]{ false, true })
+        {
+            createTable();
+            Content content = new Content(1400);
+            content.partitions = 4;
+            content.density = 1;
+            content.rows = 3000;
+            content.smallRows = true;
+            content.deletedRows = 1;
+            content.sstable();
+            if (purged)
+                content.deletionTimes = new long[]{ YOUNG[0], YOUNG[1], YOUNG[2], OLD[0] };
+            content.sstable();
+
+            Object[] results = compactCopying();
+            assertFewRowsAreWalked(results, "purged " + purged);
+            StatsMetadata copying = ((Result) results[0]).metadata.get(0);
+            StatsMetadata walking = ((Result) results[3]).metadata.get(0);
+            assertThat((double) copying.totalRows).isBetween(walking.totalRows * 0.8, walking.totalRows * 1.2);
+            // The one is the size of what is stored, and the other of the data in it.
+            double size = walking.estimatedPartitionSize.mean();
+            assertThat((double) copying.estimatedPartitionSize.mean()).isBetween(size / 3, size * 3);
         }
     }
 

@@ -112,8 +112,10 @@ import org.apache.cassandra.utils.Throwables;
 /// ([org.apache.cassandra.db.partitions.StoredPurger]). An sstable that may need this is walked if the table has counters
 /// or a row cache, from which the partitions that nothing is left of have to be removed.
 ///
-/// A partition that has deletions of more than single cells in any of the sources is only copied or merged as a whole. It
-/// is walked if it takes more than a page, or belongs to a table with counters and is in several sources.
+/// A partition that takes more than a page is walked down to what can be copied or merged. Where it has deletions of more
+/// than single cells in any of the sources, this is what a deletion does not begin or end in the middle of, i.e. the walk
+/// also goes to the ends of deleted ranges that have more in them than fits a page. What several sources have of such a
+/// partition is always walked if the table has counters.
 ///
 /// What is copied or merged like this is not walked, and its statistics in the result are made from the ones of its
 /// sstables, except for what had to be looked at for the purge
@@ -820,6 +822,12 @@ public class CompactionTrie implements AutoCloseable
                 byte[] bytes = path.get();
                 key = key(bytes, bytes.length);
                 ignoresGcGrace = ignoresGcGrace(key);
+            }
+
+            @Override
+            public TrieTombstoneMarker.Covering remaining(TrieTombstoneMarker.Kind kind)
+            {
+                return tombstonePurger.remaining(kind);
             }
         }
 

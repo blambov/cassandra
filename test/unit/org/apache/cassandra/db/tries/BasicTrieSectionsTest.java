@@ -281,6 +281,182 @@ public class BasicTrieSectionsTest extends DeletionAwareTestBase
         sections.close();
     }
 
+    /// A cursor that says that stored tries have what it presents at each position, and skips it by walking on.
+    private static class WithStoredUnits implements BasicDeletionAwareCursor<LivePoint, DeletionMarker>
+    {
+        private final BasicDeletionAwareCursor<LivePoint, DeletionMarker> source;
+
+        WithStoredUnits(BasicDeletionAwareCursor<LivePoint, DeletionMarker> source)
+        {
+            this.source = source;
+        }
+
+        @Override
+        public long encodedPosition()
+        {
+            return source.encodedPosition();
+        }
+
+        @Override
+        public LivePoint content()
+        {
+            return source.content();
+        }
+
+        @Override
+        public DeletionMarker deletion()
+        {
+            return source.deletion();
+        }
+
+        @Override
+        public ByteComparable.Version byteComparableVersion()
+        {
+            return source.byteComparableVersion();
+        }
+
+        @Override
+        public long advance()
+        {
+            return source.advance();
+        }
+
+        @Override
+        public boolean storedUnits(StoredUnits units)
+        {
+            return true;
+        }
+
+        @Override
+        public long skipPosition(boolean anyWritten)
+        {
+            long skipped = source.encodedPosition();
+            long next;
+            do
+            {
+                next = source.advance();
+            }
+            while (Cursor.depth(next) > Cursor.depth(skipped) || Cursor.compare(next, Cursor.returnPathOf(skipped)) == 0);
+            return next;
+        }
+
+        @Override
+        public void close()
+        {
+            source.close();
+        }
+    }
+
+    /// What the consumer takes in the form that it is stored in is neither presented nor mapped, and the sections are told of
+    /// it. Everything else is mapped once, also if the consumer does not ask for it, and can then no longer be taken like that.
+    @Test
+    public void testPositionsTakenAsStoredAreNotMapped()
+    {
+        qt().forAll(lists().of(dataPointListGen()).ofSizeBetween(1, 5), integers().all(), integers().between(0, 1))
+            .checkAssert((branches, seed, canPresentStored) -> {
+                Random random = new Random(seed);
+                DeletionAwareTrie<LivePoint, DeletionMarker> source = source(branches);
+                List<Object> mapped = new ArrayList<>();
+                List<String> taken = new ArrayList<>();
+                TestSections sections = new TestSections(() -> new WithStoredUnits(source.basicCursor()),
+                                                         Function.identity(),
+                                                         point -> { mapped.add(point); return point; },
+                                                         marker -> { mapped.add(marker); return marker; })
+                {
+                    @Override
+                    protected boolean canPresentStored(boolean insideBranch)
+                    {
+                        assertTrue(insideBranch);
+                        return canPresentStored == 1;
+                    }
+
+                    @Override
+                    protected void onStoredTaken(boolean insideBranch, byte[] path, int length, boolean anyWritten)
+                    {
+                        assertTrue(insideBranch);
+                        taken.add(length + " " + path[length - 1] + " " + anyWritten);
+                    }
+                };
+
+                List<Object> expected = new ArrayList<>();
+                List<String> expectedTaken = new ArrayList<>();
+                StoredUnits units = new StoredUnits();
+                assertTrue(sections.hasNext());
+                BasicDeletionAwareCursor<LivePoint, DeletionMarker> section = sections.next(boundary -> false).basicCursor();
+                try (WithStoredUnits walk = new WithStoredUnits(source.basicCursor()))
+                {
+                    long position = walk.encodedPosition();
+                    while (!Cursor.isExhausted(position))
+                    {
+                        assertEquals(position, section.encodedPosition());
+                        int depth = Cursor.depth(position);
+                        if (!Cursor.isOnReturnPath(position))
+                        {
+                            // The roots of the branches are mapped when the walk reaches them.
+                            boolean canBeTaken = canPresentStored == 1 && depth > prefix(0).length;
+                            assertEquals(canBeTaken, section.storedUnits(units));
+                            if (canBeTaken && random.nextInt(4) == 0)
+                            {
+                                boolean anyWritten = random.nextBoolean();
+                                expectedTaken.add(depth + " " + (byte) Cursor.incomingTransition(position) + " " + anyWritten);
+                                position = walk.skipPosition(anyWritten);
+                                assertEquals(position, section.skipPosition(anyWritten));
+                                continue;
+                            }
+                        }
+
+                        LivePoint content = BasicCursor.content(walk, position);
+                        DeletionMarker deletion = BasicDeletionAwareCursor.deletion(walk, position);
+                        if (content != null && !isBoundary(content))
+                            expected.add(content);
+                        if (deletion != null)
+                            expected.add(deletion);
+                        for (int i = random.nextInt(3); i > 0; --i)
+                        {
+                            // Content is mapped before a deletion if both are left for the walk to map when it goes on.
+                            boolean asksForContent = random.nextBoolean() || deletion != null;
+                            if (asksForContent)
+                                assertEquals(content, section.content());
+                            if (!asksForContent || random.nextBoolean())
+                                assertEquals(deletion, section.deletion());
+                            assertFalse(section.storedUnits(units));
+                        }
+                        position = walk.advance();
+                        section.advance();
+                    }
+                }
+                assertTrue(Cursor.isExhausted(section.encodedPosition()));
+                assertFalse(sections.hasNext());
+                assertEquals(expected, mapped);
+                assertEquals(expectedTaken, taken);
+                sections.close();
+            });
+    }
+
+    /// A branch inside another is rejected when the walk goes past its root, as sections do not end there.
+    @Test
+    public void testBranchInsideAnother()
+    {
+        DeletionAwareTrie<LivePoint, DeletionMarker> inner = source(List.of(List.of(new LivePoint(at(3), 5))));
+        DeletionAwareTrie<LivePoint, DeletionMarker> source = DeletionAwareTrie.<LivePoint, DeletionMarker>singleton(ByteComparable.EMPTY, VERSION, new LivePoint(ByteComparable.EMPTY, BOUNDARY - 1))
+                                                                               .mergeWith(inner,
+                                                                                          (a, b) -> { throw new AssertionError(); },
+                                                                                          (a, b) -> { throw new AssertionError(); },
+                                                                                          (deletion, live) -> live,
+                                                                                          false);
+        for (boolean asksForContent : new boolean[]{ false, true })
+        {
+            TestSections sections = new TestSections(source);
+            assertTrue(sections.hasNext());
+            BasicDeletionAwareCursor<LivePoint, DeletionMarker> section = sections.next(boundary -> true).basicCursor();
+            for (int i = 0; i < prefix(0).length; ++i)
+                section.advance();
+            assertThatThrownBy(() -> { if (asksForContent) section.content(); else section.advance(); }).isInstanceOf(IllegalArgumentException.class)
+                                                                                                     .hasMessageContaining("inside another");
+            sections.close();
+        }
+    }
+
     /// Content that is not in a branch is rejected, as it would not be in any section.
     @Test
     public void testContentOutsideBranches()

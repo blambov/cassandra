@@ -321,6 +321,12 @@ interface Cursor<T> extends BasicCursor<T>
         return depthPart | ((transitionXored << TRANSITION_SHIFT) & TRANSITION_MASK);
     }
 
+    /// The position on the return path of the given one, which must not be on it.
+    static long returnPathOf(long encodedPosition)
+    {
+        return encodedPosition | ON_RETURN_PATH_BIT;
+    }
+
     /// Returns a position that can be used to skip over the given branch, to be given to [#skipTo].
     /// Note that this can only work when the returned encoded position is a valid `skipTo` position for the current
     /// state, i.e. where its depth is at the cursor's current depth or below, and the transition is after the last
@@ -383,6 +389,14 @@ interface Cursor<T> extends BasicCursor<T>
         return skipTo(positionForSkippingBranch(encodedPosition()));
     }
 
+    /// If everything that this cursor presents at the current position, below it and on its return path is what a stored
+    /// trie has there, as it is, returns the cursor of that trie, which is at the position too. Otherwise returns null,
+    /// which is the default. In contrast to [#storedBranch], this includes the content of the position, and it is also
+    /// given for a deletion branch. The returned cursor is only to be used to read this, and must not be moved.
+    default OnDiskCursor<?> storedUnit()
+    {
+        return null;
+    }
 
     /// A version of [#skipTo] which checks if the requested position is ahead of the cursor's current position and only
     /// advances if it is. This can only be used if the [#skipTo] instruction is issued from a position that is behind

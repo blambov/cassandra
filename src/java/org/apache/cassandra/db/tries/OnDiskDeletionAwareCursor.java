@@ -56,7 +56,8 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
         // A deletion branch is written by the same walk as the trie it is in, and thus has the same child order. Its
         // content is read with the context that this node gives to what is below it.
         return new OnDiskRangeCursor<>(deletionDeserializer, rebuffererFactory, byteComparableVersion, direction, childOrder, root,
-                                       contexts, contexts != null ? contextOffset(contextBelowPosition()) : 0);
+                                       contexts, contexts != null ? contextOffset(contextBelowPosition()) : 0,
+                                       storedFormat);
     }
 
     @Override

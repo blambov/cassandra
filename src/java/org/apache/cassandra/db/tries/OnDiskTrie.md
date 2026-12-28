@@ -710,8 +710,10 @@ below the current position is a branch of that trie, presented as it is. A curso
 gives what its source gives for a branch that none of its other sources has anything in, and that no deletion of
 another source covers; an intersection for a branch that is wholly inside it; the view of a deletion-aware trie as a
 basic one where the walk is not inside a deletion branch, which includes the root of one: that whole deletion branch
-is then taken with the rest. Views that change what they present give nothing. The trie writer asks at every position,
-after the position's own content is dealt with, and takes what it is offered if it can:
+is then taken with the rest. Inside a deletion branch, the view gives the branches of the live trie that are between the
+deletions. Views that change what they present give nothing. The trie writer asks at every position, after the position's
+own content is dealt with, and takes what it is offered if it can (inside a deletion branch only if the form of the
+content says that all tries have their deletion branches at the same positions, as nothing taken there may have one):
 
 - A branch that was written as a whole is one piece of the file that ends with the node listing the children of the
   position. That it is one, with nothing else in it, is what the absence of a scattered marker, a span node and a
@@ -846,8 +848,17 @@ belongs to has below it in the live branch, which is where a writer has it.
   the oldest. In the second case, the branches of all sources between two markers are merged like those of a trie
   without deletions.
 
-This is done for units that have the deletion branches as a whole. Where these begin above the node whose units are
-taken, as in the partitions that do not fit a page, the merge remains a walk.
+A deletion branch can also be too large for a unit, as in a partition that does not fit a page. It is walked, and at each
+of its positions the writer asks the cursor for what the stored tries have there (`BasicDeletionAwareCursor.storedUnits`):
+each of them can have a unit of its live trie, a unit of the deletion branch, whose nodes are elsewhere, and a deletion
+that applies where the position begins. The merger makes one unit for each of the two tries that are being written
+(`StoredDeletionAwareBranchMerger.mergeInside`), and the walk goes on after the position (`skipPosition`).
+
+This is only done if in every source the deletion that applies after the position is the one that applies before it, i.e.
+if all ranges that begin in the units also end there. The walk is then as if there had been no deletions at the position:
+the ones that are open remain so, in the sources, in the merge and in what is written. The last marker of a unit of the
+deletion branch tells this. A position that has only one end of a range below it is walked, down to where this is not so
+any more. As with the nodes of several tries, positions of a depth at which this was in vain are left alone for a while.
 
 ## Range and deletion-aware tries
 

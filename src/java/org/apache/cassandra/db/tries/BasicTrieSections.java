@@ -72,9 +72,13 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
     private long position;
     /// The path of the position of the source, which has as many bytes as the position is deep.
     private byte[] path = new byte[64];
-    /// The mapped content and deletion of the position of the source.
+    /// The mapped content and deletion of the position of the source, unless they are still to be mapped. Inside a branch
+    /// they are read and mapped when they are first asked for, or when the walk goes on from the position: what the
+    /// consumer takes as it is stored ([Section#storedUnits]) is neither.
     private T content;
     private D deletion;
+    private boolean contentToMap;
+    private boolean deletionToMap;
     /// The depth of the root of the branch that the source is in, -1 if it is not in one.
     private int branchDepth = -1;
     /// The depth of the position above the branches of which the consumer has last taken children as they are
@@ -248,6 +252,7 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
     /// reached the root of a branch that the section ends before, in which case [#atNextBoundary] is set.
     private long advanceInSection(BasicCursor.TransitionsReceiver receiver, SectionEnd<? super T> end)
     {
+        mapPosition();
         long next;
         if (receiver != null)
         {
@@ -283,6 +288,13 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
         if (depth > 0)
             setPathByte(depth - 1, Cursor.incomingTransition(next));
 
+        if (branchDepth >= 0)
+        {
+            contentToMap = true;
+            deletionToMap = true;
+            return next;
+        }
+
         T sourceContent = BasicCursor.content(source, next);
         D sourceDeletion = BasicDeletionAwareCursor.deletion(source, next);
         if (sourceContent != null && isBoundary(sourceContent))
@@ -301,6 +313,39 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
             deletion = sourceDeletion != null ? mapDeletion(sourceDeletion) : null;
         }
         return next;
+    }
+
+    /// The mapped content of the position of the source.
+    private T mappedContent()
+    {
+        if (contentToMap)
+        {
+            contentToMap = false;
+            T sourceContent = BasicCursor.content(source, position);
+            if (sourceContent != null && isBoundary(sourceContent))
+                throw new IllegalArgumentException("The trie has a branch that its sections are made of inside another, at " + Cursor.toString(position));
+            content = sourceContent != null ? mapContent(sourceContent) : null;
+        }
+        return content;
+    }
+
+    /// The mapped deletion of the position of the source.
+    private D mappedDeletion()
+    {
+        if (deletionToMap)
+        {
+            deletionToMap = false;
+            D sourceDeletion = BasicDeletionAwareCursor.deletion(source, position);
+            deletion = sourceDeletion != null ? mapDeletion(sourceDeletion) : null;
+        }
+        return deletion;
+    }
+
+    /// Maps what the position of the source has before the walk goes on from it.
+    private void mapPosition()
+    {
+        mappedContent();
+        mappedDeletion();
     }
 
     /// The cursor of a section. It starts at the root, descends along the path of the root of the section's first
@@ -342,13 +387,13 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
         @Override
         public T content()
         {
-            return followingSource() && !done ? content : null;
+            return followingSource() && !done ? mappedContent() : null;
         }
 
         @Override
         public D deletion()
         {
-            return followingSource() && !done ? deletion : null;
+            return followingSource() && !done ? mappedDeletion() : null;
         }
 
         @Override
@@ -404,6 +449,7 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
         {
             // The consumer skips what it was given by storedBranch at this position.
             assert followingSource() && !done && offeredStored != null;
+            mapPosition();
             onStoredTaken(branchDepth >= 0, path, Cursor.depth(position), true);
             offeredStored = null;
             sectionPosition = movedInSection(source.skipBranch(), end);
@@ -435,6 +481,28 @@ public abstract class BasicTrieSections<T, D extends RangeState<D>> implements C
                 takenAboveBranchesDepth = Cursor.depth(position);
             onStoredTaken(branchDepth >= 0, path, Cursor.depth(position), anyWritten);
             source.storedChildrenTaken(kept0, kept1, kept2, kept3, anyWritten);
+        }
+
+        /// What the consumer takes like this is not mapped, so it has to do this before it asks for the content or the
+        /// deletion of the position.
+        @Override
+        public boolean storedUnits(StoredUnits units)
+        {
+            return contentToMap && deletionToMap && !done && canPresentStored(true) && source.storedUnits(units);
+        }
+
+        @Override
+        public long skipPosition(boolean anyWritten)
+        {
+            assert contentToMap && deletionToMap && !done;
+            contentToMap = false;
+            deletionToMap = false;
+            content = null;
+            deletion = null;
+            onStoredTaken(true, path, Cursor.depth(position), anyWritten);
+            sectionPosition = movedInSection(source.skipPosition(anyWritten), end);
+            done = Cursor.isExhausted(sectionPosition);
+            return sectionPosition;
         }
 
         @Override

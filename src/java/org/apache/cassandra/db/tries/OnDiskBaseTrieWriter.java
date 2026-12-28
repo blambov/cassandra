@@ -314,10 +314,38 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     /// Where each of the units that it has made ends.
     private final int[] mergedEnds = new int[256];
 
-    /// For each depth, the number of positions for which nothing is tried after an attempt to make a node from
-    /// the nodes of stored tries was in vain, and how many of them are left (see [#triesStoredNode]).
-    private byte[] storedNodeSkips = new byte[32];
-    private byte[] storedNodeSkipsLeft = new byte[32];
+    /// Decides where something is tried that costs more than the walk of a position does if it is in vain. Whether it is goes
+    /// by the depth of the positions more than by anything else, so after every attempt that was in vain twice as many
+    /// positions of that depth are left alone as after the one before, up to 63.
+    static final class Attempts
+    {
+        /// For each depth, the number of positions that are left alone after the last attempt, and how many of them are left.
+        private byte[] skips = new byte[32];
+        private byte[] skipsLeft = new byte[32];
+
+        /// Whether to make an attempt at a position with the given depth.
+        boolean tries(int depth)
+        {
+            if (depth >= skips.length)
+            {
+                skips = Arrays.copyOf(skips, depth * 2);
+                skipsLeft = Arrays.copyOf(skipsLeft, depth * 2);
+            }
+            if (skipsLeft[depth] == 0)
+                return true;
+            --skipsLeft[depth];
+            return false;
+        }
+
+        /// Notes what came of an attempt that [#tries] allowed.
+        void tried(int depth, boolean successful)
+        {
+            skipsLeft[depth] = skips[depth] = (byte) (successful ? 0 : Math.min(skips[depth] * 2 + 1, 63));
+        }
+    }
+
+    /// The attempts to make a node from the nodes of stored tries, see [#triesStoredNode].
+    private final Attempts storedNodeAttempts = new Attempts();
     /// Of the last position that all stored tries were found to be inside chains at, its depth, and the one below it
     /// where the first of these chains leads to something that can be taken.
     private int storedChainsStart;
@@ -329,9 +357,8 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     /// costs more than the walk of a position does, so nothing is tried where nothing can come of it:
     /// - inside the chains of the tries, and
     /// - where it was in vain before, because the sources of the walk are not stored tries or because what they have
-    ///   cannot be merged. This goes by the depth of the positions more than by anything else, so after every such
-    ///   attempt twice as many positions of that depth are left alone as after the one before, up to 63. If what the
-    ///   last node had could not be merged, finding chains, which may lead to something like it, is in vain as well.
+    ///   cannot be merged (see [Attempts]). If what the last node had could not be merged, finding chains, which may lead to
+    ///   something like it, is in vain as well.
     ///
     /// What is not tried is walked, and the branches that one of the tries has are still taken one by one.
     boolean triesStoredNode()
@@ -340,23 +367,14 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             return false;
         // The walk has reached the end of the chains, or left them.
         storedChainsEnd = 0;
-
-        if (keyPos >= storedNodeSkips.length)
-        {
-            storedNodeSkips = Arrays.copyOf(storedNodeSkips, keyPos * 2);
-            storedNodeSkipsLeft = Arrays.copyOf(storedNodeSkipsLeft, keyPos * 2);
-        }
-        if (storedNodeSkipsLeft[keyPos] == 0)
-            return true;
-        --storedNodeSkipsLeft[keyPos];
-        return false;
+        return storedNodeAttempts.tries(keyPos);
     }
 
     /// Notes what came of an attempt that [#triesStoredNode] allowed: whether something was taken. Not to be called where
     /// what there is could be merged but for being too long, or not a piece: that says nothing about other positions.
     void triedStoredNode(boolean taken)
     {
-        storedNodeSkipsLeft[keyPos] = storedNodeSkips[keyPos] = (byte) (taken ? 0 : Math.min(storedNodeSkips[keyPos] * 2 + 1, 63));
+        storedNodeAttempts.tried(keyPos, taken);
     }
 
     /// Makes the node of the position that the walk is at from the nodes that the given cursors of stored tries
@@ -583,6 +601,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             for (long left = storedNodeShared[word]; left != 0; left &= left - 1)
             {
                 int transition = word * 64 + Long.numberOfTrailingZeros(left);
+                int units = 0;
                 long total = 0;
                 long longest = 0;
                 for (int s = 0; s < count; ++s)
@@ -597,10 +616,11 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
                         break;
                     }
                     long length = sourceEnds[s][index] - start;
+                    ++units;
                     total += length;
                     longest = Math.max(longest, length);
                 }
-                if (longest == 0 || merger.isExpectedToExceed(maxLength, total))
+                if (longest == 0 || merger.isExpectedToExceed(maxLength, units, total))
                     continue;
                 selected |= 1L << transition;
                 bytes += longest;
@@ -700,13 +720,17 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     /// walk takes branches from the same few tries over and over.
     private byte useOf(OnDiskCursor<?> source)
     {
-        Object sourceFormat = source.storedFormat;
+        return source.contentStyle == contentStyle ? useOf(source.storedFormat) : NOT_USABLE;
+    }
+
+    private byte useOf(Object sourceFormat)
+    {
         for (int i = 0; i < knownFormatCount; ++i)
             if (knownFormats[i] == sourceFormat)
                 return knownFormatUses[i];
 
         Object format = nodeWriter.serializer.storedFormat();
-        byte use = format == null || source.contentStyle != contentStyle || !format.equals(sourceFormat) ? NOT_USABLE
+        byte use = format == null || !format.equals(sourceFormat) ? NOT_USABLE
                    : nodeWriter.serializer.needsMerger(sourceFormat) ? ONLY_MERGED
                    : TAKEN_OR_MERGED;
         if (knownFormatCount < knownFormats.length)
@@ -715,6 +739,26 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             knownFormatUses[knownFormatCount++] = use;
         }
         return use;
+    }
+
+    /// Whether what a trie has whose live content is stored in the given form can be given to the serializer's merger.
+    final boolean canBeMerged(Object sourceFormat)
+    {
+        return useOf(sourceFormat) != NOT_USABLE;
+    }
+
+    /// Takes the first `length` of the given bytes, which are a unit (see [OnDiskNodeWriter#attachUnits]), as what the trie has
+    /// at the position that the walk is at, and below it. The walk must not have given anything for the position, nor give
+    /// anything at or below it afterwards.
+    final void attachUnit(byte[] bytes, int length) throws IOException
+    {
+        int transition = keyBytes[keyPos - 1] & 0xFF;
+        unitTransitions[0] = (byte) transition;
+        mergedEnds[0] = length;
+        resetPathLength(keyPos - 1);
+        nodeWriter.attachUnits(nodeAtCurrentPosition(), bytes, unitTransitions, mergedEnds, 1, false);
+        addPathByte(transition);
+        nodeWriter.serializer.storedMerged(keyBytes, keyPos, length);
     }
 
     private boolean hasContentAtCurrentPosition()

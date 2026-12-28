@@ -160,6 +160,12 @@ interface VerificationCursor
         }
 
         @Override
+        public OnDiskCursor<?> storedUnit()
+        {
+            return source.storedUnit();
+        }
+
+        @Override
         public int storedSources(OnDiskCursor<?>[] sources, int offset)
         {
             return source.storedSources(sources, offset);

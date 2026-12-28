@@ -551,8 +551,9 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
         public OnDiskCursor<?> storedBranch()
         {
             // The deletion branches at and below the position are part of what the source has there. Under the root of
-            // one, the deletions are presented with the live data, and nothing below is as the source has it.
-            return state == State.C1_ONLY || isDeletionBranchRoot() ? c1.storedBranch() : null;
+            // one, the deletions are presented with the live data, and what is below a position is only as the source
+            // has it in its live trie if the deletion branch has nothing there.
+            return state == State.C1_ONLY || state == State.AT_C1 || isDeletionBranchRoot() ? c1.storedBranch() : null;
         }
 
         private boolean isDeletionBranchRoot()
@@ -563,6 +564,8 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
         @Override
         public long skipBranch()
         {
+            if (state == State.AT_C1)
+                return checkOrder(c1.skipBranch(), c2.encodedPosition());
             if (state != State.C1_ONLY && !isDeletionBranchRoot())
                 throw new UnsupportedOperationException();
             return leaveC2(c1.skipBranch());
@@ -580,6 +583,63 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
             if (state != State.C1_ONLY)
                 throw new UnsupportedOperationException();
             c1.storedChildrenTaken(kept0, kept1, kept2, kept3, anyWritten);
+        }
+
+        @Override
+        public boolean storedUnits(StoredUnits units)
+        {
+            return storedUnits(units, true, c2 != null ? c2.precedingState() : null);
+        }
+
+        @Override
+        public boolean storedUnits(StoredUnits units, boolean isAtPosition, D covering)
+        {
+            OnDiskCursor<?> live = null;
+            OnDiskCursor<?> deletions = null;
+            if (!isAtPosition)
+            {
+                // What is known of the trie is known of its deletion branch, wherever in it that cursor is.
+                deletions = c2 != null ? c2.storedUnit() : null;
+                units.add(null, null, deletions != null ? deletions.unitFormat() : null, covering);
+                return true;
+            }
+
+            // The deletion branch that begins at a position is a part of what the live trie has there.
+            if (isDeletionBranchRoot())
+                return false;
+            // Nor can it be told what there is if the deletion branch only has something on the return path of the position.
+            if (state == State.AT_C1 && Cursor.compare(DepthAdjustedCursor.toAdjustedDepth(c2.encodedPosition(), c2rootPosition),
+                                                       Cursor.returnPathOf(currentPosition)) == 0)
+                return false;
+            if (state != State.AT_C2)
+            {
+                live = c1.storedUnit();
+                if (live == null)
+                    return false;
+            }
+            if (state == State.AT_C2 || state == State.AT_BOTH)
+            {
+                deletions = c2.storedUnit();
+                if (deletions == null)
+                    return false;
+            }
+            units.add(live, deletions, (live != null ? live : deletions).unitFormat(), covering);
+            return true;
+        }
+
+        @Override
+        public long skipPosition(boolean anyWritten)
+        {
+            boolean skipsC2 = state == State.AT_C2 || state == State.AT_BOTH;
+            long c1pos = state != State.AT_C2 ? skipPosition(c1) : c1.encodedPosition();
+            if (state == State.C1_ONLY)
+                return inC1Only(c1pos);
+            return checkOrder(c1pos, skipsC2 ? skipPosition(c2) : c2.encodedPosition());
+        }
+
+        private static long skipPosition(Cursor<?> cursor)
+        {
+            return cursor.skipTo(Cursor.positionForSkippingBranch(cursor.encodedPosition()));
         }
     }
 
