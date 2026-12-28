@@ -109,6 +109,7 @@ public class SplittingSizeTieredCompactionWriter extends CompactionAwareWriter
                          .setPendingRepair(pendingRepair)
                          .setTransientSSTable(isTransient)
                          .setTableMetadataRef(realm.metadataRef())
+                         .setFilterSources(nonExpiredSSTables)
                          .setMetadataCollector(new MetadataCollector(allSSTables, realm.metadata().comparator))
                          .setSerializationHeader(SerializationHeader.make(realm.metadata(), nonExpiredSSTables))
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())

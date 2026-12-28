@@ -66,6 +66,7 @@ import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FilterFactory;
@@ -564,6 +565,12 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
         }
     }
 
+    @Override
+    protected void completeFilter()
+    {
+        indexWriter.completeFilter();
+    }
+
     protected void invalidateCacheAtPreviousBoundary(FileHandle dfile, long newBoundary)
     {
         if (lastEarlyOpenLength != 0 && newBoundary > lastEarlyOpenLength)
@@ -579,6 +586,7 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
         protected final Set<Component> components;
 
         protected final IFilter bf;
+        private boolean filterCompleted;
 
         protected AbstractIndexWriter(Builder<?, ?, ?, ?> b)
         {
@@ -586,10 +594,29 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
             this.metadata = b.getTableMetadataRef();
             this.components = b.getComponents();
 
-            bf = FilterFactory.getFilterForWrite(b.getKeyCount(), b.getTableMetadataRef().getLocal().params.bloomFilterFpChance, b.getOperationType());
+            TableMetadata tableMetadata = metadata.getLocal();
+            bf = FilterFactory.getFilterForWrite(b.getKeyCount(),
+                                                 tableMetadata.params.bloomFilterFpChance,
+                                                 b.getOperationType(),
+                                                 tableMetadata.partitioner,
+                                                 b.getSourceFilters());
         }
 
-        protected void flushBf()
+        /**
+         * Completes and saves the filter, because it can have a lot of data that is not needed after that, and the writer
+         * may have to wait for others before it is finished.
+         */
+        public void completeFilter()
+        {
+            if (filterCompleted)
+                return;
+
+            bf.complete();
+            flushBf();
+            filterCompleted = true;
+        }
+
+        private void flushBf()
         {
             if (components.contains(Components.FILTER))
             {
@@ -610,7 +637,7 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
 
         protected void doPrepare()
         {
-            flushBf();
+            completeFilter();
         }
 
         @Override

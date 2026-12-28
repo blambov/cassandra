@@ -1138,6 +1138,11 @@ public enum CassandraRelevantProperties
      * can select the compressor dynamically.
      */
     SSTABLE_COMPRESSION_SELECTOR_CLASS("cassandra.sstable.compression.selector.class", DefaultCompressionSelector.class.getName()),
+    /**
+     * The type of partition key filter to create for sstables, "bloom" or "quotient". Existing filter files of both types
+     * are readable regardless of this setting.
+     */
+    SSTABLE_FILTER_TYPE("cassandra.sstable.filter_type", "bloom"),
     SSTABLE_FORMAT_DEFAULT("cassandra.sstable.format.default"),
     SSTABLE_FORMAT_STREAM_NEW_CHECKSUMS("cassandra.sstable.format.stream_new_checksums", "false"),
 

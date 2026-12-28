@@ -178,6 +178,7 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
     public SSTableReader openFinalEarly()
     {
         // we must ensure the data is completely flushed to disk
+        indexWriter.completeFilter();
         indexWriter.complete(); // This will be called by completedPartitionIndex() below too, but we want it done now to
         // ensure outstanding openEarly actions are not triggered.
         dataWriter.sync();
@@ -235,6 +236,7 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
 
         @Nullable
         private final TableMetrics tableMetrics;
+        private long inFlightFilterMemory;
 
         // Encryption-only metadata handed to the index FileHandle builders when encryption is enabled;
         // the builders keep this same instance until FileHandle.Builder.complete() takes its own shared
@@ -328,13 +330,29 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
             //    The BF memory usage is tracked via Tracker.
             // 3. A new sstable is first created here if early-open is not enabled.
             tableMetrics = DatabaseDescriptor.getSSTablePreemptiveOpenIntervalInMiB() <= 0 ? ColumnFamilyStore.metricsForIfPresent(metadata.id) : null;
-            if (tableMetrics != null && bf != null)
-                tableMetrics.inFlightBloomFilterOffHeapMemoryUsed.getAndAdd(bf.offHeapSize());
+            updateInFlightFilterMemory(bf.offHeapSize());
+        }
+
+        /** Quotient filters grow while keys are added. */
+        private void updateInFlightFilterMemory(long size)
+        {
+            if (tableMetrics == null || size == inFlightFilterMemory)
+                return;
+            tableMetrics.inFlightBloomFilterOffHeapMemoryUsed.getAndAdd(size - inFlightFilterMemory);
+            inFlightFilterMemory = size;
+        }
+
+        @Override
+        public void completeFilter()
+        {
+            super.completeFilter();
+            updateInFlightFilterMemory(bf.offHeapSize());
         }
 
         public long append(DecoratedKey key, AbstractRowIndexEntry indexEntry) throws IOException
         {
             bf.add(key);
+            updateInFlightFilterMemory(bf.offHeapSize());
             long position;
             if (indexEntry.isIndexed())
             {
@@ -431,7 +449,7 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
 
         protected void doPrepare()
         {
-            flushBf();
+            completeFilter();
 
             complete();
 
@@ -485,8 +503,7 @@ public class BtiTableWriter extends SortedTableWriter<BtiFormatPartitionWriter, 
         @Override
         protected Throwable doPostCleanup(Throwable accumulate)
         {
-            if (tableMetrics != null && bf != null)
-                tableMetrics.inFlightBloomFilterOffHeapMemoryUsed.getAndAdd(-bf.offHeapSize());
+            updateInFlightFilterMemory(0);
             return Throwables.close(accumulate, bf, partitionIndex, rowIndexWriter, partitionIndexWriter, indexEncryptionMetadata);
         }
     }

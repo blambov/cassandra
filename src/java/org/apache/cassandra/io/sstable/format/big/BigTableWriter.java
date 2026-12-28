@@ -226,6 +226,7 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
         // we must ensure the data is completely flushed to disk
         dataWriter.sync();
         indexWriter.writer.sync();
+        indexWriter.completeFilter();
 
         return openFinal(SSTableReader.OpenReason.EARLY);
     }
