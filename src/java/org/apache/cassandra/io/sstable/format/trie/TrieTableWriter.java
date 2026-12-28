@@ -1268,7 +1268,8 @@ public class TrieTableWriter extends SSTableWriter
     private DecoratedKey endKey(DeletionAwareTrie<Object, TrieTombstoneMarker> trie, Direction direction)
     {
         IPartitioner partitioner = getPartitioner();
-        var keys = new TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<Object, TrieTombstoneMarker, DecoratedKey>(trie, direction, TrieBackedPartition.IS_PARTITION_BOUNDARY)
+        TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<Object, TrieTombstoneMarker, DecoratedKey> keys =
+        new TrieTailsIterator.DeletionAwareWithoutCoveringDeletions<>(trie, direction, TrieBackedPartition.IS_PARTITION_BOUNDARY)
         {
             @Override
             protected DecoratedKey mapContent(Object content, DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie, byte[] bytes, int byteLength)
