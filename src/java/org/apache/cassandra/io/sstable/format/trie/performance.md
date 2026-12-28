@@ -56,27 +56,35 @@ The methods of the first two say which key is read:
 `MajorCompactionBench` flushes after every `count / sstables` rows, which are consecutive ones. With `overlap=0` the
 sstables have different rows: of single-row partitions each sstable has its own, and of wider ones each has a run of
 the rows of every partition. With `overlap=1` every sstable has the same `count / sstables` rows, so that the
-compaction merges every row, and with `overlap=0.5` each has half of the rows of the one before it. `cursors=false` makes compaction read the sstables of `big` and `bti` through iterators
-of rows instead of through the cursors it uses for them by default. `tries=false` makes it read and write the sstables
-of the trie format as rows too, through iterators, instead of merging their tries, which it does by default. With
-`deleted=D` every sstable but the first also deletes the share `D` of the rows of the one before it, one row at a
-time and spread evenly among them, so that the compaction has deletions to apply to the data of other sstables: of
-single-row partitions these are partitions that one sstable has a row of and the next one a deletion, and wider
-partitions get a deletion branch in every sstable but the first. `otherFormat=F` writes every second sstable in the
-format `F`, and `resultFormat=F` makes the compaction write `F`, i.e. convert what it compacts. With
-`separatePartitions=true` every partition is written to one sstable only, so that the sstables have different
-partitions of `rowsPerPartition` rows each in place of a run of the rows of every partition (this changes nothing
-for single-row partitions), and with `separateRanges=true` the partitions are also written in the order of their
-tokens, so that every sstable has a range of tokens of its own, as the sstables of a level or of the shards of a
-compaction strategy do. `stringKeys=true` makes `userid` a `text`, with keys of 5 to 30 characters, so that
-what a partition has is at a different depth of the tries for every one. `bloomFilterFpChance=1` gives the table no
-bloom filter, and `copyBranches=false` stops a compaction that is done with tries from copying what only one of its
-sources has as that source stores it, and from merging what several of them have in that form, which it does by
-default. An iteration is one compaction. After it the table is emptied and given the sstables it had,
-from hard links to a snapshot, and their files are read once: a node drops the files of the sstables that it has
-compacted from the page cache of the operating system, and these are the same files, so without this every
-compaction would read its sources from the disk. (The entries before 2026-12-24 were measured without it.) A trial
-prints the sizes of what it compacts and of the result, and the data file breakdown of a result of the trie format.
+compaction merges every row, and with `overlap=0.5` each has half of the rows of the one before it. `cursors=false`
+makes compaction read the sstables of `big` and `bti` through iterators of rows instead of through the cursors it uses
+for them by default. `tries=false` makes it read and write the sstables of the trie format as rows too, through
+iterators, instead of merging their tries, which it does by default. With `deleted=D` every sstable but the first also
+deletes the share `D` of the rows of the one before it, one row at a time and chosen at random, so that the compaction
+has deletions to apply to the data of other sstables: of single-row partitions these are partitions that one sstable
+has a row of and the next one a deletion, and wider partitions get a deletion branch in every sstable but the first.
+(For the entries before 2026-12-28 every so many rows were deleted, which in wide partitions were all rows of some
+and none of the others.) With `rowsPerDeletion=N` these are deletions of ranges of `N` rows. `deletedCells=D`
+deletes the values of the rows in place of the rows, and `deletedPartitions=D` deletes partitions, before the
+sstable's own rows of them are written. With `ttl=T` the share `expiring` of the rows (all, by default) is written
+to expire after `T` seconds, and the compactions wait for that if it takes less than a minute. `gcGraceSeconds=0`
+makes them purge the deletions and what has expired, which they do not do with the default of ten days.
+`mapEntries=N` gives every row a map of `N` entries that is written whole, i.e. with a deletion of the map that was
+there before. `otherFormat=F` writes every second sstable in the format `F`, and `resultFormat=F` makes the
+compaction write `F`, i.e. convert what it compacts. With `separatePartitions=true` every partition is written to
+one sstable only, so that the sstables have different partitions of `rowsPerPartition` rows each in place of a run
+of the rows of every partition (this changes nothing for single-row partitions), and with `separateRanges=true` the
+partitions are also written in the order of their tokens, so that every sstable has a range of tokens of its own,
+as the sstables of a level or of the shards of a compaction strategy do. `stringKeys=true` makes `userid` a `text`,
+with keys of 5 to 30 characters, so that what a partition has is at a different depth of the tries for every one.
+`bloomFilterFpChance=1` gives the table no bloom filter, and `copyBranches=false` stops a compaction that is done
+with tries from copying what only one of its sources has as that source stores it, and from merging what several of
+them have in that form, which it does by default. An iteration is one compaction. After it the table is emptied and
+given the sstables it had, from hard links to a snapshot, and their files are read once: a node drops the files of
+the sstables that it has compacted from the page cache of the operating system, and these are the same files, so
+without this every compaction would read its sources from the disk. (The entries before 2026-12-24 were measured
+without it.) A trial prints the sizes of what it compacts and of the result, and the data file breakdown of a
+result of the trie format.
 
 Besides the JMH results, every trial prints to its standard error the time the writes took (`... done in`), the size of
 the memtable, the time of the flush (`Flushed in`), the number and total size of the sstables, and the size of each of
@@ -92,7 +100,7 @@ from the files, and can be run on its own on the data files that it is given as 
 
 Not measured: reads that go to the disk (the data is small enough to stay cached), compressed tables, reads of
 deleted data or of more than one sstable, rows with large columns, how fast rows with more than one column are read
-(only their size is recorded), and compactions that purge data, run on several threads or take more than four sstables.
+(only their size is recorded), and compactions that run on several threads or take more than four sstables.
 
 ## How to run
 
@@ -183,6 +191,13 @@ Of sstables with the same rows, with the data files mapped, which takes about 25
 
 ```bash
 ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=4000000 -p rowsPerPartition=1,1000 -p overlap=1 -p stringKeys=false,true -p sstableFormat=trie,bti -wi 3 -i 8 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
+```
+
+With rows deleted that another sstable has, where the deletions stay and where they are purged (the other parameters for
+deletions and expiring rows are given in the same way):
+
+```bash
+ant microbench -Dbenchmark.name=instance.MajorCompactionBench -Djmh.args="-p count=2000000 -p rowsPerPartition=1,1000 -p deleted=0.1 -p gcGraceSeconds=-1,0 -p sstableFormat=trie,bti -wi 3 -i 5 -jvmArgsAppend '$TRIAL_JVM -Dcassandra.settings.disk_access_mode=mmap'"
 ```
 
 The same data written with nothing placed to fit pages, for the sizes and the pages that reads touch, which are to be

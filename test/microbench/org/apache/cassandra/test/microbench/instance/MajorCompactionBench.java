@@ -24,8 +24,12 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.SplittableRandom;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+
+import com.google.common.util.concurrent.Uninterruptibles;
+import org.apache.commons.lang3.ArrayUtils;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -97,6 +101,35 @@ public class MajorCompactionBench extends SimpleTableWriter
     @Param({"0"})
     double deleted = 0;
 
+    /// The number of rows of the previous sstable that each of these deletions is for: with more than one they are
+    /// deletions of ranges, for which partitions must have that many rows.
+    @Param({"1"})
+    int rowsPerDeletion = 1;
+
+    /// The share of the rows of an sstable whose value the next one deletes, between 0 and 1, each with a deletion of
+    /// the cell.
+    @Param({"0"})
+    double deletedCells = 0;
+
+    /// The share of the partitions of an sstable that the next one deletes, between 0 and 1. It does so before it
+    /// writes its own rows, which are thus not deleted.
+    @Param({"0"})
+    double deletedPartitions = 0;
+
+    /// The time to live in seconds of the rows that are written to expire, see `expiring`.
+    @Param({"0"})
+    int ttl = 0;
+
+    /// The share of the rows that are written with `ttl`, between 0 and 1. The compactions start when all of them
+    /// have expired if this takes less than a minute.
+    @Param({"1"})
+    double expiring = 1;
+
+    /// The `gc_grace_seconds` of the table, if it is to be other than the default one. With 0 a compaction drops the
+    /// deletions and what has expired.
+    @Param({"-1"})
+    int gcGraceSeconds = -1;
+
     /// The format of every second sstable that is compacted, if they are not all to be of the same format
     /// (`sstableFormat`, which the first one has).
     @Param({""})
@@ -154,8 +187,8 @@ public class MajorCompactionBench extends SimpleTableWriter
     @Setup(Level.Trial)
     public void setup() throws Throwable
     {
-        if (sstables < 1 || overlap < 0 || overlap > 1 || deleted < 0 || deleted > 1)
-            throw new IllegalArgumentException("sstables " + sstables + " overlap " + overlap + " deleted " + deleted);
+        if (sstables < 1 || !isShare(overlap) || !isShare(deleted) || !isShare(deletedCells) || !isShare(deletedPartitions) || !isShare(expiring))
+            throw new IllegalArgumentException("Invalid parameters:" + extraInfo());
 
         super.commonSetup();
         CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION.setBoolean(cursors);
@@ -163,6 +196,8 @@ public class MajorCompactionBench extends SimpleTableWriter
         CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(copyBranches);
         if (bloomFilterFpChance >= 0)
             execute("ALTER TABLE " + table + " WITH bloom_filter_fp_chance = " + bloomFilterFpChance);
+        if (gcGraceSeconds >= 0)
+            execute("ALTER TABLE " + table + " WITH gc_grace_seconds = " + gcGraceSeconds);
         DatabaseDescriptor.setCompactionThroughputMebibytesPerSec(0);
         // Emptying the table writes to the system tables every time; keep their compactions out of the measurements.
         Keyspace.system().forEach(system -> system.getColumnFamilyStores().forEach(ColumnFamilyStore::disableAutoCompaction));
@@ -195,10 +230,15 @@ public class MajorCompactionBench extends SimpleTableWriter
             DatabaseDescriptor.setSelectedSSTableFormat(sstable % 2 == 0 ? firstFormat : secondFormat);
             long start = sstable * step;
             long end = start + rowsPerSSTable;
+            if (sstable > 0)
+                deletePartitions(start - step, rowsPerSSTable);
             for (long i = start; i < end; i += BATCH)
                 performWrite(i, (int) Math.min(BATCH, end - i));
             if (sstable > 0)
+            {
                 deleteRows(start - step, rowsPerSSTable);
+                deleteCells(start - step, rowsPerSSTable);
+            }
             cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.USER_FORCED);
         }
         System.err.format("... done in %.3f s.%n", (System.currentTimeMillis() - writeStart) / 1000.0);
@@ -209,6 +249,9 @@ public class MajorCompactionBench extends SimpleTableWriter
         printSSTables("Compacting");
 
         DatabaseDescriptor.setSelectedSSTableFormat(resultFormat.isEmpty() ? firstFormat : format(resultFormat));
+
+        if (ttl > 0 && ttl < 60)
+            Uninterruptibles.sleepUninterruptibly(ttl + 2, TimeUnit.SECONDS);
 
         cfs.snapshot(SNAPSHOT);
         inputFiles = cfs.getDirectories().sstableLister(Directories.OnTxnErr.IGNORE).snapshots(SNAPSHOT).listFiles();
@@ -223,18 +266,78 @@ public class MajorCompactionBench extends SimpleTableWriter
         return format;
     }
 
-    /// Deletes the configured share of the given rows, spread evenly among them.
+    private static boolean isShare(double value)
+    {
+        return value >= 0 && value <= 1;
+    }
+
+    /// What a share of the rows is chosen for. The choices do not depend on each other.
+    private enum Choice
+    {
+        DELETED, CELL_DELETED, EXPIRING
+    }
+
+    /// Whether the row with the given number is among the given share of the rows. They are spread at random, for every
+    /// partition with many rows to have some of them.
+    private static boolean isChosen(long i, Choice choice, double share)
+    {
+        return new SplittableRandom(i * Choice.values().length + choice.ordinal()).nextDouble() < share;
+    }
+
+    /// Deletes the configured share of the given rows, spread among them, one by one or in ranges.
     private void deleteRows(long start, int count) throws Throwable
     {
-        long toDelete = Math.round(count * deleted);
+        if (rowsPerDeletion == 1)
+        {
+            executeForChosen("DELETE FROM " + table + " WHERE userid = ? AND picid = ?", start, count, Choice.DELETED, deleted);
+            return;
+        }
+
+        long toDelete = Math.round(count * deleted / rowsPerDeletion);
         if (toDelete == 0)
             return;
-        String statement = "DELETE FROM " + table + " WHERE userid = ? AND picid = ?";
+
+        // The rows of a partition are next to each other, or one in each run of as many rows as there are partitions.
+        boolean separate = separatePartitions || separateRanges;
+        String statement = "DELETE FROM " + table + " WHERE userid = ? AND picid >= ? AND picid < ?";
         for (long n = 0; n < toDelete; ++n)
         {
-            long i = start + n * count / toDelete;
-            execute(statement, keyOf(partitionOf(i)), i);
+            long first = n * count / toDelete;
+            if (!separate)
+            {
+                // from the first of a range in each partition to the ones that start further on in it
+                long ranges = Math.max(1, toDelete / partitions);
+                first = n % partitions + n / partitions * (count / partitions / ranges) * partitions;
+            }
+            long i = start + first;
+            execute(statement, keyOf(partitionOf(i)), i, i + (long) rowsPerDeletion * (separate ? 1 : partitions));
         }
+    }
+
+    /// Deletes the value of the configured share of the given rows, spread among them.
+    private void deleteCells(long start, int count) throws Throwable
+    {
+        executeForChosen("DELETE commentid FROM " + table + " WHERE userid = ? AND picid = ?", start, count, Choice.CELL_DELETED, deletedCells);
+    }
+
+    private void executeForChosen(String statement, long start, int count, Choice choice, double share) throws Throwable
+    {
+        if (share == 0)
+            return;
+        for (long i = start; i < start + count; ++i)
+            if (isChosen(i, choice, share))
+                execute(statement, keyOf(partitionOf(i)), i);
+    }
+
+    /// Deletes the configured share of the partitions that the given rows are in, spread evenly among them.
+    private void deletePartitions(long start, int count) throws Throwable
+    {
+        boolean separate = separatePartitions || separateRanges;
+        long written = separate ? count / rowsPerPartition : Math.min(partitions, count);
+        long toDelete = Math.round(written * deletedPartitions);
+        String statement = "DELETE FROM " + table + " WHERE userid = ?";
+        for (long n = 0; n < toDelete; ++n)
+            execute(statement, keyOf(partitionOf(start + n * written / toDelete * (separate ? rowsPerPartition : 1))));
     }
 
     private void printSSTables(String what)
@@ -282,9 +385,25 @@ public class MajorCompactionBench extends SimpleTableWriter
     }
 
     @Override
+    String writeOptions()
+    {
+        return ttl > 0 ? " USING TTL ?" : "";
+    }
+
+    @Override
     public Object[] writeArguments(long i)
     {
         return new Object[] { keyOf(partitionOf(i)), i, i };
+    }
+
+    @Override
+    Object[] writeValues(long i)
+    {
+        Object[] values = super.writeValues(i);
+        if (ttl == 0)
+            return values;
+        // No time to live is one of 0.
+        return ArrayUtils.add(values, isChosen(i, Choice.EXPIRING, expiring) ? ttl : 0);
     }
 
     @Benchmark
@@ -349,10 +468,16 @@ public class MajorCompactionBench extends SimpleTableWriter
     @Override
     String extraInfo()
     {
-        return String.format(" sstables %d%s overlap %s deleted %s cursors %s tries %s%s%s%s%s%s",
+        return String.format(" sstables %d%s overlap %s deleted %s%s%s%s%s%s cursors %s tries %s%s%s%s%s%s",
                              sstables,
                              otherFormat.isEmpty() ? "" : ", every second one " + otherFormat,
-                             overlap, deleted, cursors, tries,
+                             overlap, deleted,
+                             rowsPerDeletion > 1 ? " in ranges of " + rowsPerDeletion : "",
+                             deletedCells > 0 ? " deleted cells " + deletedCells : "",
+                             deletedPartitions > 0 ? " deleted partitions " + deletedPartitions : "",
+                             ttl > 0 ? " ttl " + ttl + " of " + expiring : "",
+                             gcGraceSeconds >= 0 ? " gc grace " + gcGraceSeconds : "",
+                             cursors, tries,
                              resultFormat.isEmpty() ? "" : " into " + resultFormat,
                              separateRanges ? " separate ranges of tokens" : separatePartitions ? " separate partitions" : "",
                              bloomFilterFpChance >= 0 ? " bloom filter fp chance " + bloomFilterFpChance : "",

@@ -95,6 +95,11 @@ public abstract class SimpleTableWriter extends CQLTester
     @Param({"0"})
     int extraColumns = 0;
 
+    /// The number of entries of a map that every row has besides the other columns, if it is to have one. The write of a
+    /// row replaces the whole map, for which it also deletes what the map had.
+    @Param({"0"})
+    int mapEntries = 0;
+
     int partitions;
 
     public void commonSetup() throws Throwable
@@ -126,6 +131,12 @@ public abstract class SimpleTableWriter extends CQLTester
             extraNames.append(",c").append(i);
             extraMarkers.append(",?");
         }
+        if (mapEntries > 0)
+        {
+            extraDefinitions.append("items map<bigint, bigint>, ");
+            extraNames.append(",items");
+            extraMarkers.append(",?");
+        }
         table = createTable(keyspace,
                             "CREATE TABLE %s ( userid " + keyType() + ", picid bigint, commentid bigint, " + extraDefinitions +
                             "PRIMARY KEY(userid, picid)) with compression = {'enabled': false}" +
@@ -136,9 +147,9 @@ public abstract class SimpleTableWriter extends CQLTester
             CQLTester.requireNetwork();
             executeNet(getDefaultVersion(), "use " + keyspace + ";");
         }
-        writeStatement = "INSERT INTO " + table + "(userid,picid,commentid" + extraNames + ")VALUES(?,?,?" + extraMarkers + ")";
+        writeStatement = "INSERT INTO " + table + "(userid,picid,commentid" + extraNames + ")VALUES(?,?,?" + extraMarkers + ")" + writeOptions();
         System.err.println(String.format("Prepared, batch %s threads %s flush %s", BATCH, threadCount, extraInfo()));
-        System.err.println(String.format("%s writes in %s partitions x %s rows, %s columns", count, partitions, rowsPerPartition, 1 + extraColumns));
+        System.err.println(String.format("%s writes in %s partitions x %s rows, %s columns", count, partitions, rowsPerPartition, 1 + extraColumns + (mapEntries > 0 ? 1 : 0)));
         System.err.println("Disk access mode " + DatabaseDescriptor.getDiskAccessMode() +
                            " index " + DatabaseDescriptor.getIndexAccessMode() +
                            " sstable format " + DatabaseDescriptor.getSelectedSSTableFormat().name());
@@ -154,18 +165,33 @@ public abstract class SimpleTableWriter extends CQLTester
         return "bigint";
     }
 
+    /// What follows the values in the write statement, for which [#writeValues] must have what it takes.
+    String writeOptions()
+    {
+        return "";
+    }
+
     /// The key and the value of row `i`: its partition key, its clustering and the value of `commentid`.
     abstract Object[] writeArguments(long i);
 
-    /// What the write statement takes for row `i`: [#writeArguments], and the value again for each extra column.
+    /// What the write statement takes for row `i`: [#writeArguments], and the value again for each extra column and each
+    /// entry of the map.
     Object[] writeValues(long i)
     {
         Object[] arguments = writeArguments(i);
-        if (extraColumns == 0)
+        if (extraColumns == 0 && mapEntries == 0)
             return arguments;
 
-        Object[] values = Arrays.copyOf(arguments, arguments.length + extraColumns);
-        Arrays.fill(values, arguments.length, values.length, arguments[arguments.length - 1]);
+        Object value = arguments[arguments.length - 1];
+        Object[] values = Arrays.copyOf(arguments, arguments.length + extraColumns + (mapEntries > 0 ? 1 : 0));
+        Arrays.fill(values, arguments.length, arguments.length + extraColumns, value);
+        if (mapEntries > 0)
+        {
+            Map<Object, Object> items = new TreeMap<>();
+            for (long key = 0; key < mapEntries; ++key)
+                items.put(key, value);
+            values[values.length - 1] = items;
+        }
         return values;
     }
 
