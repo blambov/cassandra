@@ -860,6 +860,28 @@ the ones that are open remain so, in the sources, in the merge and in what is wr
 deletion branch tells this. A position that has only one end of a range below it is walked, down to where this is not so
 any more. As with the nodes of several tries, positions of a depth at which this was in vain are left alone for a while.
 
+#### What has to be looked at
+
+Some of what a source has can have to be changed or left out whatever the others have, e.g. a tombstone that is old enough
+to be purged, or data that has expired. The form that a trie is stored in tells if there may be something like that
+(`DataSerializer.needsMerger`). If so, nothing of it is copied without having been looked at: what only this source has is
+given to the merger too, as the one unit of its position.
+
+Most of it usually stays as it is, and merging it to find that out costs several times as much as copying it. The merger
+therefore scans it first (`StoredDeletionAwareBranchMerger.scan`). The nodes of a piece are next to each other, and starting
+from its end they are in the order in which a walk comes to them, so one pass over its bytes, for which no children have to
+be listed and nothing is written, finds all contents. The serializer's part of the merger is given each with the context
+that it was written with (`scanContent`, `scanMarker`), and tells if the result is to have it as it is.
+
+- If this is so for all of them, the branch is copied.
+- If all live content is deleted by a deletion of another source, the branch is skipped. A branch is also scanned if this
+  cannot be told from the timestamps that its source has.
+- Otherwise the same is done with its parts, down to the content that changes, which is all that is merged. The place where
+  the scan has come to it is noted, so that what has it in it is not scanned in vain.
+
+Where everything changes, e.g. because all data has expired, scans only add to the time that the merge takes. After a number
+of them in vain, most branches are merged without one, until one of the scans that are still made finds nothing that changes.
+
 ## Range and deletion-aware tries
 
 Range tries, deletion branches among them, are always written ordered: a boundary that is presented before a node's

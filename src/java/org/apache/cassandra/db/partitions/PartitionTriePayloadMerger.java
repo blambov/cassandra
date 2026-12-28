@@ -218,6 +218,16 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
     private int partition;
     private final Supplier<byte[]> partitionPath = this::partitionPath;
 
+    /// What the scan in progress has found that is live or a deletion, and the number of partitions.
+    private final PartitionTriePayloads.Statistics scanned = new PartitionTriePayloads.Statistics();
+    private int scannedPartitions;
+    /// Whether something that the scan finds may have to be purged, and the timestamp of the deletion that applies to it.
+    private boolean scansForPurge;
+    private long scanDeletedUpTo;
+    /// Whether it has found live content that is deleted, and some that is not.
+    private boolean foundDeleted;
+    private boolean foundLive;
+
     PartitionTriePayloadMerger(boolean isCounterTable, StoredPurger purger, PartitionTriePayloads.PurgeListener listener)
     {
         super(CONTEXT_SIZE);
@@ -247,7 +257,8 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
         return partitionsLeftOut;
     }
 
-    private void count(int kind, int versions)
+    /// Counts a number of partitions or rows that have the given number of versions.
+    private void count(int kind, int versions, long number)
     {
         if (versions < (isExamining() ? 1 : 2) || kind != KIND_ROW && kind != KIND_PARTITION)
             return;
@@ -258,7 +269,7 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
             mergingPartitions = Arrays.copyOf(mergingPartitions, versions * 2);
             mergingRows = Arrays.copyOf(mergingRows, versions * 2);
         }
-        ++(kind == KIND_ROW ? mergingRows : mergingPartitions)[versions];
+        (kind == KIND_ROW ? mergingRows : mergingPartitions)[versions] += number;
         mostVersions = Math.max(mostVersions, versions);
     }
 
@@ -476,7 +487,7 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
             ttl = thisTtl;
             rest = index;
         }
-        count(kind, versions);
+        count(kind, versions, 1);
         if (kind == KIND_PARTITION && isExamining())
         {
             partition = positionNumber();
@@ -630,12 +641,15 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
         return readMarker(marker, contexts[marker.context + CONTEXT_PARTITION_TIMESTAMP]) && right.hasTimesOf(deletions[marker.source]);
     }
 
-    /// Reads the deletions of a marker to [#left] and [#right]. Returns false if it is not one that this can merge.
     private boolean readMarker(Content marker, long partitionTimestamp)
     {
-        byte[] bytes = marker.bytes;
-        int index = marker.start;
-        if (index >= marker.end)
+        return readMarker(marker.bytes, marker.start, marker.end, partitionTimestamp);
+    }
+
+    /// Reads the deletions of a marker to [#left] and [#right]. Returns false if it is not one that this can merge.
+    private boolean readMarker(byte[] bytes, int index, int end, long partitionTimestamp)
+    {
+        if (index >= end)
             return false;
         int flags = bytes[index++];
         if ((flags & MARKER_HAS_POINT) != 0)
@@ -648,7 +662,7 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
             left.set(right);
         else if ((flags & MARKER_HAS_LEFT) != 0)
             index = left.read(bytes, index, partitionTimestamp);
-        return index == marker.end;
+        return index == end;
     }
 
     /// Writes a marker, if there is to be one between the two deletions (cf. [TrieTombstoneMarker#make]).
@@ -739,18 +753,18 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
         if ((flags & MARKER_HAS_RIGHT) != 0)
         {
             index = right.read(marker, index, partitionTimestamp);
-            addDeletion(right);
+            addDeletion(statistics, right);
             if ((flags & MARKER_LEFT_IS_RIGHT) != 0)
-                addDeletion(right);
+                addDeletion(statistics, right);
         }
         if ((flags & MARKER_HAS_LEFT) != 0)
         {
             left.read(marker, index, partitionTimestamp);
-            addDeletion(left);
+            addDeletion(statistics, left);
         }
     }
 
-    private void addDeletion(Deletion deletion)
+    private static void addDeletion(PartitionTriePayloads.Statistics statistics, Deletion deletion)
     {
         statistics.addDeletion(deletion.timestamp, deletion.localDeletionTime(), deletion.kind == TrieTombstoneMarker.Kind.PARTITION.ordinal());
     }
@@ -830,13 +844,10 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
                     localDeletionTime += VIntCoding.decodeZigZag64(unsignedVInt(content, index));
                     localTimeLength = vintLength(content, index);
                 }
-                // The readers do not take others either, and tell what is wrong if this is left to them.
-                if ((state == STATE_EXPIRING ? ttl == LivenessInfo.NO_TTL : !isCell)
-                    || localDeletionTime < 0 || localDeletionTime > CassandraUInt.MAX_VALUE_LONG
-                    || index + localTimeLength > start + length)
+                if (!isValidTime(state, isCell, ttl, localDeletionTime) || index + localTimeLength > start + length)
                     return CANNOT_MERGE;
 
-                if (state != STATE_EXPIRING || localDeletionTime <= nowInSec || !isCell && ttl == LivenessInfo.EXPIRED_LIVENESS_TTL)
+                if (!isLive(state, isCell, ttl, localDeletionTime))
                 {
                     isGone = purger.shouldPurge(timestamp, localDeletionTime);
                     if (!isGone && isCell && state == STATE_EXPIRING)
@@ -864,6 +875,146 @@ final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
         // The row is left without a liveness of its own, but still gives its times to what is below it.
         content[start] = (byte) (flags & ~(STATE_MASK | HAS_LOCAL_TIME));
         return index - start;
+    }
+
+    /// Whether something that is deleted or expires can have the given times. The readers do not take others either, and tell
+    /// what is wrong if this is left to them.
+    private static boolean isValidTime(int state, boolean isCell, long ttl, long localDeletionTime)
+    {
+        return (state == STATE_EXPIRING ? ttl != LivenessInfo.NO_TTL : isCell)
+               && localDeletionTime >= 0 && localDeletionTime <= CassandraUInt.MAX_VALUE_LONG;
+    }
+
+    /// Whether something that is deleted or expires has not done so yet.
+    private boolean isLive(int state, boolean isCell, long ttl, long localDeletionTime)
+    {
+        return state == STATE_EXPIRING && localDeletionTime > nowInSec && (isCell || ttl != LivenessInfo.EXPIRED_LIVENESS_TTL);
+    }
+
+    @Override
+    protected void startScan(boolean isExamined, long deletedUpTo)
+    {
+        scanned.clear();
+        scannedPartitions = 0;
+        scansForPurge = isExamined;
+        scanDeletedUpTo = deletedUpTo;
+        foundDeleted = false;
+        foundLive = false;
+    }
+
+    @Override
+    protected int scanContent(byte[] bytes, int start, int end, long[] contexts, int context, int contextBelow)
+    {
+        if (start >= end)
+            return CHANGES;
+        int flags = bytes[start];
+        int index = start + 1;
+        long timestampAbove = contexts[context + CONTEXT_TIMESTAMP];
+        long ttlAbove = contexts[context + CONTEXT_TTL];
+        long timestamp = timestampAbove;
+        long ttl = ttlAbove;
+        if ((flags & HAS_TIMESTAMP) != 0)
+        {
+            timestamp += VIntCoding.decodeZigZag64(unsignedVInt(bytes, index));
+            index += vintLength(bytes, index);
+        }
+        if ((flags & HAS_TTL) != 0)
+        {
+            ttl = unsignedVInt(bytes, index);
+            index += vintLength(bytes, index);
+            if (ttl < 0 || ttl > Integer.MAX_VALUE)
+                return CHANGES;
+        }
+
+        int kind = flags & KIND_MASK;
+        int state = flags & STATE_MASK;
+        boolean isCell = kind == KIND_CELL;
+        if (state != STATE_NONE)
+        {
+            if (scanDeletedUpTo != NOT_DELETED && timestamp <= scanDeletedUpTo)
+                foundDeleted = true;
+            else
+            {
+                foundLive = true;
+                long localDeletionTime = CellData.NO_DELETION_TIME;
+                if (state != STATE_LIVE)
+                {
+                    localDeletionTime = impliedLocalDeletionTime(timestamp, state == STATE_EXPIRING ? ttl : LivenessInfo.NO_TTL);
+                    if ((flags & HAS_LOCAL_TIME) != 0)
+                    {
+                        localDeletionTime += VIntCoding.decodeZigZag64(unsignedVInt(bytes, index));
+                        index += vintLength(bytes, index);
+                    }
+                    if (!isValidTime(state, isCell, ttl, localDeletionTime))
+                        return CHANGES;
+                    // An expired cell becomes a tombstone if it is not purged.
+                    if (scansForPurge && !isLive(state, isCell, ttl, localDeletionTime)
+                        && (isCell && state == STATE_EXPIRING || mayPurgeScanned(timestamp, localDeletionTime)))
+                        return CHANGES;
+                }
+                scanned.addTimes(timestamp, state == STATE_EXPIRING ? (int) ttl : LivenessInfo.NO_TTL, localDeletionTime);
+                if (isCell)
+                    scanned.addCell();
+            }
+            if (foundDeleted && foundLive)
+                return CHANGES;
+        }
+        if (index > end)
+            return CHANGES;
+
+        if (kind == KIND_ROW)
+            scanned.addRow();
+        else if (kind == KIND_PARTITION)
+            ++scannedPartitions;
+        else if (!isCell || state != STATE_NONE)
+            return SAME_CONTEXT;
+        // (Above a partition both timestamps of the context are the same.)
+        if (timestamp == timestampAbove && ttl == ttlAbove)
+            return SAME_CONTEXT;
+        if (contextBelow >= 0)
+        {
+            contexts[contextBelow + CONTEXT_TIMESTAMP] = timestamp;
+            contexts[contextBelow + CONTEXT_TTL] = ttl;
+            contexts[contextBelow + CONTEXT_PARTITION_TIMESTAMP] = kind == KIND_PARTITION ? timestamp : contexts[context + CONTEXT_PARTITION_TIMESTAMP];
+        }
+        return OTHER_CONTEXT;
+    }
+
+    /// Whether something in the branch that is scanned may be purged. This is only known for sure inside a partition, which is
+    /// then the last one that the merge has come to.
+    private boolean mayPurgeScanned(long timestamp, long localDeletionTime)
+    {
+        return scannedPartitions > 0 ? purger.mayChange(localDeletionTime, LivenessInfo.NO_TTL) : purger.shouldPurge(timestamp, localDeletionTime);
+    }
+
+    @Override
+    protected boolean scanMarker(byte[] bytes, int start, int end, long[] contexts, int context)
+    {
+        return readMarker(bytes, start, end, contexts[context + CONTEXT_PARTITION_TIMESTAMP]) && scanDeletion(right) && scanDeletion(left);
+    }
+
+    private boolean scanDeletion(Deletion deletion)
+    {
+        if (deletion.isNone())
+            return true;
+        if (scansForPurge && mayPurgeScanned(deletion.timestamp, deletion.localDeletionTime()))
+            return false;
+        addDeletion(scanned, deletion);
+        return true;
+    }
+
+    @Override
+    protected boolean endScan()
+    {
+        if (foundDeleted)
+            return false;
+        if (isExamining())
+        {
+            statistics.add(scanned);
+            count(KIND_PARTITION, 1, scannedPartitions);
+            count(KIND_ROW, 1, scanned.rows());
+        }
+        return true;
     }
 
     @Override

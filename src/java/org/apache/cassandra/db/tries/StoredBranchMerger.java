@@ -187,12 +187,12 @@ public abstract class StoredBranchMerger
 
     /// Called at the end of every merge: tells whether it was successful, i.e. whether the result has what was made of
     /// the contents that [#mergeContents] was given since the last time that this was called, and the length of the result
-    /// without what was copied to it as a whole.
+    /// without what was copied to it without a look at what it is.
     protected void ended(boolean successful, int lengthNotCopied)
     {
     }
 
-    /// The length of what was copied as a whole to the result of the merge that is in progress so far.
+    /// The length of what was copied in this way to the result of the merge that is in progress so far.
     protected final int copiedLength()
     {
         return copied;
@@ -964,8 +964,13 @@ public abstract class StoredBranchMerger
     {
         int last = branch.nextChild;
         level.passChildrenAfter(branch, before);
-        int first = branch.nextChild + 1;
+        return copyChildren(level, branch, branch.nextChild + 1, last);
+    }
 
+    /// Copies the children of the given branch from the one with the index `first` to the one with the index `last` as they
+    /// are, and adds them to the merged node.
+    final boolean copyChildren(Level level, Branch branch, int first, int last)
+    {
         // They are next to each other.
         int start = level.childStart(branch, last);
         checkInside(level.childNodes[last], start);
@@ -1169,6 +1174,46 @@ public abstract class StoredBranchMerger
             pointersEnd -= pointerBytes;
         }
         return checkListed(branch, listed, next, end);
+    }
+
+    /// The number of children that a node lists, other than a chain node, given its code and the index of this.
+    static int countChildren(byte[] bytes, int code, int postCode)
+    {
+        switch (code >> 3)
+        {
+            case 28:
+            {
+                int count = 0;
+                for (int word = 1; word <= 4; ++word)
+                    count += Long.bitCount((long) BIG_ENDIAN.get(bytes, postCode - 8 * word));
+                return count;
+            }
+            case 29:
+            {
+                int pointerBytes = (code & 0b111) + 1;
+                int notPresent = pointerBytes < 4 ? (1 << pointerBytes * 8) - 1 : -1;
+                int count = 0;
+                for (int transition = 0; transition < 256; ++transition)
+                    count += pointer(bytes, postCode - transition * pointerBytes, pointerBytes) != notPresent ? 1 : 0;
+                return count;
+            }
+            default:
+                return (code >> 2 & 0b11111) + 2;
+        }
+    }
+
+    /// The size of such a node without its code.
+    static int sizeOfList(int code, int children)
+    {
+        switch (code >> 3)
+        {
+            case 28:
+                return 32 + (children - 1) * ((code & 0b111) + 1);
+            case 29:
+                return 256 * ((code & 0b111) + 1);
+            default:
+                return children + (children - 1) * ((code & 0b11) + 1);
+        }
     }
 
     /// The number in the given number of bytes, up to 4, before the given index, of which the last is the highest.

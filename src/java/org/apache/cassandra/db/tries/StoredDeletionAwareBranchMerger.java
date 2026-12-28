@@ -36,8 +36,13 @@ import java.util.Arrays;
 /// skipped if all of it is older.
 ///
 /// Something of a source may also have to be changed or left out for what it is, whatever the others have, e.g. because
-/// it has expired. If this can be so, nothing of the source is copied ([#setExamined]), and the subclass deals with all
-/// that it has like with the content that deletions can apply to. This can leave nothing of a merge.
+/// it has expired. If this can be so ([#setExamined]), the subclass deals with all that is merged of the source like with
+/// the content that deletions can apply to. This can leave nothing of a merge.
+///
+/// Where this or the timestamps of a source say that something of it may have to be changed, a branch that no other source
+/// has is first scanned ([#scan]): its nodes are next to each other in the order of a walk, so one pass over its bytes, which
+/// takes much less time than a merge, shows all that is in it. If nothing has to be changed the branch is copied, and if all
+/// of it is deleted it is skipped. Otherwise this is tried again with its parts, down to the ones that do change.
 ///
 /// A partition that takes more than a unit can has its deletion branch and the live data below the same position in
 /// several. What the sources have for one position inside the deletion branch can still be merged like this
@@ -59,6 +64,19 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     private static final int LIVE = 1;
     private static final int DELETIONS = 2;
 
+    /// What [#scan] returns: that nothing of the branch changes, which is known without looking at it ([#UNAFFECTED]) or from
+    /// having done that ([#UNCHANGED]), that all of it is deleted, or that neither is so, or may not be.
+    private static final int UNAFFECTED = 0;
+    private static final int UNCHANGED = 1;
+    private static final int DELETED = 2;
+    private static final int CHANGED = 3;
+
+    /// What [#scanContent] returns: that the content changes, or that it does not, and whether what is below it has the same
+    /// context as the content.
+    protected static final int CHANGES = -1;
+    protected static final int SAME_CONTEXT = 0;
+    protected static final int OTHER_CONTEXT = 1;
+
     /// The branches of the deletion branches of the sources that are merged at each level, next to the live ones in
     /// [#levels].
     private final DeletionLevel[] deletionLevels = new DeletionLevel[MAX_DEPTH];
@@ -71,9 +89,14 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     /// The sources that have to be examined, and whether what is being merged has something of one of them.
     private boolean[] examined = new boolean[0];
     private boolean examines;
-    /// For [#passDeletions].
+    /// For [#findMarker].
     private final Branch passed = new Branch();
     private final Level passedChildren = new Level(0);
+
+    private final Scans liveScans = new Scans();
+    private final Scans deletionScans = new Scans();
+    /// For the contexts that a scan has to come back to, the number of branches that were left when they were set aside.
+    private final int[] leftWhenSetAside = new int[MAX_DEPTH];
 
     /// The deletion branch that is being made, in the output that is not in use: [#out] is the one of the live branch
     /// unless [#switchOutput] was called.
@@ -157,6 +180,31 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     /// it.
     protected abstract boolean isMarkerKeptWithoutChildren(byte[] marker, int start);
 
+    /// Called before a scan, which gives everything that a branch of one source has to [#scanContent] and [#scanMarker], in the
+    /// order of a walk except that the deletion branch of a position comes before what is below it.
+    ///
+    /// @param isExamined whether something may have to be changed or left out for what it is, see [#setExamined]
+    /// @param deletedUpTo the timestamp of the deletion of other sources that applies to all of the branch, [#NOT_DELETED] if
+    ///                    there is none
+    protected abstract void startScan(boolean isExamined, long deletedUpTo);
+
+    /// Looks at live content in a scan. Returns [#CHANGES], which ends the scan, if the result is not to have it as it is,
+    /// or if this cannot tell. If a deletion applies to the branch and all content so far is deleted, this is not a change
+    /// yet, see [#endScan]. Otherwise returns if what is below the content has the context that it has itself. If not, this
+    /// puts that context in `contexts` from the index `contextBelow` on, unless this is negative because there is nothing.
+    ///
+    /// @param context the index in `contexts` of the context that the content was written with
+    protected abstract int scanContent(byte[] bytes, int start, int end, long[] contexts, int context, int contextBelow);
+
+    /// Looks at a marker, written with the context at the index `context` of `contexts`, in a scan. Returns false, which ends
+    /// the scan, if the result is not to have it as it is, or if this cannot tell.
+    protected abstract boolean scanMarker(byte[] bytes, int start, int end, long[] contexts, int context);
+
+    /// Called at the end of a scan that did not come to a change. Returns whether the result is to have everything that was
+    /// given to the scan. If not, all live content is deleted. If so, it is copied, and none of the other methods is called
+    /// for it.
+    protected abstract boolean endScan();
+
     /// Sets the least and the greatest timestamp that any live content of the given source can have.
     protected final void setTimestamps(int source, long minTimestamp, long maxTimestamp)
     {
@@ -165,8 +213,9 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         maxTimestamps[source] = Math.max(maxTimestamp, NOT_DELETED + 1);
     }
 
-    /// Sets whether [#applyDeletions] and [#mergeMarkers] have to be given everything of the given source, because they may
-    /// change or leave out something of it even where no other source has anything.
+    /// Sets whether everything of the given source has to be looked at, because something of it may have to be changed or left
+    /// out even where no other source has anything. What a scan does not find to stay as it is, is then given to
+    /// [#applyDeletions] and [#mergeMarkers].
     protected final void setExamined(int source, boolean isExamined)
     {
         examined[source] = isExamined;
@@ -190,7 +239,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     {
     }
 
-    /// Called for every marker that is written.
+    /// Called for every marker that is written by itself, i.e. not copied with others.
     protected void markerWritten(byte[] marker, long[] contexts, int context)
     {
     }
@@ -276,6 +325,8 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         minTimestamps = new long[sources];
         maxTimestamps = new long[sources];
         examined = new boolean[sources];
+        liveScans.changes = new int[sources];
+        deletionScans.changes = new int[sources];
         deletionUnitBytes = Arrays.copyOf(deletionUnitBytes, sources);
         Arrays.fill(deletionLevels, null);
     }
@@ -383,6 +434,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                 return false;
         }
         startOtherOutput(maxUnitLength);
+        forgetChanges();
         return mergeSelected(0, resultContext) != FAILED;
     }
 
@@ -414,20 +466,24 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         startDeletions(sourceCount);
         DeletionLevel deletions = deletionLevel(0);
         deletions.count = 0;
-        return mergeAll(0, resultContext) != FAILED;
+        forgetChanges();
+        return mergeSelected(0, resultContext) != FAILED;
     }
 
     @Override
     boolean mergeWithAlternateBranches(int depth, int resultContext, int from, int contentCount, int left, int longest) throws IOException
     {
         deletionLevel(depth).count = 0;
+        if (!examines)
+            forgetChanges();
         // The deletion branch is a part of the node that is written, and all that it has if nothing is left live.
         return mergePosition(depth, resultContext, from, contentCount, left, longest) == LIVE;
     }
 
     /// Merges the branches of the level with the given depth, or what the ones of `above`, the level above it, have below
-    /// their nodes if it is given, as [StoredBranchMerger] does: no deletion applies to them, and none has to be examined.
-    private int mergeUnaffected(Level above, int depth, int resultContext) throws IOException
+    /// their nodes if it is given, as [StoredBranchMerger] does: no deletion applies to them, and nothing has to be changed.
+    /// `isScanned` says whether this is known from a scan, in which the subclass has seen all that this writes.
+    private int mergeUnaffected(Level above, int depth, int resultContext, boolean isScanned) throws IOException
     {
         boolean wasExamining = examines;
         int copiedBefore = copied;
@@ -435,8 +491,280 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         examines = false;
         boolean merged = above != null ? mergeBelow(above, depth, resultContext) : merge(depth, resultContext);
         examines = wasExamining;
-        copied = copiedBefore + outEnd - start;
+        copied = isScanned ? copiedBefore : copiedBefore + outEnd - start;
         return merged ? LIVE : FAILED;
+    }
+
+    // Scans
+
+    /// What is known from the scans of live branches, or of the ones of deletion branches, about the ones that follow.
+    private static final class Scans
+    {
+        /// The number of scans one after the other that have to find a change before most branches are no longer scanned.
+        private static final int MANY = 16;
+        /// The number of branches of which one is scanned after that.
+        private static final int INTERVAL = 8;
+
+        /// For each source, where the last scan that came to something that changes did so: the index in the bytes of the
+        /// unit, 0 if there was none.
+        int[] changes = new int[0];
+        /// The number of scans since the last one that found nothing that changes.
+        private int inVain;
+        private int untilNext;
+
+        /// Whether it is to be expected that something changes in any branch, as e.g. where all data has expired. Scans then
+        /// only add to the time that the merge takes.
+        boolean areInVain()
+        {
+            return inVain >= MANY;
+        }
+
+        /// Whether to scan the branch that a source has from `start` to `end`. If not, something in it changes or is expected
+        /// to.
+        boolean tries(int source, int start, int end)
+        {
+            int change = changes[source];
+            if (change > start && change <= end)
+                return false;
+            if (areInVain() && --untilNext > 0)
+                return false;
+            untilNext = INTERVAL;
+            return true;
+        }
+
+        /// Notes what came of a scan that [#tries] allowed.
+        void tried(boolean successful)
+        {
+            inVain = successful ? 0 : Math.min(inVain + 1, MANY);
+        }
+    }
+
+    private void forgetChanges()
+    {
+        Arrays.fill(liveScans.changes, 0, sourceCount, 0);
+        Arrays.fill(deletionScans.changes, 0, sourceCount, 0);
+    }
+
+    /// Tells what becomes of a live branch that only one source has, from `start` to the end of `node`, where nothing but a
+    /// deletion of others with the given timestamp applies to it. Scans it if this is not known.
+    private int scan(Branch branch, int node, int start, long deletedUpTo)
+    {
+        int source = branch.source;
+        boolean isExamined = mustBeExamined(source);
+        if (deletedUpTo == NOT_DELETED || deletedUpTo < minTimestamps[source])
+        {
+            if (!isExamined)
+                return UNAFFECTED;
+        }
+        else if (deletedUpTo >= maxTimestamps[source])
+            return DELETED;
+
+        if (!liveScans.tries(source, start, node >> 8))
+            return CHANGED;
+        startScan(isExamined, deletedUpTo);
+        int change = scanLive(branch, node, start);
+        liveScans.tried(change == 0);
+        if (change > 0)
+        {
+            liveScans.changes[source] = change;
+            return CHANGED;
+        }
+        return endScan() ? UNCHANGED : DELETED;
+    }
+
+    /// The same for a branch of a deletion branch, where no other source has a deletion.
+    private int scanDeletions(Branch branch, int node, int start)
+    {
+        int source = branch.source;
+        if (!mustBeExamined(source))
+            return UNAFFECTED;
+        if (!deletionScans.tries(source, start, node >> 8))
+            return CHANGED;
+        startScan(true, NOT_DELETED);
+        int end = scanMarkers(branch, node, branch.context);
+        deletionScans.tried(end >= 0);
+        if (end < 0)
+            return CHANGED;
+        if (end != start)
+            throw OnDiskCursor.corrupt("deletion branch that does not fit the piece that it is in");
+        endScan();
+        return UNCHANGED;
+    }
+
+    private boolean mustBeExamined(int source)
+    {
+        return examines && examined[source];
+    }
+
+    /// Gives all contents of a live branch, and the markers in the deletion branches that it has, to the subclass, until it
+    /// comes to one that changes. Returns the index where this ends, or 0 if nothing changes.
+    ///
+    /// A node is written after everything below it, starting with its last child. What precedes its bytes is thus the first of
+    /// its children, or, if it has none, the next child of the closest node above it that has one left. To find where the
+    /// branch begins it is enough to know how many children all nodes together have left.
+    private int scanLive(Branch branch, int node, int start)
+    {
+        byte[] bytes = branch.bytes;
+        int context = branch.context;
+        int code = node & 0xFF;
+        // What is before this index is left to be scanned.
+        int end = node >> 8;
+        // The branches of which something is left.
+        int left = 1;
+        // The contexts that apply again once there are fewer branches left than when they were set aside.
+        int setAside = 0;
+        int contextsBefore = contextsEnd;
+        makeRoomForContext();
+        // Where the deletion branch of the last partition is, which is scanned before what is between the two.
+        int deletionsStart = 0;
+        int deletionsEnd = -1;
+        int change = 0;
+        while (true)
+        {
+            boolean hasChild = true;
+            if (code < OnDiskWriteNodeType.CHAIN_BITS)
+            {
+                int contentEnd = end;
+                end -= code;
+                if (scanContent(bytes, end, contentEnd, contexts, context, -1) == CHANGES)
+                {
+                    change = contentEnd;
+                    break;
+                }
+                hasChild = false;
+            }
+            else if (code < OnDiskWriteNodeType.PREFIX_BITS)
+            {
+                if (isChain(code))
+                    end -= (code & 63) + 1;
+                else
+                {
+                    int children = countChildren(bytes, code, end);
+                    end -= sizeOfList(code, children);
+                    left += children - 1;
+                }
+            }
+            else
+            {
+                checkContentNode(code);
+                hasChild = (code & OnDiskWriteNodeType.PREFIX_HAS_CHILD) != 0;
+                int length = lengthEndingAt(bytes, end);
+                int contentEnd = end - vintLength(bytes, end - 1);
+                end = contentEnd - length;
+                int result = scanContent(bytes, end, contentEnd, contexts, context, contextsEnd);
+                if (result == CHANGES || setAside == MAX_DEPTH)
+                {
+                    change = contentEnd;
+                    break;
+                }
+                if (hasAlternateBranch(code))
+                {
+                    if (deletionsEnd >= 0)
+                        throw OnDiskCursor.corrupt("deletion branch inside another");
+                    int childrenEnd = endOfChildren(bytes, end);
+                    deletionsEnd = startOfChildren(bytes, end, childrenEnd);
+                    deletionsStart = scanMarkers(branch, nodeEndingAt(bytes, deletionsEnd), result == OTHER_CONTEXT ? contextsEnd : context);
+                    if (deletionsStart < 0)
+                    {
+                        change = contentEnd;
+                        break;
+                    }
+                    end = childrenEnd;
+                }
+                if (result == OTHER_CONTEXT && hasChild)
+                {
+                    leftWhenSetAside[setAside++] = left;
+                    context = contextsEnd;
+                    contextsEnd += contextSize;
+                    makeRoomForContext();
+                }
+            }
+
+            if (!hasChild)
+            {
+                if (end == deletionsEnd)
+                {
+                    end = deletionsStart;
+                    deletionsEnd = -1;
+                }
+                if (--left == 0)
+                    break;
+                while (setAside > 0 && left < leftWhenSetAside[setAside - 1])
+                {
+                    --setAside;
+                    contextsEnd -= contextSize;
+                    context = setAside > 0 ? contextsEnd - contextSize : branch.context;
+                }
+            }
+            code = bytes[--end] & 0xFF;
+        }
+        contextsEnd = contextsBefore;
+        if (change == 0 && end != start)
+            throw OnDiskCursor.corrupt("branch that does not fit the piece that it is in");
+        return change;
+    }
+
+    /// Makes sure that there is room for a context after [#contextsEnd].
+    private void makeRoomForContext()
+    {
+        contextsEnd += contextSize;
+        ensureContexts();
+        contextsEnd -= contextSize;
+    }
+
+    /// As [#scanLive] for the branch of a deletion branch that the given node leads to, which was written with the given
+    /// context. Returns where it begins, or -1 if a marker changes.
+    private int scanMarkers(Branch branch, int node, int context)
+    {
+        byte[] bytes = branch.bytes;
+        int code = node & 0xFF;
+        int end = node >> 8;
+        int left = 1;
+        while (true)
+        {
+            int markers = 0;
+            boolean hasChild = true;
+            if (code < OnDiskWriteNodeType.CHAIN_BITS)
+            {
+                markers = 1;
+                hasChild = false;
+            }
+            else if (code < OnDiskWriteNodeType.PREFIX_BITS)
+            {
+                if (isChain(code))
+                    end -= (code & 63) + 1;
+                else
+                {
+                    int children = countChildren(bytes, code, end);
+                    end -= sizeOfList(code, children);
+                    left += children - 1;
+                }
+            }
+            else
+            {
+                checkMarkerNode(code);
+                markers = Integer.bitCount(code & (OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT | OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT));
+                hasChild = (code & OnDiskWriteNodeType.PREFIX_HAS_CHILD) != 0;
+            }
+            for (; markers > 0; --markers)
+            {
+                int length = code;
+                if (code >= OnDiskWriteNodeType.CHAIN_BITS)
+                {
+                    length = lengthEndingAt(bytes, end);
+                    end -= vintLength(bytes, end - 1);
+                }
+                if (!scanMarker(bytes, end - length, end, contexts, context))
+                {
+                    deletionScans.changes[branch.source] = end;
+                    return -1;
+                }
+                end -= length;
+            }
+            if (!hasChild && --left == 0)
+                return end;
+            code = bytes[--end] & 0xFF;
+        }
     }
 
     /// Merges the branches of the given level, of which there are ones of deletion branches or ones that have content
@@ -700,19 +1028,14 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         int code = branch.node & 0xFF;
         int end = branch.node >> 8;
         boolean hasChildren = (code & OnDiskWriteNodeType.PREFIX_HAS_CHILD) != 0;
-        if ((code & ~OnDiskWriteNodeType.PREFIX_HAS_CHILD) != (OnDiskWriteNodeType.PREFIX_BITS | OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT | OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT))
-            throw OnDiskCursor.corrupt("node with code " + code + " inside one piece");
+        checkContentNode(code);
         int length = lengthEndingAt(bytes, end);
         end -= vintLength(bytes, end - 1);
         content.set(branch, end - length, end);
         end -= length;
 
-        // The deletion branch, whose distance is given if there is something in between, ends where the children begin.
-        int pointerBytes = bytes[--end];
-        if (pointerBytes < 0 || pointerBytes > Integer.BYTES)
-            throw OnDiskCursor.corrupt("alternate branch that is outside the piece of its node");
-        int childrenEnd = end - pointerBytes;
-        int childrenStart = pointerBytes > 0 ? childrenEnd - pointer(bytes, end, pointerBytes) : childrenEnd;
+        int childrenEnd = endOfChildren(bytes, end);
+        int childrenStart = startOfChildren(bytes, end, childrenEnd);
         if (childrenStart <= branch.start || childrenStart > childrenEnd || hasChildren != childrenStart < childrenEnd)
             throw OnDiskCursor.corrupt("alternate branch that is not next to the children of its node");
         deletions.branches[deletions.count++].set(branch.source, bytes, branch.start, nodeEndingAt(bytes, childrenStart), index);
@@ -720,6 +1043,31 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         branch.node = hasChildren ? nodeEndingAt(bytes, childrenEnd) : NONE;
         if (hasChildren && hasContent(branch.node))
             throw OnDiskCursor.corrupt("content that does not fit the piece that it is in");
+    }
+
+    /// Checks the code of a node that has content, is not a leaf, and can have a deletion branch.
+    private static void checkContentNode(int code)
+    {
+        int others = OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT | OnDiskWriteNodeType.PREFIX_HAS_CHILD;
+        if ((code & ~others) != (OnDiskWriteNodeType.PREFIX_BITS | OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT))
+            throw OnDiskCursor.corrupt("node with code " + code + " inside one piece");
+    }
+
+    /// Where the children of a node with a deletion branch end, given where its content starts. The size of the children is
+    /// between the two, if there are any.
+    private static int endOfChildren(byte[] bytes, int contentStart)
+    {
+        int pointerBytes = bytes[contentStart - 1];
+        if (pointerBytes < 0 || pointerBytes > Integer.BYTES)
+            throw OnDiskCursor.corrupt("alternate branch that is outside the piece of its node");
+        return contentStart - 1 - pointerBytes;
+    }
+
+    /// Where these children start, which is where the deletion branch ends.
+    private static int startOfChildren(byte[] bytes, int contentStart, int childrenEnd)
+    {
+        int pointerBytes = contentStart - 1 - childrenEnd;
+        return pointerBytes > 0 ? childrenEnd - pointer(bytes, contentStart - 1, pointerBytes) : childrenEnd;
     }
 
     /// Finds the markers of the node that the given branch of a deletion branch is at, and moves the branch on to what is
@@ -899,18 +1247,27 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                 branch.node = NONE;
                 continue;
             }
-            affected |= minTimestamps[branch.source] <= deletedUpTo || examined[branch.source];
+            affected |= minTimestamps[branch.source] <= deletedUpTo || mustBeExamined(branch.source);
             only = branch;
             ++left;
         }
         if (left == 0)
             return NOTHING;
-        if (left == 1 && !affected && isSameContext(contexts, only.context, resultContext))
-            return copyBranch(level, only) ? LIVE : FAILED;
+        boolean isScanned = false;
+        if (left == 1)
+        {
+            int result = scan(only, only.node, only.start, deletedUpTo);
+            if (result == DELETED)
+                return NOTHING;
+            affected = result == CHANGED;
+            isScanned = result == UNCHANGED;
+            if (!affected && isSameContext(contexts, only.context, resultContext))
+                return copyBranch(level, only, isScanned) ? LIVE : FAILED;
+        }
         if (depth == MAX_DEPTH)
             return FAILED;
         if (!affected)
-            return mergeUnaffected(level, depth, resultContext);
+            return mergeUnaffected(level, depth, resultContext, isScanned);
         deletionLevel(depth).count = 0;
         return mergeBelow(level, deletionLevel(depth - 1), depth, resultContext);
     }
@@ -919,27 +1276,13 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     /// to the two outputs, ending with the node that leads to it. `depth` is the one of the levels below.
     private int mergeBelow(Level level, DeletionLevel deletions, int depth, int resultContext) throws IOException
     {
-        // What only one of the sources has is copied if nothing has to be done to it.
+        int passed = NOTHING;
         int source = onlySource(level, deletions);
-        if (source >= 0 && !examined[source] && deletedUpToByOthers(source) == NOT_DELETED)
+        if (source >= 0)
         {
-            Branch live = withNode(level.of(source));
-            Branch deletion = withNode(deletions.of(source));
-            if ((live == null || isSameContext(contexts, live.context, resultContext))
-                && (deletion == null || isSameDeletionContext(contexts, deletion.context, deletionContext)))
-            {
-                if (live != null && !copyBranch(level, live))
-                    return FAILED;
-                if (deletion != null)
-                {
-                    switchOutput();
-                    boolean copied = copyBranch(deletions, deletion);
-                    switchOutput();
-                    if (!copied || !passDeletions(deletion, deletion.node))
-                        return FAILED;
-                }
-                return (live != null ? LIVE : NOTHING) | (deletion != null ? DELETIONS : NOTHING);
-            }
+            passed = passBranches(level, deletions, source, resultContext);
+            if (passed == FAILED || onlySource(level, deletions) < 0)
+                return passed;
         }
 
         if (depth == MAX_DEPTH)
@@ -950,10 +1293,81 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         int transition = below.addChains(level, -1);
         if (transition != Level.NO_COMMON_TRANSITION)
             transition = deletionsBelow.addChains(deletions, transition);
+        int merged;
         if (transition == Level.NO_COMMON_TRANSITION)
-            return mergeChildren(level, deletions, depth, resultContext);
-        deletionsBelow.transition = -1;
-        return mergeSelected(depth, resultContext);
+            merged = mergeChildren(level, deletions, depth, resultContext);
+        else
+        {
+            deletionsBelow.transition = -1;
+            merged = mergeSelected(depth, resultContext);
+        }
+        return merged == FAILED ? FAILED : passed | merged;
+    }
+
+    /// Copies what the given source has below the nodes that the given levels are at, where no other has anything, or skips
+    /// it, if it need not be merged. Leaves the branches that this was done for with nothing below their nodes, and returns
+    /// what was written.
+    private int passBranches(Level level, DeletionLevel deletions, int source, int resultContext)
+    {
+        int written = NOTHING;
+        long deletedUpTo = deletedUpToByOthers(source);
+        // The deletions of the source itself do not apply to its live content.
+        Branch live = withNode(level.of(source));
+        if (live != null)
+        {
+            int result = isSameContext(contexts, live.context, resultContext) ? scan(live, live.node, live.start, deletedUpTo) : CHANGED;
+            // The deletions are needed for the merge of the live content.
+            if (result == CHANGED)
+                return NOTHING;
+            if (result != DELETED)
+            {
+                if (!copyBranch(level, live, result == UNCHANGED))
+                    return FAILED;
+                written = LIVE;
+            }
+            live.node = NONE;
+        }
+
+        Branch deletion = withNode(deletions.of(source));
+        if (deletion == null || deletedUpTo != NOT_DELETED || !isSameDeletionContext(contexts, deletion.context, deletionContext))
+            return written;
+        int result = scanDeletions(deletion, deletion.node, deletion.start);
+        if (result == CHANGED)
+            return written;
+        switchOutput();
+        boolean copied = copyBranch(deletions, deletion, result == UNCHANGED);
+        switchOutput();
+        if (!copied || !passDeletions(deletion, deletion.node))
+            return FAILED;
+        deletion.node = NONE;
+        return written | DELETIONS;
+    }
+
+    /// As [#copyBranch(Level, Branch)] for a branch of which it may be known from a scan that nothing in it changes.
+    private boolean copyBranch(Level level, Branch branch, boolean isScanned)
+    {
+        if (!isScanned)
+            return copyBranch(level, branch);
+        // The subclass has seen what is in it, and the scan has checked its nodes.
+        int length = endOf(branch.node) - branch.start;
+        if (!hasRoom(length))
+            return false;
+        System.arraycopy(branch.bytes, branch.start, out, outEnd, length);
+        outEnd += length;
+        // The node can be the rest of a chain node.
+        out[outEnd - 1] = (byte) branch.node;
+        return true;
+    }
+
+    /// As [#copyChildren(Level, Branch, int, int)] for children of which it may be known from scans that nothing in them
+    /// changes.
+    private boolean copyChildren(Level level, Branch branch, int first, int last, boolean areScanned)
+    {
+        int copiedBefore = copied;
+        boolean areCopied = copyChildren(level, branch, first, last);
+        if (areScanned)
+            copied = copiedBefore;
+        return areCopied;
     }
 
     private static Branch withNode(Branch branch)
@@ -989,8 +1403,8 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
             boolean affected = false;
             if (deletedUpTo == NOT_DELETED)
             {
-                for (int i = 0; examines && i < level.count; ++i)
-                    affected |= examined[level.branches[i].source];
+                for (int i = 0; i < level.count; ++i)
+                    affected |= mustBeExamined(level.branches[i].source);
             }
             else
             {
@@ -1000,7 +1414,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                     Branch branch = level.branches[i];
                     if (maxTimestamps[branch.source] <= deletedUpTo)
                         continue;
-                    affected |= minTimestamps[branch.source] <= deletedUpTo || examined[branch.source];
+                    affected |= minTimestamps[branch.source] <= deletedUpTo || mustBeExamined(branch.source);
                     level.branches[i] = level.branches[kept];
                     level.branches[kept++] = branch;
                 }
@@ -1009,7 +1423,18 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                     return NOTHING;
             }
             if (!affected)
-                return mergeUnaffected(null, depth, resultContext);
+                return mergeUnaffected(null, depth, resultContext, false);
+            if (level.count == 1)
+            {
+                Branch only = level.branches[0];
+                int result = scan(only, only.node, only.start, deletedUpTo);
+                if (result == DELETED)
+                    return NOTHING;
+                if (result != CHANGED && isSameContext(contexts, only.context, resultContext))
+                    return copyBranch(level, only, true) ? LIVE : FAILED;
+                if (result != CHANGED)
+                    return mergeUnaffected(null, depth, resultContext, true);
+            }
         }
         return mergeAll(depth, resultContext);
     }
@@ -1028,7 +1453,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                 break;
 
             int source = onlySourceWith(level, deletions, transition);
-            if (source >= 0 && (!examined[source] || deletedUpTo() != NOT_DELETED))
+            if (source >= 0)
             {
                 int passed = passChildren(level, deletions, source, resultContext);
                 if (passed == FAILED)
@@ -1070,63 +1495,98 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         return result;
     }
 
-    /// The source of the branches whose last child that is left has the given transition, -1 if there are several.
-    private static int onlySourceWith(Level level, Level deletions, int transition)
+    /// The source of the branches whose last child that is left has the given transition, -1 if there are several, or if this
+    /// is a live one that is expected to change. ([#mergeSelected] scans some of these too, but no deletions.)
+    private int onlySourceWith(Level level, Level deletions, int transition)
     {
         int source = -1;
+        boolean expectsChange = true;
         for (int i = 0; i < level.count + deletions.count; ++i)
         {
             Level from = i < level.count ? level : deletions;
             Branch branch = from.branches[i < level.count ? i : i - level.count];
-            if (from.nextTransition(branch) != transition || branch.source == source)
+            if (from.nextTransition(branch) != transition)
                 continue;
-            if (source >= 0)
+            if (source >= 0 && branch.source != source)
                 return -1;
             source = branch.source;
+            expectsChange &= from == level && mustBeExamined(source) && liveScans.areInVain();
         }
-        return source;
+        return expectsChange ? -1 : source;
     }
 
-    /// Deals with the last of the children that are left, which only the given source has, together with the ones before
-    /// them for which this is so too, if they can be copied, or skipped because all of it is deleted. Returns [#FAILED]
-    /// if there is no room for them, and [#NOTHING] if they have to be merged.
+    /// Copies the last of the children that are left, which only the given source has, together with the ones before them for
+    /// which this is so too, or skips them, as far as they need not be merged. Returns [#FAILED] if there is no room for them,
+    /// and [#NOTHING] if there are none.
     private int passChildren(Level level, DeletionLevel deletions, int source, int resultContext)
     {
-        // What the others have next
+        // What the others have next. The same deletion of theirs applies to everything after it.
         int before = Math.max(level.lastTransitionLeft(source), deletions.lastTransitionLeft(source));
+        long deletedUpTo = deletedUpToByOthers(source);
+        int passed = NOTHING;
+
+        // The deletions of the source itself do not apply to its live content.
         Branch live = level.of(source);
-        Branch deletion = deletions.of(source);
-        int liveNext = live != null ? level.nextTransition(live) : -1;
-        int deletionNext = deletion != null ? deletions.nextTransition(deletion) : -1;
-        long deletedByOthers = deletedUpToByOthers(source);
-
-        boolean copiesDeletions = deletionNext > before
-                                  && !examined[source]
-                                  && deletedByOthers == NOT_DELETED
-                                  && isSameDeletionContext(contexts, deletion.context, deletionContext);
-        // Without its deletions, the live children that are after them can be.
-        if (!copiesDeletions)
-            before = Math.max(before, deletionNext);
-        boolean hasLive = liveNext > before;
-        if (hasLive)
+        if (live != null && level.nextTransition(live) > before)
         {
-            if (!copiesDeletions && maxTimestamps[source] <= deletedUpTo())
-            {
-                level.passChildrenAfter(live, before);
-                return LIVE;
-            }
-            if (examined[source] || deletedByOthers >= minTimestamps[source] || !isSameContext(contexts, live.context, resultContext))
-                return NOTHING;
-            if (!copyChildrenAfter(level, live, before))
+            passed = passLiveChildren(level, live, before, deletedUpTo, resultContext);
+            if (passed == FAILED)
                 return FAILED;
+            // The ones that are before the next child are needed when this is merged.
+            before = Math.max(before, level.nextTransition(live));
         }
-        if (!copiesDeletions)
-            return hasLive ? LIVE : NOTHING;
 
+        Branch deletion = deletions.of(source);
+        if (deletion == null || deletedUpTo != NOT_DELETED || !isSameDeletionContext(contexts, deletion.context, deletionContext))
+            return passed;
+        int last = deletion.nextChild;
+        boolean areScanned = false;
+        while (deletions.nextTransition(deletion) > before)
+        {
+            int child = deletion.nextChild;
+            int result = scanDeletions(deletion, deletions.childNodes[child], deletions.childStart(deletion, child));
+            if (result == CHANGED)
+                break;
+            areScanned = result == UNCHANGED;
+            --deletion.nextChild;
+        }
+        int first = deletion.nextChild + 1;
+        if (first > last)
+            return passed;
         switchOutput();
-        boolean copied = copyChildrenAfter(deletions, deletion, before);
+        boolean areCopied = copyChildren(deletions, deletion, first, last, areScanned);
         switchOutput();
-        // The one that was copied last is the first of them.
-        return copied && passDeletions(deletion, deletions.childNodes[deletion.nextChild + 1]) ? DELETIONS : FAILED;
+        return areCopied && passDeletions(deletion, deletions.childNodes[first]) ? DELETIONS : FAILED;
+    }
+
+    /// Does this for the live children of the given branch that have transitions after `before`.
+    private int passLiveChildren(Level level, Branch live, int before, long deletedUpTo, int resultContext)
+    {
+        // All have to be written with another context, if they are not deleted.
+        if (deletedUpTo < maxTimestamps[live.source] && !isSameContext(contexts, live.context, resultContext))
+            return NOTHING;
+        int lastLeft = live.nextChild;
+        // The ones after the next child up to this one are to be copied.
+        int last = lastLeft;
+        boolean areScanned = false;
+        while (level.nextTransition(live) > before)
+        {
+            int child = live.nextChild;
+            int result = scan(live, level.childNodes[child], level.childStart(live, child), deletedUpTo);
+            if (result == CHANGED)
+                break;
+            --live.nextChild;
+            if (result == DELETED)
+            {
+                if (child < last && !copyChildren(level, live, child + 1, last, areScanned))
+                    return FAILED;
+                last = live.nextChild;
+            }
+            else
+                areScanned = result == UNCHANGED;
+        }
+        if (live.nextChild < last && !copyChildren(level, live, live.nextChild + 1, last, areScanned))
+            return FAILED;
+        return live.nextChild < lastLeft ? LIVE : NOTHING;
     }
 }

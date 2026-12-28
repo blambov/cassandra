@@ -407,6 +407,24 @@ public final class PartitionTriePayloads
             localDeletionTimes[withLocalDeletionTime++] = localDeletionTime;
         }
 
+        void add(Statistics other)
+        {
+            rows += other.rows;
+            cells += other.cells;
+            minTimestamp = Math.min(minTimestamp, other.minTimestamp);
+            maxTimestamp = Math.max(maxTimestamp, other.maxTimestamp);
+            minTTL = Math.min(minTTL, other.minTTL);
+            maxTTL = Math.max(maxTTL, other.maxTTL);
+            minLocalDeletionTime = Math.min(minLocalDeletionTime, other.minLocalDeletionTime);
+            maxLocalDeletionTime = Math.max(maxLocalDeletionTime, other.maxLocalDeletionTime);
+            havePartitionDeletion |= other.havePartitionDeletion;
+            int count = withLocalDeletionTime + other.withLocalDeletionTime;
+            if (count > localDeletionTimes.length)
+                localDeletionTimes = Arrays.copyOf(localDeletionTimes, count * 2);
+            System.arraycopy(other.localDeletionTimes, 0, localDeletionTimes, withLocalDeletionTime, other.withLocalDeletionTime);
+            withLocalDeletionTime = count;
+        }
+
         /// Gives the times to the collector of the statistics of the sstable that has what was written.
         public void collectTimes(MetadataCollector collector)
         {

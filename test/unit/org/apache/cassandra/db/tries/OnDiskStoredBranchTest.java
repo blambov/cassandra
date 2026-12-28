@@ -168,6 +168,14 @@ public class OnDiskStoredBranchTest
         private boolean isInside;
         /// The number of merges that were tried in vain.
         int failed;
+        /// The number of positions where points, or markers before or after a position, were merged.
+        int mergedPoints;
+        int mergedMarkers;
+        int scans;
+        /// What a scan has found so far.
+        private long scanDeletedUpTo;
+        private boolean foundLive;
+        private boolean foundDeleted;
 
         WithDeletions()
         {
@@ -188,6 +196,7 @@ public class OnDiskStoredBranchTest
         @Override
         protected int mergeContents(Content[] contents, int count, boolean isAll, long[] contexts, int resultContext, int contextsBelow, byte[] target, int targetStart)
         {
+            ++mergedPoints;
             for (int i = 0; i < count; ++i)
                 assertTrue(isStored[contents[i].source]);
             return new LiveMerger().mergeContents(contents, count, isAll, contexts, resultContext, contextsBelow, target, targetStart);
@@ -203,6 +212,38 @@ public class OnDiskStoredBranchTest
         protected boolean isKeptWithoutChildren(byte[] content, int start)
         {
             return true;
+        }
+
+        @Override
+        protected void startScan(boolean isExamined, long deletedUpTo)
+        {
+            assertFalse(isExamined);
+            ++scans;
+            scanDeletedUpTo = deletedUpTo;
+            foundLive = false;
+            foundDeleted = false;
+        }
+
+        @Override
+        protected int scanContent(byte[] bytes, int start, int end, long[] contexts, int context, int contextBelow)
+        {
+            if (ByteBuffer.wrap(bytes).getInt(start) <= scanDeletedUpTo)
+                foundDeleted = true;
+            else
+                foundLive = true;
+            return foundLive && foundDeleted ? CHANGES : SAME_CONTEXT;
+        }
+
+        @Override
+        protected boolean scanMarker(byte[] bytes, int start, int end, long[] contexts, int context)
+        {
+            throw new AssertionError();
+        }
+
+        @Override
+        protected boolean endScan()
+        {
+            return !foundDeleted;
         }
 
         @Override
@@ -250,6 +291,7 @@ public class OnDiskStoredBranchTest
         @Override
         protected int mergeMarkers(Content[] markers, int count, long[] contexts, int resultContext, byte[] target)
         {
+            ++mergedMarkers;
             int right = strongest(-1);
             for (int i = 0; i < count; ++i)
             {
@@ -321,6 +363,53 @@ public class OnDiskStoredBranchTest
         }
     }
 
+    /// Looks at all that it is given and says that what has a certain time changes, although it writes that as it is.
+    private static class Scanning extends WithDeletions
+    {
+        static final int CHANGING = 5000;
+        /// The number of scans that ended at something that changes.
+        int inVain;
+
+        private boolean changes(int timestamp)
+        {
+            inVain += timestamp == CHANGING ? 1 : 0;
+            return timestamp == CHANGING;
+        }
+
+        @Override
+        protected void setSource(int source, Object storedFormat)
+        {
+            super.setSource(source, storedFormat);
+            setExamined(source, true);
+        }
+
+        @Override
+        protected void startScan(boolean isExamined, long deletedUpTo)
+        {
+            assertTrue(isExamined);
+            assertEquals(NOT_DELETED, deletedUpTo);
+        }
+
+        @Override
+        protected int scanContent(byte[] bytes, int start, int end, long[] contexts, int context, int contextBelow)
+        {
+            return changes(ByteBuffer.wrap(bytes).getInt(start)) ? CHANGES : SAME_CONTEXT;
+        }
+
+        @Override
+        protected boolean scanMarker(byte[] bytes, int start, int end, long[] contexts, int context)
+        {
+            ByteBuffer marker = ByteBuffer.wrap(bytes, start, end - start);
+            return !changes(Math.max(marker.getInt(), marker.getInt()));
+        }
+
+        @Override
+        protected boolean endScan()
+        {
+            return true;
+        }
+    }
+
     /// The serialized form of deletions, which counts what is merged of them inside deletion branches.
     private static class Markers extends OnDiskDeletionAwareTrieTest.MarkerSerDe
     {
@@ -345,6 +434,12 @@ public class OnDiskStoredBranchTest
         private final Set<Object> formats;
         /// The number of merges of which nothing was left.
         int empty;
+        /// The number of branches with several points that were scanned and found to have none that is left out.
+        int unchanged;
+        /// The number of scans that came to one that is, and of the points that were merged.
+        int scannedInVain;
+        int merged;
+        private int scanned;
 
         LeavingOut(int before, Set<Object> formats)
         {
@@ -369,7 +464,39 @@ public class OnDiskStoredBranchTest
         @Override
         protected int applyDeletions(byte[] content, int start, int length, long[] contexts, int context)
         {
+            ++merged;
             return ByteBuffer.wrap(content).getInt(start) < before ? NO_CONTENT : length;
+        }
+
+        @Override
+        protected void startScan(boolean isExamined, long deletedUpTo)
+        {
+            assertTrue(isExamined);
+            assertEquals(NOT_DELETED, deletedUpTo);
+            scanned = 0;
+        }
+
+        @Override
+        protected int scanContent(byte[] bytes, int start, int end, long[] contexts, int context, int contextBelow)
+        {
+            ++scanned;
+            if (ByteBuffer.wrap(bytes).getInt(start) >= before)
+                return SAME_CONTEXT;
+            ++scannedInVain;
+            return CHANGES;
+        }
+
+        @Override
+        protected boolean scanMarker(byte[] bytes, int start, int end, long[] contexts, int context)
+        {
+            throw new AssertionError();
+        }
+
+        @Override
+        protected boolean endScan()
+        {
+            unchanged += scanned > 1 ? 1 : 0;
+            return true;
         }
 
         @Override
@@ -1451,6 +1578,7 @@ public class OnDiskStoredBranchTest
         int serialized = 0;
         int points = 0;
         int nothingLeft = 0;
+        int unchanged = 0;
         int[] takenAndEmpty = new int[1];
         for (int i = 0; i < 3 * ITERATIONS; ++i)
         {
@@ -1502,12 +1630,13 @@ public class OnDiskStoredBranchTest
             }
             merged += live.merged;
             empty += merger.empty;
+            unchanged += merger.unchanged;
             serialized += live.serialized;
         }
-        String numbers = String.format("Merged %d children, and %d of which nothing was left, with %d nodes that had no others; of %d points, %d serialized; %d results had nothing",
-                                       merged, empty, takenAndEmpty[0], points, serialized, nothingLeft);
+        String numbers = String.format("Merged %d children, and %d of which nothing was left, with %d nodes that had no others; found %d branches unchanged; of %d points, %d serialized; %d results had nothing",
+                                       merged, empty, takenAndEmpty[0], unchanged, points, serialized, nothingLeft);
         if (mergesStored)
-            assertTrue(numbers, merged > 1000 && empty > 1000 && takenAndEmpty[0] > 100 && serialized < points / 50);
+            assertTrue(numbers, merged > 1000 && empty > 1000 && takenAndEmpty[0] > 100 && unchanged > 1000 && serialized < points / 50);
         else
             assertTrue(numbers, merged == 0 && takenAndEmpty[0] == 0);
         assertTrue(numbers, nothingLeft > 0);
@@ -1553,6 +1682,206 @@ public class OnDiskStoredBranchTest
             assertTriesEqual(copy(merged, withSpans, 4096, new Live(null, 4096)), copy(merged, withSpans, 4096, live, new Markers()));
             assertEquals(1, merger.failed);
         }
+    }
+
+    /// Of what has to be looked at, only the points and markers that change and the points above them are merged.
+    @Test
+    public void testOnlyChangesAreMerged() throws TrieSpaceExhaustedException
+    {
+        Assume.assumeTrue(mergesStored);
+        for (int i = 0; i < ITERATIONS / 3; ++i)
+        {
+            Random rand = new Random(9000 + i);
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = InMemoryDeletionAwareTrie.shortLived(VERSION);
+            var mutator = trie.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+            int changedPoints = 0;
+            int changedDeletions = 0;
+            int changedPartitions = 0;
+            int unchanged = 0;
+            for (int partition = 0; partition < 50; ++partition)
+            {
+                boolean changes = false;
+                // Points and deletions under nodes with few children, or many of the same kind under one node, whose children
+                // are listed in other ways
+                int shape = rand.nextInt(6);
+                int positions = shape == 0 ? 243 + rand.nextInt(10)
+                                           : shape <= 2 ? 34 + rand.nextInt(25)
+                                                        : 1 + rand.nextInt(1 + rand.nextInt(80));
+                int step = shape == 0 ? 1 : 1 + rand.nextInt(256 / positions);
+                for (int position = 0; position < positions; ++position)
+                {
+                    // The points are not where the deletions are.
+                    int type = shape == 0 ? 0 : shape <= 2 ? shape - 1 : rand.nextInt(2);
+                    byte[] bytes = { (byte) partition, (byte) (shape <= 2 ? type : 2 * (position / 7) + type), (byte) (position * step) };
+                    boolean isChange = rand.nextInt(60) == 0;
+                    int timestamp = isChange ? Scanning.CHANGING : 1 + rand.nextInt(1000);
+                    if (type == 0)
+                    {
+                        ByteComparable key = ByteComparable.preencoded(VERSION, bytes);
+                        mutator.apply(DeletionAwareTrie.singleton(key, VERSION, new LivePoint(key, timestamp)));
+                        changedPoints += isChange ? 1 : 0;
+                    }
+                    else
+                    {
+                        ByteComparable deleted = ByteComparable.preencoded(VERSION, Arrays.copyOfRange(bytes, 1, 3));
+                        mutator.apply(DeletionAwareTrie.deletionBranch(ByteComparable.preencoded(VERSION, Arrays.copyOf(bytes, 1)),
+                                                                       VERSION,
+                                                                       RangeTrie.branch(deleted, VERSION, new DeletionMarker(deleted, timestamp, timestamp))));
+                        changedDeletions += isChange ? 1 : 0;
+                    }
+                    changes |= isChange;
+                    unchanged += isChange ? 0 : 1;
+                }
+                ByteComparable key = ByteComparable.preencoded(VERSION, new byte[]{ (byte) partition });
+                mutator.apply(DeletionAwareTrie.singleton(key, VERSION, new LivePoint(key, 1)));
+                changedPartitions += changes ? 1 : 0;
+            }
+
+            Scanning merger = new Scanning();
+            Live live = new Live(FORMAT, 4096, merger);
+            live.onlyMerged = Set.of(FORMAT);
+            live.alternateBranchesAtFixedPoints = true;
+            BasicDeletionAwareTrie<LivePoint, DeletionMarker> source = write(trie, withSpans, 4096, FORMAT);
+            assertTriesEqual(trie, copy(source, withSpans, 4096, live, new Markers()));
+            assertEquals(0, live.serialized);
+            assertTrue(unchanged > 500);
+            assertEquals("Seed " + i, changedPoints + changedPartitions, merger.mergedPoints);
+            assertEquals("Seed " + i, 2 * changedDeletions, merger.mergedMarkers);
+            // A change can be found once for the whole branch, and once more when the ones after it have been merged.
+            int changes = changedPoints + changedDeletions;
+            assertTrue(merger.inVain + " scans in vain for " + changes + " changes", merger.inVain >= changes && merger.inVain <= 2 * changes);
+        }
+    }
+
+    /// What a deletion of another trie deletes all of is skipped and what it deletes nothing of is copied, also where this can
+    /// only be told by looking at it, which is done once. Just the positions where both tries have points are merged, and one
+    /// point of every branch that is deleted in part: the first that shows that it is. The others of these are looked at again.
+    @Test
+    public void testDeletedBranchesAreSkipped() throws TrieSpaceExhaustedException
+    {
+        Assume.assumeTrue(mergesStored);
+        for (int i = 0; i < ITERATIONS / 3; ++i)
+        {
+            Random rand = new Random(9500 + i);
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> points = InMemoryDeletionAwareTrie.shortLived(VERSION);
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> deletions = InMemoryDeletionAwareTrie.shortLived(VERSION);
+            var pointsMutator = points.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+            var deletionsMutator = deletions.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+            int deletedInPart = 0;
+            int scans = 0;
+            for (int partition = 0; partition < 50; ++partition)
+            {
+                ByteComparable partitionKey = ByteComparable.preencoded(VERSION, new byte[]{ (byte) partition });
+                pointsMutator.apply(DeletionAwareTrie.singleton(partitionKey, VERSION, new LivePoint(partitionKey, 1)));
+                deletionsMutator.apply(DeletionAwareTrie.singleton(partitionKey, VERSION, new LivePoint(partitionKey, 1)));
+                for (int group = 0; group < 6; ++group)
+                {
+                    ByteComparable deleted = ByteComparable.preencoded(VERSION, new byte[]{ (byte) group });
+                    // All of the group, a part of it, or nothing
+                    int timestamp = new int[]{ 3000, 2000, 1000 }[rand.nextInt(3)];
+                    Set<Boolean> areDeleted = new HashSet<>();
+                    int positions = rand.nextInt(10);
+                    deletionsMutator.apply(DeletionAwareTrie.deletionBranch(partitionKey,
+                                                                            VERSION,
+                                                                            RangeTrie.branch(deleted, VERSION, new DeletionMarker(deleted, timestamp, timestamp))));
+                    for (int position = 0; position < positions; ++position)
+                    {
+                        ByteComparable key = ByteComparable.preencoded(VERSION, new byte[]{ (byte) partition, (byte) group, (byte) position });
+                        int pointTimestamp = 1500 + rand.nextInt(1000);
+                        pointsMutator.apply(DeletionAwareTrie.singleton(key, VERSION, new LivePoint(key, pointTimestamp)));
+                        areDeleted.add(pointTimestamp < timestamp);
+                    }
+                    // The trie with the points can have deletions there as well.
+                    if (rand.nextBoolean())
+                    {
+                        ByteComparable other = ByteComparable.preencoded(VERSION, new byte[]{ (byte) group, 100 });
+                        int otherTimestamp = 500 + rand.nextInt(3000);
+                        pointsMutator.apply(DeletionAwareTrie.deletionBranch(partitionKey,
+                                                                             VERSION,
+                                                                             RangeTrie.branch(other, VERSION, new DeletionMarker(other, otherTimestamp, otherTimestamp))));
+                    }
+                    deletedInPart += areDeleted.size() / 2;
+                    scans += areDeleted.size() == 2 ? positions : areDeleted.size();
+                }
+            }
+
+            List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources = List.of(write(points, withSpans, 4096, FORMAT), write(deletions, withSpans, 4096, FORMAT));
+            BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(sources,
+                                                                                                     LivePoint::combineCollection,
+                                                                                                     DeletionMarker::combineCollection,
+                                                                                                     DeletionMarker::applyTo);
+            WithDeletions merger = new WithDeletions();
+            Live live = new Live(FORMAT, 4096, merger);
+            live.alternateBranchesAtFixedPoints = true;
+            assertTriesEqual(copy(merged, withSpans, 4096, new Live(null, 4096)), copy(merged, withSpans, 4096, live, new Markers()));
+            assertEquals(0, live.serialized);
+            assertTrue(deletedInPart > 20);
+            assertEquals("Seed " + i, 50 + deletedInPart, merger.mergedPoints);
+            assertEquals("Seed " + i, scans, merger.scans);
+        }
+    }
+
+    /// Where everything changes, few branches are scanned before they are merged. When this ends, they soon are again.
+    @Test
+    public void testScansInVain() throws TrieSpaceExhaustedException, IOException
+    {
+        Assume.assumeTrue(mergesStored);
+        InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = InMemoryDeletionAwareTrie.shortLived(VERSION);
+        var mutator = trie.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+        // The ones in the middle are left out.
+        int points = 4096;
+        for (int i = 0; i < 3 * points; ++i)
+        {
+            ByteComparable key = ByteComparable.preencoded(VERSION, new byte[]{ (byte) (i >> 8), (byte) (i >> 4 & 15), (byte) (i & 15) });
+            mutator.apply(DeletionAwareTrie.singleton(key, VERSION, new LivePoint(key, i / points == 1 ? 1 : 1000)));
+        }
+
+        LeavingOut merger = new LeavingOut(500, Set.of(FORMAT));
+        Live live = new Live(FORMAT, 4096, merger);
+        live.onlyMerged = Set.of(FORMAT);
+        List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources = List.of(write(trie, withSpans, 4096, FORMAT));
+        try (DataOutputBuffer out = output(4096))
+        {
+            long root = OnDiskDeletionAwareTrieWriter.write(mergeFrom(500, sources, live, new int[1]), live, OnDiskDeletionAwareTrieTest.MARKER, out, withSpans);
+            assertTriesEqual(pointsFrom(500, 0, trie), open(out.asNewBuffer(), root, FORMAT, withSpans.childOrder(Direction.FORWARD)));
+        }
+        String numbers = String.format("%d scans in vain, %d points merged", merger.scannedInVain, merger.merged);
+        assertTrue(numbers, merger.scannedInVain >= 16 && merger.scannedInVain < points / 4);
+        assertTrue(numbers, merger.merged >= points && merger.merged < points + points / 10);
+    }
+
+    /// The same for deletions: once not all of them change any more, the ones of a partition that do not are copied.
+    @Test
+    public void testScansOfDeletionsInVain() throws TrieSpaceExhaustedException
+    {
+        Assume.assumeTrue(mergesStored);
+        InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = InMemoryDeletionAwareTrie.shortLived(VERSION);
+        var mutator = trie.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+        int changes = 0;
+        for (int partition = 0; partition < 60; ++partition)
+        {
+            ByteComparable partitionKey = ByteComparable.preencoded(VERSION, new byte[]{ (byte) partition });
+            mutator.apply(DeletionAwareTrie.singleton(partitionKey, VERSION, new LivePoint(partitionKey, 1)));
+            for (int i = 0; i < 100; ++i)
+            {
+                // All of a third of the partitions, and the first of the others.
+                boolean isChange = partition / 20 == 1 || i == 0;
+                int timestamp = isChange ? Scanning.CHANGING : 1 + i;
+                ByteComparable deleted = ByteComparable.preencoded(VERSION, new byte[]{ (byte) i });
+                mutator.apply(DeletionAwareTrie.deletionBranch(partitionKey, VERSION, RangeTrie.branch(deleted, VERSION, new DeletionMarker(deleted, timestamp, timestamp))));
+                changes += isChange ? 1 : 0;
+            }
+        }
+
+        Scanning merger = new Scanning();
+        Live live = new Live(FORMAT, 4096, merger);
+        live.onlyMerged = Set.of(FORMAT);
+        live.alternateBranchesAtFixedPoints = true;
+        assertTriesEqual(trie, copy(write(trie, withSpans, 4096, FORMAT), withSpans, 4096, live, new Markers()));
+        assertEquals(0, live.serialized);
+        String numbers = String.format("%d scans in vain, %d markers merged for %d changes", merger.inVain, merger.mergedMarkers, changes);
+        assertTrue(numbers, merger.inVain >= 16 && merger.inVain < changes / 4);
+        assertTrue(numbers, merger.mergedMarkers >= 2 * changes && merger.mergedMarkers < 2 * changes + changes / 10);
     }
 
     /// A part of a trie takes the branches that are inside it.
