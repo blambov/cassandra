@@ -309,6 +309,12 @@ public class CompactionController extends AbstractCompactionController
         return !realm.onlyPurgeRepairedTombstones() || compactingRepaired;
     }
 
+    @Override
+    public long purgeableBefore()
+    {
+        return overlapTracker != null ? super.purgeableBefore() : Long.MIN_VALUE;
+    }
+
     boolean shouldProvideTombstoneSources()
     {
         return tombstoneOption != TombstoneOption.NONE && compactingRepaired() && overlapTracker != null;

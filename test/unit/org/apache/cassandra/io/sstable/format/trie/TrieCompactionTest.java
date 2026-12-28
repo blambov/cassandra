@@ -87,7 +87,6 @@ import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -1451,20 +1450,6 @@ public class TrieCompactionTest extends TrieCompactionTester
         {
             CassandraRelevantProperties.BF_RECREATE_ON_FP_CHANCE_CHANGE.reset();
         }
-    }
-
-    /// Nothing is copied from sstables that have deletions or data that expires.
-    @Test
-    public void testNothingCopiedFromSSTablesWithDeletions() throws Throwable
-    {
-        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie' AND bloom_filter_fp_chance = 1");
-        disableCompaction();
-        populate();
-        for (SSTableReader sstable : liveSSTables())
-            assertTrue(sstable.mayHaveTombstones());
-        long[] before = copied();
-        compactBothWays(sstable -> true, true);
-        assertArrayEquals(before, copied());
     }
 
     private static Collection<File> dataFiles(ColumnFamilyStore cfs)

@@ -21,6 +21,7 @@ package org.apache.cassandra.db;
 import java.util.function.LongPredicate;
 
 import org.apache.cassandra.db.compaction.CompactionRealm;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.schema.CompactionParams;
 
@@ -42,6 +43,16 @@ public abstract class AbstractCompactionController implements AutoCloseable
     }
 
     public abstract boolean compactingRepaired();
+
+    /**
+     * No tombstone with this local deletion time or a later one is purged, whatever its partition and its timestamp are.
+     */
+    public long purgeableBefore()
+    {
+        if (!compactingRepaired())
+            return Long.MIN_VALUE;
+        return realm.mayIgnoreGcGrace() ? Cell.NO_DELETION_TIME : gcBefore;
+    }
 
     public Iterable<UnfilteredRowIterator> shadowSources(DecoratedKey key, boolean tombstoneOnly)
     {

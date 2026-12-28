@@ -40,6 +40,7 @@ import org.apache.cassandra.db.partitions.PartitionTrieSections;
 import org.apache.cassandra.db.partitions.PartitionUpdateTrieView;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieBackedRow;
@@ -56,6 +57,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.PartitionTrieSource;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Clock;
@@ -88,12 +90,13 @@ import org.apache.cassandra.utils.Throwables;
 /// Where the merge has something that only one source has, and nothing has to be done to it, the result is that
 /// source's branch as it is. A source that is a trie sstable has it in the form that the result is written in, and
 /// the writer of the result can then copy the bytes in place of walking the branch (see "Copying stored branches" in
-/// `OnDiskTrie.md` and [PartitionTrieSource#partitionTrie(Range, boolean)]). This is done for the sources that have
-/// no tombstones and nothing that expires, so that nothing of them can be purged or changed by the purge, and that
+/// `OnDiskTrie.md` and [PartitionTrieSource#partitionTrie(Range, boolean)]). This is done for the sources whose
+/// tombstones and expiring data, if they have any, are all too young for the purge to change something of them, and that
 /// number their columns as the result does ([#canCopyBranches]). What is copied can be a part of a partition, e.g. a
 /// run of rows that the other sources have nothing among, or any number of whole partitions; the latter only if the
 /// writer has no use for their keys, and if no writer switch can fall among them. A writer of trie sstables needs
-/// their keys for its filter, unless this can be made of the filters of the sources.
+/// their keys for its filter, unless this can be made of the filters of the sources. Partitions that have deletions of
+/// more than single cells are always walked.
 ///
 /// Where several of these sources have something, e.g. new versions of the same rows, the writer merges the bytes that
 /// they have stored, which takes choosing between the serialized versions of a row's liveness or of a cell and copying
@@ -249,20 +252,29 @@ public class CompactionTrie implements AutoCloseable
         this.sections = new Sections(merged, metadata, columns);
     }
 
+    /// Whether the purge may change something of the given source: drop a tombstone, or turn expired data into one. This
+    /// goes by the earliest of the source's local deletion times, which for data that expires is when it does.
+    private boolean mayPurge(SSTableReader sstable)
+    {
+        StatsMetadata statistics = sstable.getSSTableMetadata();
+        long earliest = statistics.minLocalDeletionTime;
+        return earliest < controller.purgeableBefore() || earliest <= nowInSec && statistics.maxTTL != Cell.NO_TTL;
+    }
+
     /// Whether what the given source has can go to the result in the form that the source stores it in, i.e. without
     /// being walked, where the format of the two is one that can do this (see
     /// [PartitionTrieSource#partitionTrie(Range, boolean)]). This takes a source
-    /// - that has no tombstones and nothing that expires: nothing of it can be purged or turn into a tombstone, so
-    ///   the walk would give all of it to the result as it is (see `Sections`);
+    /// - that the purge changes nothing of, so that the walk would give all of it to the result as it is (see
+    ///   `Sections`);
     /// - that numbers its columns as the result does, as the numbers are in the keys of the cells.
     ///
     /// What only one source has is copied, and what several sources for which this holds have is merged in the form that
     /// they store it in. What a source for which it does not hold also has something of, or a deletion of one applies to,
     /// is walked.
-    private static boolean canCopyBranches(SSTableReader sstable, RegularAndStaticColumns columns)
+    private boolean canCopyBranches(SSTableReader sstable, RegularAndStaticColumns columns)
     {
         return CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.getBoolean()
-               && !sstable.mayHaveTombstones()
+               && !mayPurge(sstable)
                && sstable.header.columns().equals(columns);
     }
 

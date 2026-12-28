@@ -447,6 +447,19 @@ public class MetadataCollector implements PartitionStatisticsCollector
         totalColumnsSet += cells;
     }
 
+    /**
+     * Counts tombstones and expiring data that are written without being given to this collector: the given share of the
+     * ones that an sstable has, whose times are the given ones.
+     */
+    public void addUncollectedDropTimes(TombstoneHistogram dropTimes, double share)
+    {
+        dropTimes.forEach((localDeletionTime, count) -> {
+            int tombstones = (int) Math.round(count * share);
+            if (tombstones > 0)
+                estimatedTombstoneDropTime.update(localDeletionTime, tombstones);
+        });
+    }
+
     public Map<MetadataType, MetadataComponent> finalizeMetadata(String partitioner, double bloomFilterFPChance, long repairedAt, TimeUUID pendingRepair, boolean isTransient, SerializationHeader header, ByteBuffer firstKey, ByteBuffer lastKey)
     {
         assert minClustering.kind() == ClusteringPrefix.Kind.CLUSTERING || minClustering.kind().isStart();

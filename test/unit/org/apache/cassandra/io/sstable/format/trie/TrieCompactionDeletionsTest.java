@@ -33,13 +33,17 @@ import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.streamhist.TombstoneHistogram;
 
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /// Compactions with tries of sstables that have tombstones and expiring data: where they copy or merge something in the
 /// form that it is stored in, they must make of it what a walk of the tries and the compaction with iterators do.
@@ -273,6 +277,55 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
         return !row.isEmpty() && row.one().has("entry");
     }
 
+    /// Expiring data and tombstones of cells that cannot be purged yet are copied and merged as what does not expire is.
+    @Test
+    public void testNothingToPurge() throws Throwable
+    {
+        for (int seed = 0; seed < 4; ++seed)
+        {
+            createTable();
+            Content content = new Content(seed);
+            content.expiring = seed % 2 == 0 ? 0.5 : 0;
+            content.deletedCells = seed == 0 ? 0 : 0.3;
+            // An sstable that has tombstones as well as expiring data does not tell when the first of them expires.
+            if (seed == 2)
+                content.deletionTimes = new long[]{ 1000 };
+            for (int i = 0; i < 4; ++i)
+                content.sstable();
+            for (SSTableReader sstable : liveSSTables())
+                assertTrue(sstable.mayHaveTombstones());
+
+            Object[] results = compactCopying();
+            Result copying = (Result) results[0];
+            long[] copied = (long[]) results[1];
+            assertThat(copied[2]).as("rows merged, seed %d", seed).isGreaterThan(1000);
+        }
+    }
+
+    /// Tombstones that are old enough to be purged are copied and merged too where the table's settings are such that they
+    /// are not purged.
+    @Test
+    public void testPurgeTurnedOff() throws Throwable
+    {
+        for (boolean onlyRepaired : new boolean[]{ false, true })
+        {
+            createTable();
+            if (onlyRepaired)
+                alterTable("ALTER TABLE %s WITH compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': false, 'only_purge_repaired_tombstones': true}");
+            else
+                cfs().setNeverPurgeTombstones(true);
+            Content content = new Content(400);
+            content.deletedCells = 0.1;
+            content.deletionTimes = OLD;
+            for (int i = 0; i < 2; ++i)
+                content.sstable();
+
+            Object[] results = compactCopying();
+            assertThat(((long[]) results[1])[2]).as("rows merged").isGreaterThan(1000);
+            assertThat(((Result) results[0]).contents.get(0)).contains(" ldt=" + (now + OLD[0]) + ']');
+        }
+    }
+
     /// All kinds of deletions, which can be purged or not, and expiring data that has expired or not.
     @Test
     public void testDeletions() throws Throwable
@@ -294,5 +347,50 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
 
             compactCopying();
         }
+    }
+
+    /// Nothing is copied from an sstable that has a tombstone that can be purged, or data that has expired.
+    @Test
+    public void testNothingCopiedWhereThereIsSomethingToPurge() throws Throwable
+    {
+        for (boolean expired : new boolean[]{ false, true })
+        {
+            createTable();
+            Content content = new Content(200);
+            content.expiring = expired ? 0.01 : 0;
+            content.expirationTimes = new long[]{ YOUNG[0] };
+            content.deletedCells = expired ? 0 : 0.01;
+            content.deletionTimes = OLD;
+            for (int i = 0; i < 2; ++i)
+                content.sstable();
+
+            Object[] results = compactCopying();
+            assertArrayEquals(new long[3], (long[]) results[1]);
+        }
+    }
+
+    /// The times when the tombstones and the expiring data of the copied parts can be dropped are counted.
+    @Test
+    public void testDropTimes() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie' AND bloom_filter_fp_chance = 1 AND gc_grace_seconds = " + GC_GRACE);
+        disableCompaction();
+        Content content = new Content(300);
+        content.deletedCells = 0.3;
+        content.density = 1;
+        content.sstable();
+
+        Object[] results = compactCopying();
+        assertThat(((long[]) results[1])[0]).isPositive();
+        double expected = count(((Result) results[2]).metadata.get(0).estimatedTombstoneDropTime);
+        assertThat(expected).isGreaterThan(1000);
+        assertThat(count(((Result) results[0]).metadata.get(0).estimatedTombstoneDropTime)).isBetween(expected * 0.9, expected * 1.1);
+    }
+
+    private static double count(TombstoneHistogram histogram)
+    {
+        long[] count = new long[1];
+        histogram.forEach((time, value) -> count[0] += value);
+        return count[0];
     }
 }

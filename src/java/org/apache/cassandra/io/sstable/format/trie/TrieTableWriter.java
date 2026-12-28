@@ -728,7 +728,8 @@ public class TrieTableWriter extends SSTableWriter
         /// The rows and cells that the branches taken for the partition that is being written are counted as.
         private double storedRows;
         private double storedCells;
-        /// The total size of the branches that were taken with whole partitions in them.
+        /// The total size of the branches that were taken, and of the ones with whole partitions in them.
+        long storedSize;
         long storedPartitionsSize;
 
         ContentCollector(OnDiskTrieWriter.DataSerializer<Object> serializer, BooleanSupplier stop)
@@ -824,6 +825,7 @@ public class TrieTableWriter extends SSTableWriter
 
         private void collectStored(boolean isChild, byte[] path, int pathLength, long length)
         {
+            storedSize += length;
             if (partitionsReached > 0)
             {
                 partitionSize += length;
@@ -1032,7 +1034,7 @@ public class TrieTableWriter extends SSTableWriter
             if (last != null)
                 filterWriter.sectionEnded(last);
             if (hasStored)
-                collectStored(storedSources, storedSourcesSize, collector.storedPartitionsSize, rowsPerByte, cellsPerByte);
+                collectStored(storedSources, storedSourcesSize, collector.storedSize, collector.storedPartitionsSize, rowsPerByte, cellsPerByte);
         }
         catch (IOException e)
         {
@@ -1062,7 +1064,8 @@ public class TrieTableWriter extends SSTableWriter
 
     /// Gives the collector of the statistics what stands for the content that was taken in the form that its source
     /// stores it in, which the collector was not given: the bounds of the times of the sstables that it can come
-    /// from, whatever of them was taken, and for the partitions that were taken whole, whose size was
+    /// from, whatever of them was taken, the share of their tombstones and expiring data that the size of all that was
+    /// taken, `storedSize`, is of theirs, and for the partitions that were taken whole, whose size was
     /// `storedPartitionsSize` in all, the share of the rows and cells of these sstables that this size is of
     /// theirs, and all keys of these sstables for the estimator of the number of keys. The partitions are counted by
     /// what the filter has, and are the same share as the rows if there is no filter that can tell. (The rows and
@@ -1070,12 +1073,14 @@ public class TrieTableWriter extends SSTableWriter
     ///
     /// The estimator can thus have more keys than the sstable, by no more than these sstables have, and the other
     /// counts are only as good as the content of these sstables is uniform.
-    private void collectStored(Collection<SSTableReader> sources, long sourcesSize, long storedPartitionsSize, double rowsPerByte, double cellsPerByte)
+    private void collectStored(Collection<SSTableReader> sources, long sourcesSize, long storedSize, long storedPartitionsSize, double rowsPerByte, double cellsPerByte)
     {
         long sourcesKeys = 0;
+        double share = sourcesSize > 0 ? Math.min(1, (double) storedSize / sourcesSize) : 0;
         for (SSTableReader source : sources)
         {
             metadataCollector.updateBounds(source.getSSTableMetadata());
+            metadataCollector.addUncollectedDropTimes(source.getSSTableMetadata().estimatedTombstoneDropTime, share);
             sourcesKeys += source.estimatedKeys();
         }
         if (storedPartitionsSize <= 0 || sourcesSize <= 0)
