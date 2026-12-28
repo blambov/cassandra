@@ -823,6 +823,32 @@ is content that the serializer's part cannot merge, e.g. two versions of a count
 units have more than 64 nodes in common on one path. The walk then takes or merges what is below the child, if that is
 possible. The serializer is told of every child that was merged (`storedMerged`).
 
+#### With deletion branches
+
+The units of a deletion-aware trie (see below) can have deletion branches in them. The merger of such a trie
+(`StoredDeletionAwareBranchMerger`) follows the ones of all units together with their live branches, and writes what
+becomes of the two to two outputs. The deletion branch that this makes is then put in front of what the node that it
+belongs to has below it in the live branch, which is where a writer has it.
+
+- Because the merge starts with the last position, the deletion that a source has open at some point is the one that the
+  last marker the merge has met in it has on its left side. The deletion of the result is the one that supersedes the
+  others.
+- The markers that the units have at a position are merged to one with the deletion of the result after it and before it,
+  which is left out if that is the same.
+- Live content is merged first, and what this gives is then changed as the deletion that is open at its position
+  requires. No source has anything that its own deletions delete, so this is only needed below deletions of other sources
+  than the one of the content.
+- What only one of the units has, of both kinds, is copied where no other source has a deletion open, if it does not need
+  another context. For a branch of deletions only the part of the context that alternate branches depend on matters; if
+  that is another one, the branch is merged by itself, which writes its markers again.
+- With the bounds of the timestamps that a source has, many of its branches need not be looked at: one is left out when
+  the open deletion is as new as the newest data of its source, and nothing has to be deleted in it when it is older than
+  the oldest. In the second case, the branches of all sources between two markers are merged like those of a trie
+  without deletions.
+
+This is done for units that have the deletion branches as a whole. Where these begin above the node whose units are
+taken, as in the partitions that do not fit a page, the merge remains a walk.
+
 ## Range and deletion-aware tries
 
 Range tries, deletion branches among them, are always written ordered: a boundary that is presented before a node's

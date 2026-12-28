@@ -113,7 +113,7 @@ import org.apache.cassandra.utils.CassandraUInt;
 /// Branches that several tries have at the same place are merged in the form that they are stored in as well, by
 /// comparing the times at the start of the payloads and copying the one that wins. What it has after its TTL depends on
 /// nothing but its own times, and is always taken as it is; the times are written again only where the result has
-/// another context (see [PartitionTriePayloadMerger]).
+/// another context (see [PartitionTriePayloadMerger]). Their deletions are merged by their times too.
 ///
 /// ## Deletions
 ///
@@ -235,20 +235,29 @@ public final class PartitionTriePayloads
 
     /// As above, for a trie whose stored branches a writer can take as they are, see
     /// [#serializers(Object, boolean)].
-    public static OnDiskCursor.DataDeserializer<Object> liveDeserializer(DeserializationHelper helper, boolean isCounterTable, Object storedForm)
+    ///
+    /// @param minTimestamp not greater than any timestamp of what the trie has
+    /// @param maxTimestamp not less than any of them. Where branches of several tries are merged, these two tell what the
+    ///                     deletions of others delete, or do not apply to, as a whole.
+    public static OnDiskCursor.DataDeserializer<Object> liveDeserializer(DeserializationHelper helper, boolean isCounterTable, Object storedForm, long minTimestamp, long maxTimestamp)
     {
-        return new LiveDeserializer(helper, isCounterTable, storedForm);
+        return new LiveDeserializer(helper, isCounterTable, new StoredFormat(storedForm, minTimestamp, maxTimestamp));
     }
 
     /// What the serializers and deserializers of this class give as the form that their content is stored in, which
-    /// is the same for two of them if they were given equal objects for the rest of what it depends on.
-    private static final class StoredFormat
+    /// is the same for two of them if they were given equal objects for the rest of what it depends on. The one of a
+    /// deserializer also has bounds of what its trie has.
+    static final class StoredFormat
     {
         private final Object form;
+        final long minTimestamp;
+        final long maxTimestamp;
 
-        StoredFormat(Object form)
+        StoredFormat(Object form, long minTimestamp, long maxTimestamp)
         {
             this.form = form;
+            this.minTimestamp = minTimestamp;
+            this.maxTimestamp = maxTimestamp;
         }
 
         @Override
@@ -316,7 +325,7 @@ public final class PartitionTriePayloads
 
         private Serializers(Object storedForm, boolean isCounterTable)
         {
-            this.storedFormat = storedForm != null ? new StoredFormat(storedForm) : null;
+            this.storedFormat = storedForm != null ? new StoredFormat(storedForm, Long.MIN_VALUE, Long.MAX_VALUE) : null;
             this.merger = storedForm != null ? new PartitionTriePayloadMerger(isCounterTable) : null;
         }
 
@@ -715,11 +724,11 @@ public final class PartitionTriePayloads
         private final boolean isCounterTable;
         private final StoredFormat storedFormat;
 
-        LiveDeserializer(DeserializationHelper helper, boolean isCounterTable, Object storedForm)
+        LiveDeserializer(DeserializationHelper helper, boolean isCounterTable, StoredFormat storedFormat)
         {
             this.helper = helper;
             this.isCounterTable = isCounterTable;
-            this.storedFormat = storedForm != null ? new StoredFormat(storedForm) : null;
+            this.storedFormat = storedFormat;
         }
 
         @Override

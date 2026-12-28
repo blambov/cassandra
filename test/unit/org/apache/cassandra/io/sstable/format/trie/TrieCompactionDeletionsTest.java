@@ -315,17 +315,41 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
         for (int kind = 0; kind < 4; ++kind)
         {
             createTable();
-            Content content = new Content(500 + kind);
-            content.deletedPartitions = kind == 0 ? 1 : 0;
-            content.deletedRanges = kind == 1 ? 1 : 0;
-            content.deletedRows = kind == 2 ? 1 : 0;
-            content.deletedCollections = kind == 3 ? 1 : 0;
+            Content content = contentWithDeletions(500 + kind, kind);
             for (int i = 0; i < 3; ++i)
                 content.sstable(i, 3);
 
             long[] copied = (long[]) compactCopying()[1];
             assertThat(copied[0]).as("times whole partitions were copied, kind %d", kind).isGreaterThan(400);
         }
+    }
+
+    /// Partitions of several sstables that have deletions which cannot be purged yet are merged in the form that they are
+    /// stored in.
+    @Test
+    public void testPartitionsWithDeletionsAreMerged() throws Throwable
+    {
+        for (int kind = 0; kind < 4; ++kind)
+        {
+            createTable();
+            Content content = contentWithDeletions(600 + kind, kind);
+            for (int i = 0; i < 3; ++i)
+                content.sstable();
+
+            long[] copied = (long[]) compactCopying()[1];
+            assertThat(copied[2]).as("rows merged, kind %d", kind).isGreaterThan(100);
+        }
+    }
+
+    /// Content with deletions of one kind, everywhere where there can be some.
+    private Content contentWithDeletions(int seed, int kind)
+    {
+        Content content = new Content(seed);
+        content.deletedPartitions = kind == 0 ? 1 : 0;
+        content.deletedRanges = kind == 1 ? 1 : 0;
+        content.deletedRows = kind == 2 ? 1 : 0;
+        content.deletedCollections = kind == 3 ? 1 : 0;
+        return content;
     }
 
     /// Tombstones that are old enough to be purged are copied and merged too where the table's settings are such that they

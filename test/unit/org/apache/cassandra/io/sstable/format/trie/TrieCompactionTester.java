@@ -452,6 +452,9 @@ public abstract class TrieCompactionTester extends CQLTester
         }
 
         restoreInputs();
+        boolean haveDeletions = false;
+        for (SSTableReader sstable : liveSSTables())
+            haveDeletions |= sstable instanceof TrieTableReader && ((TrieTableReader) sstable).trie().deletionOnlyTrie().entryIterator().hasNext();
         long[] beforeWalking = copied();
         CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(false);
         Result walking = compact(true, which, major);
@@ -466,11 +469,19 @@ public abstract class TrieCompactionTester extends CQLTester
         assertEquals(fromIterators.statistics, walking.statistics);
         assertEquals(fromIterators.contents, copying.contents);
         assertEquals(fromIterators.partitionsMerged, walking.partitionsMerged);
-        // The same is reported of what several sstables have. What is copied is not counted.
-        for (int versions = 2; versions <= walking.rowsMerged.length; ++versions)
+        // The same is reported of what several sstables have, except that the versions of a row which a deletion leaves
+        // nothing of need not be counted. What is copied is not counted.
+        long rowsWalked = 0;
+        long rowsCopying = 0;
+        for (int versions = walking.rowsMerged.length; versions > 1; --versions)
         {
             assertEquals(walking.partitionsMerged.get(versions), copying.partitionsMerged.get(versions));
-            assertEquals(walking.rowsMerged[versions - 1], copying.rowsMerged[versions - 1]);
+            rowsWalked += walking.rowsMerged[versions - 1];
+            rowsCopying += copying.rowsMerged[versions - 1];
+            if (haveDeletions)
+                assertThat(rowsCopying).isLessThanOrEqualTo(rowsWalked);
+            else
+                assertEquals(rowsWalked, rowsCopying);
         }
         assertThat(copying.partitionsMerged.getOrDefault(1, 0L)).isLessThanOrEqualTo(walking.partitionsMerged.getOrDefault(1, 0L));
         assertThat(copying.rowsMerged[0]).isLessThanOrEqualTo(walking.rowsMerged[0]);

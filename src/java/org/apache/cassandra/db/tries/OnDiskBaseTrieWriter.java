@@ -652,6 +652,9 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     private void startMerger(StoredBranchMerger merger, OnDiskCursor<?>[] sources, int count)
     {
         merger.start(count);
+        for (int s = 0; s < count; ++s)
+            if (hasFormatOf(sources[s]))
+                merger.setSource(s, sources[s].storedFormat);
         int contextSize = merger.contextSize;
         if (contextSize == 0)
             return;

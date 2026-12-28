@@ -548,8 +548,8 @@ public class PartitionTriePayloadsTest
     {
         assertNull(PartitionTriePayloads.serializers().live().storedFormat());
         OnDiskTrieWriter.DataSerializer<Object> live = PartitionTriePayloads.serializers("form", false).live();
-        assertEquals(live.storedFormat(), PartitionTriePayloads.liveDeserializer(helper, false, "form").storedFormat());
-        assertNotEquals(live.storedFormat(), PartitionTriePayloads.liveDeserializer(helper, false, "other form").storedFormat());
+        assertEquals(live.storedFormat(), PartitionTriePayloads.liveDeserializer(helper, false, "form", 0, 1).storedFormat());
+        assertNotEquals(live.storedFormat(), PartitionTriePayloads.liveDeserializer(helper, false, "other form", 0, 1).storedFormat());
         assertNull(PartitionTriePayloads.liveDeserializer(helper, false).storedFormat());
 
         live.started();

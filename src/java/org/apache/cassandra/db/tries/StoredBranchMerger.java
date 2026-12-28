@@ -38,6 +38,9 @@ import org.apache.cassandra.utils.vint.VIntCoding;
 /// that this serializer writes ([OnDiskContentForm#storedFormat]), and list the children of their nodes
 /// [starting with the closest][OnDiskCursor.ChildOrder#FIRST_CLOSEST].
 ///
+/// Alternate branches can only be copied together with the branch that they are in. The ones of a deletion-aware trie
+/// are merged by [StoredDeletionAwareBranchMerger].
+///
 /// If the content depends on the content above it, each trie has its own context for the branches that are merged, and
 /// the result another. A content is written for the context that the result has at its place, and where a branch that
 /// is copied needs a context that the result does not have, the content closest to its root is made to give it, or
@@ -63,7 +66,7 @@ public abstract class StoredBranchMerger
 
     /// Branches with more nodes than this that branch or have content on one path are not merged. This limits the depth
     /// of the recursion.
-    private static final int MAX_DEPTH = 64;
+    static final int MAX_DEPTH = 64;
 
     /// The number of `long` values of a context, see [OnDiskCursor.DataDeserializer#contextSize].
     final int contextSize;
@@ -71,27 +74,27 @@ public abstract class StoredBranchMerger
     /// The contexts of the sources, in their order, followed by the one of the result, and then by the ones that apply
     /// below the content that has been passed on the way to the nodes that are being merged.
     long[] contexts;
-    private int contextsEnd;
+    int contextsEnd;
 
     /// For each source, the bytes of the unit that it has, starting at [#SLACK].
     private byte[][] unitBytes = new byte[0][];
-    private int sourceCount;
+    int sourceCount;
 
     /// The merged units.
-    private byte[] out = new byte[1 << 13];
-    private Output output = new Output(out);
-    private int outEnd;
+    byte[] out = new byte[1 << 13];
+    Output output = new Output(out);
+    int outEnd;
     /// Where the unit that is being made has to end, and whether it was found not to.
-    private int outLimit;
+    int outLimit;
     private boolean outOfRoom;
     /// The length of the last result that was made of several units as a part of their total length. If something was
     /// found to be too long after that, this is at least what would have made that known.
     private double lengthRatio;
 
     /// The nodes on the path to the one that is being merged.
-    private final Level[] levels = new Level[MAX_DEPTH];
+    final Level[] levels = new Level[MAX_DEPTH];
     /// The contents that the branches have at a position.
-    private Content[] contents = new Content[0];
+    Content[] contents = new Content[0];
 
     protected StoredBranchMerger(int contextSize)
     {
@@ -110,8 +113,26 @@ public abstract class StoredBranchMerger
         public int end;
         /// The index in the array of contexts where the one that the content was written with starts.
         public int context;
+        /// The number of the source that it is of.
+        public int source;
         /// The index of the branch that it is of.
-        private int branch;
+        int branch;
+
+        void set(Branch branch, int start, int end)
+        {
+            this.bytes = branch.bytes;
+            this.start = start;
+            this.end = end;
+            this.context = branch.context;
+            this.source = branch.source;
+        }
+    }
+
+    /// Called for every source at the start of the merges of the children of a position, with the object that its trie
+    /// gives for the form that it is stored in (see [OnDiskContentForm#storedFormat]). This is equal for all of them,
+    /// but can have more that is only about the one trie.
+    protected void setSource(int source, Object storedFormat)
+    {
     }
 
     /// Merges the contents that several branches have at one position, or makes the content that one has fit the
@@ -223,16 +244,26 @@ public abstract class StoredBranchMerger
         sourceCount = sources;
         outEnd = 0;
         if (contents.length < sources)
-        {
-            unitBytes = Arrays.copyOf(unitBytes, sources);
-            contents = new Content[sources];
-            for (int i = 0; i < sources; ++i)
-                contents[i] = new Content();
-            Arrays.fill(levels, null);
-        }
+            ensureSources(sources);
         contextsEnd = (sources + 1) * contextSize;
         ensureContexts();
         level(0).count = 0;
+    }
+
+    /// Called with a number of sources that is greater than all before it.
+    void ensureSources(int sources)
+    {
+        unitBytes = Arrays.copyOf(unitBytes, sources);
+        contents = newContents(sources);
+        Arrays.fill(levels, null);
+    }
+
+    static Content[] newContents(int count)
+    {
+        Content[] contents = new Content[count];
+        for (int i = 0; i < count; ++i)
+            contents[i] = new Content();
+        return contents;
     }
 
     /// The index in [#contexts] where the context of the source with the given number is to be, or, with the number of
@@ -255,6 +286,7 @@ public abstract class StoredBranchMerger
         branch.start = SLACK;
         branch.node = SLACK + length;   // where the node ends until its code is there to be read
         branch.context = contextStart(source);
+        branch.source = source;
         return bytes;
     }
 
@@ -348,11 +380,13 @@ public abstract class StoredBranchMerger
     // or leaves out a part of it. What is copied is not followed to its end, which would take much longer than the copy.
 
     /// Stands for the node of a position that has nothing below it.
-    private static final int NONE = 0;
+    static final int NONE = 0;
 
     /// What one source has of what is being merged at one level of the recursion.
-    private static final class Branch
+    static final class Branch
     {
+        /// The number of the source.
+        int source;
         /// The branch begins at `start` in these bytes. What is before that is not a part of it, and can be anything.
         byte[] bytes;
         int start;
@@ -367,8 +401,9 @@ public abstract class StoredBranchMerger
         int lastChild;
         int nextChild;
 
-        void set(byte[] bytes, int start, int node, int context)
+        void set(int source, byte[] bytes, int start, int node, int context)
         {
+            this.source = source;
             this.bytes = bytes;
             this.start = start;
             this.node = node;
@@ -378,8 +413,11 @@ public abstract class StoredBranchMerger
 
     /// A level of the recursion: the branches that are merged there, all of which have the same path, and the node that
     /// they are made into.
-    private static final class Level
+    static class Level
     {
+        /// Returned by [#addChains] if the branches do not all have chains with the same first transition.
+        static final int NO_COMMON_TRANSITION = -2;
+
         final Branch[] branches;
         int count;
 
@@ -400,6 +438,103 @@ public abstract class StoredBranchMerger
             branches = new Branch[sources];
             for (int i = 0; i < sources; ++i)
                 branches[i] = new Branch();
+        }
+
+        /// Moves the branches from the one with the given index on, which are all at chain nodes with at least as many
+        /// transitions, on by the given number of these.
+        void passTransitions(int from, int transitions)
+        {
+            for (int i = from; i < count; ++i)
+                branches[i].node = afterTransitions(branches[i].bytes, branches[i].node, transitions);
+        }
+
+        /// Makes this level have the branches of the one above it that have anything below the position that they are at,
+        /// if all of these are at chain nodes that begin with the same transition. `transition` is the one that they have
+        /// to begin with, -1 if it can be any. Returns the one that they do, `transition` if there are no branches, or
+        /// [#NO_COMMON_TRANSITION].
+        int addChains(Level above, int transition)
+        {
+            count = 0;
+            for (int i = 0; i < above.count; ++i)
+            {
+                Branch branch = above.branches[i];
+                int node = branch.node;
+                if (node == NONE)
+                    continue;
+                if (!isChain(node))
+                    return NO_COMMON_TRANSITION;
+                int first = branch.bytes[(node >> 8) - 1] & 0xFF;
+                if (transition >= 0 && first != transition)
+                    return NO_COMMON_TRANSITION;
+                transition = first;
+                branches[count++].set(branch.source, branch.bytes, branch.start, node, branch.context);
+            }
+            return transition;
+        }
+
+        /// Lists the children of the nodes that the branches are at, to be made into one node. Returns whether all of
+        /// them have children with the same transitions.
+        boolean listAllChildren()
+        {
+            boolean same = true;
+            int listed = 0;
+            for (int i = 0; i < count; ++i)
+            {
+                Branch branch = branches[i];
+                int from = listed;
+                if (branch.node != NONE)
+                    listed = listChildren(this, branch, from);
+                branch.firstChild = from;
+                branch.nextChild = branch.lastChild = listed - 1;
+                same = same && Arrays.equals(childTransitions, from, listed, childTransitions, 0, branches[0].lastChild + 1);
+            }
+            merged = 0;
+            return same;
+        }
+
+        /// The transition of the last child of the given branch that has not been dealt with, -1 if none is left.
+        int nextTransition(Branch branch)
+        {
+            return branch.nextChild < branch.firstChild ? -1 : childTransitions[branch.nextChild] & 0xFF;
+        }
+
+        /// The last transition that any of the branches, other than the one of the given source, has a child left for, -1
+        /// if there is none.
+        int lastTransitionLeft(int exceptSource)
+        {
+            int last = -1;
+            for (int i = 0; i < count; ++i)
+                if (branches[i].source != exceptSource)
+                    last = Math.max(last, nextTransition(branches[i]));
+            return last;
+        }
+
+        /// The branch of the given source, null if there is none.
+        Branch of(int source)
+        {
+            for (int i = 0; i < count; ++i)
+                if (branches[i].source == source)
+                    return branches[i];
+            return null;
+        }
+
+        /// Takes the children of the given branch that have transitions after `before` for dealt with.
+        void passChildrenAfter(Branch branch, int before)
+        {
+            while (nextTransition(branch) > before)
+                --branch.nextChild;
+        }
+
+        /// Moves the children with the given transition, which must be the last ones left, to the level below, in
+        /// addition to what it has.
+        void moveChildren(int transition, Level below)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                Branch branch = branches[i];
+                if (nextTransition(branch) == transition)
+                    below.add(this, branch, branch.nextChild--);
+            }
         }
 
         /// Makes room for the children of a node in addition to the given number of ones that are listed.
@@ -435,11 +570,11 @@ public abstract class StoredBranchMerger
         /// Adds the given child of a branch of another level to the ones that are merged here.
         void add(Level above, Branch branch, int child)
         {
-            branches[count++].set(branch.bytes, above.childStart(branch, child), above.childNodes[child], branch.context);
+            branches[count++].set(branch.source, branch.bytes, above.childStart(branch, child), above.childNodes[child], branch.context);
         }
     }
 
-    private Level level(int depth)
+    final Level level(int depth)
     {
         Level level = levels[depth];
         if (level == null)
@@ -449,7 +584,7 @@ public abstract class StoredBranchMerger
 
     /// Merges the branches of the given level, and writes the result at the end of the output. Returns false if this
     /// cannot be done.
-    private boolean merge(int depth, int resultContext) throws IOException
+    final boolean merge(int depth, int resultContext) throws IOException
     {
         Level level = levels[depth];
         Branch[] branches = level.branches;
@@ -471,9 +606,13 @@ public abstract class StoredBranchMerger
                 branch.node = afterTransitions(branch.bytes, branch.node, chainLength);
             if (hasContent(branch.node))
             {
-                // An alternate branch is not merged.
-                if ((branch.node & 0xFF) >= OnDiskWriteNodeType.PREFIX_BITS && (branch.node & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0)
-                    return false;
+                if (hasAlternateBranch(branch.node))
+                {
+                    if (chainLength > 0)
+                        level.passTransitions(i + 1, chainLength);
+                    return mergeWithAlternateBranches(depth, resultContext, i, contentCount, left, longest)
+                           && (chainLength == 0 || writeTransitions(chainBytes, chainEnd, chainLength));
+                }
                 Content content = contents[contentCount++];
                 content.branch = i;
                 takeContent(branch, content);
@@ -545,13 +684,24 @@ public abstract class StoredBranchMerger
         return chainLength == 0 || writeTransitions(chainBytes, chainEnd, chainLength);
     }
 
-    private boolean hasRoom(int length)
+    /// Merges the branches of the given level where one of them is found to have an alternate branch at the position that
+    /// they are at, and writes the result up to and including the node of this position at the end of the output. Returns
+    /// false if this is not done, which it is not here.
+    ///
+    /// The contents of the first `from` branches have been taken already: `contentCount` of them had some, the longest of
+    /// which has the length `longest`, and `left` have something below the position.
+    boolean mergeWithAlternateBranches(int depth, int resultContext, int from, int contentCount, int left, int longest) throws IOException
+    {
+        return false;
+    }
+
+    final boolean hasRoom(int length)
     {
         outOfRoom = length > outLimit - outEnd;
         return !outOfRoom;
     }
 
-    private void ensureContexts()
+    final void ensureContexts()
     {
         if (contexts.length < contextsEnd)
             contexts = Arrays.copyOf(contexts, contextsEnd * 2);
@@ -566,30 +716,36 @@ public abstract class StoredBranchMerger
     }
 
     /// The node that ends at the given index.
-    private static int nodeEndingAt(byte[] bytes, int end)
+    static int nodeEndingAt(byte[] bytes, int end)
     {
         return (end - 1) << 8 | bytes[end - 1] & 0xFF;
     }
 
-    private static int endOf(int node)
+    static int endOf(int node)
     {
         return (node >> 8) + 1;
     }
 
-    private static boolean isChain(int node)
+    static boolean isChain(int node)
     {
         return (node & 0xC0) == OnDiskWriteNodeType.CHAIN_BITS;
     }
 
     /// Whether the node is a leaf or a prefix node, or a code that a piece cannot have. The others list children.
-    private static boolean hasContent(int node)
+    static boolean hasContent(int node)
     {
         int code = node & 0xFF;
         return code < OnDiskWriteNodeType.CHAIN_BITS || code >= OnDiskWriteNodeType.PREFIX_BITS;
     }
 
+    /// Whether the node, which has content, also has the pointer to an alternate branch.
+    static boolean hasAlternateBranch(int node)
+    {
+        return (node & 0xFF) >= OnDiskWriteNodeType.PREFIX_BITS && (node & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0;
+    }
+
     /// The node that the given number of transitions from the given chain node, which has at least as many, lead to.
-    private static int afterTransitions(byte[] bytes, int node, int count)
+    static int afterTransitions(byte[] bytes, int node, int count)
     {
         // The first transition is the one next to the code, and the node that the last one leads to ends before it.
         int length = (node & 63) + 1;
@@ -598,7 +754,7 @@ public abstract class StoredBranchMerger
 
     /// The number of transitions that all branches begin with, as far as it can be told from the chain nodes that they
     /// are at: 0 if one of them is at another node.
-    private static int commonTransitions(Branch[] branches, int count)
+    static int commonTransitions(Branch[] branches, int count)
     {
         int common = OnDiskWriteNodeType.MAX_CHAIN_LENGTH_INCLUSIVE;
         for (int i = 0; i < count; ++i)
@@ -616,7 +772,7 @@ public abstract class StoredBranchMerger
     }
 
     /// The number of bytes before the two given indexes that are the same, up to `max`.
-    private static int commonBefore(byte[] bytes1, int end1, byte[] bytes2, int end2, int max)
+    static int commonBefore(byte[] bytes1, int end1, byte[] bytes2, int end2, int max)
     {
         int common = 0;
         do
@@ -632,7 +788,7 @@ public abstract class StoredBranchMerger
     }
 
     /// Finds the content of the node that the branch is at, and moves the branch on to what is below it.
-    private static void takeContent(Branch branch, Content content)
+    static void takeContent(Branch branch, Content content)
     {
         byte[] bytes = branch.bytes;
         int node = branch.node;
@@ -650,51 +806,41 @@ public abstract class StoredBranchMerger
             // A piece has no spans, scattered markers and relays in it.
             if ((code & ~OnDiskWriteNodeType.PREFIX_HAS_CHILD) != (OnDiskWriteNodeType.PREFIX_BITS | OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT))
                 throw OnDiskCursor.corrupt("node with code " + code + " inside one piece");
-            // The length is a vint that is stored reversed.
-            length = bytes[--end];
-            if (length < 0)
-            {
-                int extraBytes = VIntCoding.numberOfExtraBytesToRead(length);
-                // No piece has content with a length of more than three bytes.
-                if (extraBytes > 2)
-                    throw OnDiskCursor.corrupt("content that is longer than the piece that it is in");
-                length &= VIntCoding.firstByteValueMask(extraBytes);
-                while (--extraBytes >= 0)
-                    length = length << Byte.SIZE | bytes[--end] & 0xFF;
-            }
+            length = lengthEndingAt(bytes, end);
+            end -= vintLength(bytes, end - 1);
             branch.node = (code & OnDiskWriteNodeType.PREFIX_HAS_CHILD) != 0 ? nodeEndingAt(bytes, end - length) : NONE;
         }
         // Content with nothing below it is all that its piece has, and what is below content has none of its own there.
         if (branch.node == NONE ? end - length != branch.start : hasContent(branch.node))
             throw OnDiskCursor.corrupt("content that does not fit the piece that it is in");
-        content.bytes = bytes;
-        content.start = end - length;
-        content.end = end;
-        content.context = branch.context;
+        content.set(branch, end - length, end);
+    }
+
+    /// The length of a content, which is a vint that is stored reversed and ends at the given index. (Its own length is
+    /// the one of the vint that starts with its last byte.)
+    static int lengthEndingAt(byte[] bytes, int end)
+    {
+        int length = bytes[--end];
+        if (length < 0)
+        {
+            int extraBytes = VIntCoding.numberOfExtraBytesToRead(length);
+            // No piece has content with a length of more than three bytes.
+            if (extraBytes > 2)
+                throw OnDiskCursor.corrupt("content that is longer than the piece that it is in");
+            length &= VIntCoding.firstByteValueMask(extraBytes);
+            while (--extraBytes >= 0)
+                length = length << Byte.SIZE | bytes[--end] & 0xFF;
+        }
+        return length;
     }
 
     /// Merges everything that the branches of the given level have below the nodes that they are at, and writes it to
     /// the output, ending with the node that leads to it. `depth` is the one of the level below.
-    private boolean mergeBelow(Level level, int depth, int resultContext) throws IOException
+    final boolean mergeBelow(Level level, int depth, int resultContext) throws IOException
     {
         // If these are chains that begin with the same transition, they are what is to be merged below.
-        Level below = level(depth);
-        below.count = 0;
-        int transition = -1;
-        for (int i = 0; i < level.count; ++i)
-        {
-            Branch branch = level.branches[i];
-            int node = branch.node;
-            if (node == NONE)
-                continue;
-            if (!isChain(node))
-                return mergeChildren(level, depth, resultContext);
-            int first = branch.bytes[(node >> 8) - 1];
-            if (below.count > 0 && first != transition)
-                return mergeChildren(level, depth, resultContext);
-            transition = first;
-            below.branches[below.count++].set(branch.bytes, branch.start, node, branch.context);
-        }
+        if (level(depth).addChains(level, -1) == Level.NO_COMMON_TRANSITION)
+            return mergeChildren(level, depth, resultContext);
         return merge(depth, resultContext);
     }
 
@@ -704,21 +850,8 @@ public abstract class StoredBranchMerger
     {
         Branch[] branches = level.branches;
         int count = level.count;
-        boolean same = true;
-        int listed = 0;
-        for (int i = 0; i < count; ++i)
-        {
-            Branch branch = branches[i];
-            int from = listed;
-            if (branch.node != NONE)
-                listed = listChildren(level, branch, from);
-            branch.firstChild = from;
-            branch.nextChild = branch.lastChild = listed - 1;
-            same = same && Arrays.equals(level.childTransitions, from, listed, level.childTransitions, 0, branches[0].lastChild + 1);
-        }
-
         // The children are written starting with the last.
-        level.merged = 0;
+        boolean same = level.listAllChildren();
         Level below = level(depth);
         if (same)
         {
@@ -738,17 +871,15 @@ public abstract class StoredBranchMerger
         {
             // The last transition that is left, how many branches have it and the first of them, and the last transition
             // that is before it.
-            byte[] childTransitions = level.childTransitions;
             int transition = -1;
             int before = -1;
             int having = 0;
             int first = -1;
             for (int i = 0; i < count; ++i)
             {
-                Branch branch = branches[i];
-                if (branch.nextChild < branch.firstChild)
+                int candidate = level.nextTransition(branches[i]);
+                if (candidate < 0)
                     continue;
-                int candidate = childTransitions[branch.nextChild] & 0xFF;
                 if (candidate > transition)
                 {
                     before = transition;
@@ -772,15 +903,7 @@ public abstract class StoredBranchMerger
             }
 
             below.count = 0;
-            for (int i = first; i < count; ++i)
-            {
-                Branch branch = branches[i];
-                int child = branch.nextChild;
-                if (child < branch.firstChild || (childTransitions[child] & 0xFF) != transition)
-                    continue;
-                below.add(level, branch, child);
-                branch.nextChild = child - 1;
-            }
+            level.moveChildren(transition, below);
             if (!merge(depth, resultContext))
                 return false;
             level.addMerged(transition, outEnd);
@@ -789,13 +912,11 @@ public abstract class StoredBranchMerger
 
     /// Copies the children that are left of the given branch and have transitions after `before`, which the other
     /// branches have nothing for, as they are.
-    private boolean copyChildrenAfter(Level level, Branch branch, int before)
+    final boolean copyChildrenAfter(Level level, Branch branch, int before)
     {
         int last = branch.nextChild;
-        int first = last;
-        while (first > branch.firstChild && (level.childTransitions[first - 1] & 0xFF) > before)
-            --first;
-        branch.nextChild = first - 1;
+        level.passChildrenAfter(branch, before);
+        int first = branch.nextChild + 1;
 
         // They are next to each other.
         int start = level.childStart(branch, last);
@@ -814,7 +935,7 @@ public abstract class StoredBranchMerger
     }
 
     /// Copies what the given branch of the level has below the position that it is at as it is.
-    private boolean copyBranch(Level level, Branch branch)
+    final boolean copyBranch(Level level, Branch branch)
     {
         // Readers load the node with the content above it, which would not be readable either if this is not a node.
         if (isChain(branch.node))
@@ -839,7 +960,7 @@ public abstract class StoredBranchMerger
     }
 
     /// Writes the node that lists the children that were merged and written.
-    private boolean writeNode(Level level) throws IOException
+    final boolean writeNode(Level level) throws IOException
     {
         int children = level.merged;
         if (children == 1)
@@ -858,7 +979,7 @@ public abstract class StoredBranchMerger
 
     /// Writes what follows the content of a node, which has been put at the end of the output without checking that
     /// there is room for it.
-    private boolean completeContent(int length, boolean hasChildren) throws IOException
+    final boolean completeContent(int length, boolean hasChildren) throws IOException
     {
         if (!hasRoom(length + 1))
             return false;
@@ -868,7 +989,13 @@ public abstract class StoredBranchMerger
             out[outEnd++] = (byte) (OnDiskWriteNodeType.LEAF_BITS | length);
             return true;
         }
+        return completeNode(length, hasChildren ? OnDiskWriteNodeType.PREFIX_HAS_CHILD : 0);
+    }
 
+    /// Writes what follows the content of a node, which is at the end of the output, if it is not a leaf. `flags` is what
+    /// the code of the node is to have in addition to saying that there is content.
+    final boolean completeNode(int length, int flags) throws IOException
+    {
         int lengthSize = VIntCoding.computeUnsignedVIntSize(length);
         if (!hasRoom(lengthSize + 1))
             return false;
@@ -880,15 +1007,13 @@ public abstract class StoredBranchMerger
             OnDiskBaseTrieWriter.writeReversedVint(output, length);
         }
         outEnd += lengthSize;
-        out[outEnd++] = (byte) (OnDiskWriteNodeType.PREFIX_BITS
-                                | OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT
-                                | (hasChildren ? OnDiskWriteNodeType.PREFIX_HAS_CHILD : 0));
+        out[outEnd++] = (byte) (OnDiskWriteNodeType.PREFIX_BITS | OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT | flags);
         return true;
     }
 
     /// Writes chain nodes for the `count` transitions that are before the index `end` in `bytes`, the first of them
     /// last, which lead to the node at the end of the output. If that is a chain node, it is extended first.
-    private boolean writeTransitions(byte[] bytes, int end, int count)
+    final boolean writeTransitions(byte[] bytes, int end, int count)
     {
         int max = OnDiskWriteNodeType.MAX_CHAIN_LENGTH_INCLUSIVE;
         int length = 0;
@@ -920,7 +1045,7 @@ public abstract class StoredBranchMerger
     /// Lists the children of the node that the given branch of the level is at after the `listed` ones that the level
     /// has, and returns the number that it has then. As this is about one piece, each child must begin where the next
     /// one ends, and the last one where the piece does.
-    private static int listChildren(Level level, Branch branch, int listed)
+    static int listChildren(Level level, Branch branch, int listed)
     {
         byte[] bytes = branch.bytes;
         int node = branch.node;
@@ -997,7 +1122,7 @@ public abstract class StoredBranchMerger
     }
 
     /// The number in the given number of bytes, up to 4, before the given index, of which the last is the highest.
-    private static int pointer(byte[] bytes, int end, int count)
+    static int pointer(byte[] bytes, int end, int count)
     {
         return (int) ((long) LITTLE_ENDIAN.get(bytes, end - Long.BYTES) >>> (Long.BYTES - count) * Byte.SIZE);
     }
@@ -1018,7 +1143,7 @@ public abstract class StoredBranchMerger
     }
 
     /// The merged units as an output that the types of nodes can write to.
-    private static final class Output extends DataOutputBufferFixed
+    static final class Output extends DataOutputBufferFixed
     {
         Output(byte[] bytes)
         {

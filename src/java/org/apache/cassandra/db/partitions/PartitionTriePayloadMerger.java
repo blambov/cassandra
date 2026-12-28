@@ -19,7 +19,7 @@ package org.apache.cassandra.db.partitions;
 import java.util.Arrays;
 
 import org.apache.cassandra.db.LivenessInfo;
-import org.apache.cassandra.db.tries.StoredBranchMerger;
+import org.apache.cassandra.db.tries.StoredDeletionAwareBranchMerger;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.CONTEXT_ONLY;
@@ -27,6 +27,9 @@ import static org.apache.cassandra.db.partitions.PartitionTriePayloads.CONTEXT_P
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.CONTEXT_SIZE;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.CONTEXT_TIMESTAMP;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.CONTEXT_TTL;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.DELETION_HAS_LOCAL_TIME;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.DELETION_HAS_TIMESTAMP;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.DELETION_KIND_MASK;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.HAS_LOCAL_TIME;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.HAS_TIMESTAMP;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.HAS_TTL;
@@ -35,6 +38,11 @@ import static org.apache.cassandra.db.partitions.PartitionTriePayloads.KIND_COMP
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.KIND_MASK;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.KIND_PARTITION;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.KIND_ROW;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.MARKER_HAS_LEFT;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.MARKER_HAS_POINT;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.MARKER_HAS_RIGHT;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.MARKER_LEFT_IS_RIGHT;
+import static org.apache.cassandra.db.partitions.PartitionTriePayloads.MARKER_ROW_LEVEL;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.STATE_EXPIRING;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.STATE_LIVE;
 import static org.apache.cassandra.db.partitions.PartitionTriePayloads.STATE_MASK;
@@ -49,11 +57,106 @@ import static org.apache.cassandra.db.partitions.PartitionTriePayloads.STATE_NON
 /// timestamp and TTL are written again. A row or a partition with no times of its own gets to carry what the version
 /// with the greatest timestamp in it carries, as the result will have most of what is below that.
 ///
+/// Of the deletions that several tries have for something the one that applies is chosen by its times too, as
+/// [TrieTombstoneMarker] does, and deletes what [org.apache.cassandra.db.rows.TrieBackedRow#deleteData] does.
+///
 /// Different versions of a counter have to be added up, which this does not do: the branches of a counter table are
-/// only merged if there are none. Nothing is purged.
-final class PartitionTriePayloadMerger extends StoredBranchMerger
+/// only merged if there are none, and no deletions. Nothing is purged.
+final class PartitionTriePayloadMerger extends StoredDeletionAwareBranchMerger
 {
+    /// A deletion in the form that the markers have it in.
+    private static final class Deletion
+    {
+        private static final int NO_DELETION = -1;
+
+        /// The ordinal of its [TrieTombstoneMarker.Kind].
+        int kind = NO_DELETION;
+        long timestamp;
+        /// The local deletion time less the second of the timestamp.
+        long localTime;
+
+        boolean isNone()
+        {
+            return kind == NO_DELETION;
+        }
+
+        void set(Deletion other)
+        {
+            kind = other.kind;
+            timestamp = other.timestamp;
+            localTime = other.localTime;
+        }
+
+        /// Whether the times of the two are the same, or both are none.
+        boolean hasTimesOf(Deletion other)
+        {
+            return isNone() || other.isNone() ? kind == other.kind : timestamp == other.timestamp && localTime == other.localTime;
+        }
+
+        /// See [TrieTombstoneMarker.Covering#combine].
+        boolean supersedes(Deletion other)
+        {
+            if (isNone() || other.isNone())
+                return !isNone();
+            if (timestamp != other.timestamp)
+                return timestamp > other.timestamp;
+            if (localTime != other.localTime)
+                return localTime > other.localTime;
+            return kind < other.kind;
+        }
+
+        /// Reads what the given bytes have at the index and returns the index after it.
+        int read(byte[] bytes, int index, long partitionTimestamp)
+        {
+            int flags = bytes[index++];
+            kind = flags & DELETION_KIND_MASK;
+            timestamp = partitionTimestamp;
+            if ((flags & DELETION_HAS_TIMESTAMP) != 0)
+            {
+                timestamp += VIntCoding.decodeZigZag64(unsignedVInt(bytes, index));
+                index += vintLength(bytes, index);
+            }
+            localTime = 0;
+            if ((flags & DELETION_HAS_LOCAL_TIME) != 0)
+            {
+                localTime = VIntCoding.decodeZigZag64(unsignedVInt(bytes, index));
+                index += vintLength(bytes, index);
+            }
+            return index;
+        }
+
+        /// Writes this at the given index and returns the index after it.
+        int write(byte[] target, int index, long partitionTimestamp)
+        {
+            int start = index++;
+            int flags = kind;
+            if (timestamp != partitionTimestamp)
+            {
+                flags |= DELETION_HAS_TIMESTAMP;
+                index += writeUnsignedVInt(target, index, VIntCoding.encodeZigZag64(timestamp - partitionTimestamp));
+            }
+            if (localTime != 0)
+            {
+                flags |= DELETION_HAS_LOCAL_TIME;
+                index += writeUnsignedVInt(target, index, VIntCoding.encodeZigZag64(localTime));
+            }
+            target[start] = (byte) flags;
+            return index;
+        }
+    }
+
+    private static final Deletion NOT_DELETED_AT_ALL = new Deletion();
+
     private final boolean isCounterTable;
+
+    /// The deletion that applies in each source, and the strongest of the ones of all [#deletingSources].
+    private Deletion[] deletions = new Deletion[0];
+    private int deletingSources;
+    private Deletion strongest = NOT_DELETED_AT_ALL;
+    /// The deletions before and after a marker.
+    private final Deletion left = new Deletion();
+    private final Deletion right = new Deletion();
+    private final Deletion mergedRight = new Deletion();
 
     /// The number of partitions and rows that were merged from as many versions as the index says, and the same for
     /// the merge that is in progress.
@@ -113,9 +216,16 @@ final class PartitionTriePayloadMerger extends StoredBranchMerger
     }
 
     @Override
+    protected void setSource(int source, Object storedFormat)
+    {
+        PartitionTriePayloads.StoredFormat format = (PartitionTriePayloads.StoredFormat) storedFormat;
+        setTimestamps(source, format.minTimestamp, format.maxTimestamp);
+    }
+
+    @Override
     protected boolean isSameContext(long[] contexts, int start1, int start2)
     {
-        // Only deletions are read with the timestamp of the partition, and no branch that is merged has any.
+        // Only deletions are read with the timestamp of the partition.
         return contexts[start1 + CONTEXT_TIMESTAMP] == contexts[start2 + CONTEXT_TIMESTAMP]
                && contexts[start1 + CONTEXT_TTL] == contexts[start2 + CONTEXT_TTL];
     }
@@ -337,5 +447,186 @@ final class PartitionTriePayloadMerger extends StoredBranchMerger
         }
         return !isRow && Arrays.compareUnsigned(content.bytes, rest, Math.max(rest, content.end),
                                                 other.bytes, otherRest, Math.max(otherRest, other.end)) > 0;
+    }
+
+    // Deletions
+
+    @Override
+    protected boolean mergesDeletions()
+    {
+        // What is deleted of a counter can have to be added to what is not.
+        return !isCounterTable;
+    }
+
+    @Override
+    protected void startDeletions(int sources)
+    {
+        if (deletions.length < sources)
+        {
+            deletions = new Deletion[sources];
+            for (int i = 0; i < sources; ++i)
+                deletions[i] = new Deletion();
+        }
+        for (int i = 0; i < sources; ++i)
+            deletions[i].set(NOT_DELETED_AT_ALL);
+        deletingSources = sources;
+        strongest = NOT_DELETED_AT_ALL;
+    }
+
+    /// Reads the deletions of a marker to [#left] and [#right]. Returns false if it is not one that this can merge.
+    private boolean readMarker(Content marker, long partitionTimestamp)
+    {
+        byte[] bytes = marker.bytes;
+        int index = marker.start;
+        if (index >= marker.end)
+            return false;
+        int flags = bytes[index++];
+        if ((flags & MARKER_HAS_POINT) != 0)
+            return false;
+        right.set(NOT_DELETED_AT_ALL);
+        left.set(NOT_DELETED_AT_ALL);
+        if ((flags & MARKER_HAS_RIGHT) != 0)
+            index = right.read(bytes, index, partitionTimestamp);
+        if ((flags & MARKER_LEFT_IS_RIGHT) != 0)
+            left.set(right);
+        else if ((flags & MARKER_HAS_LEFT) != 0)
+            index = left.read(bytes, index, partitionTimestamp);
+        return index == marker.end;
+    }
+
+    /// Writes a marker, if there is to be one between the two deletions (cf. [TrieTombstoneMarker#make]).
+    private static int writeMarker(Deletion left, Deletion right, boolean isRowLevel, long partitionTimestamp, byte[] target)
+    {
+        boolean changesNothing = left.hasTimesOf(right);
+        if (changesNothing && !isRowLevel)
+            return NO_CONTENT;
+
+        int flags = isRowLevel ? MARKER_ROW_LEVEL : 0;
+        int index = 1;
+        if (!right.isNone())
+        {
+            flags |= MARKER_HAS_RIGHT;
+            index = right.write(target, index, partitionTimestamp);
+        }
+        if (!left.isNone())
+        {
+            if (changesNothing && left.kind == right.kind)
+                flags |= MARKER_LEFT_IS_RIGHT;
+            else
+            {
+                flags |= MARKER_HAS_LEFT;
+                index = left.write(target, index, partitionTimestamp);
+            }
+        }
+        target[0] = (byte) flags;
+        return index;
+    }
+
+    @Override
+    protected int mergeMarkers(Content[] markers, int count, long[] contexts, int resultContext, byte[] target)
+    {
+        mergedRight.set(strongest);
+        boolean isRowLevel = false;
+        for (int i = 0; i < count; ++i)
+        {
+            Content marker = markers[i];
+            if (!readMarker(marker, contexts[marker.context + CONTEXT_PARTITION_TIMESTAMP]))
+                return CANNOT_MERGE;
+            // The deletion before a marker is also the one after the marker that precedes it.
+            Deletion deletion = deletions[marker.source];
+            if (!right.hasTimesOf(deletion))
+                return CANNOT_MERGE;
+            deletion.set(left);
+            isRowLevel |= (marker.bytes[marker.start] & MARKER_ROW_LEVEL) != 0;
+        }
+        updateStrongest();
+        return writeMarker(strongest, mergedRight, isRowLevel, contexts[resultContext + CONTEXT_PARTITION_TIMESTAMP], target);
+    }
+
+    @Override
+    protected boolean passMarker(Content marker, long[] contexts)
+    {
+        if (!readMarker(marker, contexts[marker.context + CONTEXT_PARTITION_TIMESTAMP]))
+            return false;
+        deletions[marker.source].set(left);
+        updateStrongest();
+        return true;
+    }
+
+    private void updateStrongest()
+    {
+        strongest = strongestExcept(-1);
+    }
+
+    private Deletion strongestExcept(int source)
+    {
+        Deletion strongest = NOT_DELETED_AT_ALL;
+        for (int i = 0; i < deletingSources; ++i)
+            if (i != source && deletions[i].supersedes(strongest))
+                strongest = deletions[i];
+        return strongest;
+    }
+
+    private static long deletedUpTo(Deletion deletion)
+    {
+        return deletion.isNone() ? NOT_DELETED : deletion.timestamp;
+    }
+
+    @Override
+    protected long deletedUpTo()
+    {
+        return deletedUpTo(strongest);
+    }
+
+    @Override
+    protected long deletedUpToByOthers(int source)
+    {
+        return deletedUpTo(strongest == deletions[source] ? strongestExcept(source) : strongest);
+    }
+
+    @Override
+    protected boolean isSameDeletionContext(long[] contexts, int start1, int start2)
+    {
+        return contexts[start1 + CONTEXT_PARTITION_TIMESTAMP] == contexts[start2 + CONTEXT_PARTITION_TIMESTAMP];
+    }
+
+    @Override
+    protected int applyDeletions(byte[] content, int start, int length, long[] contexts, int context)
+    {
+        int flags = content[start];
+        if (strongest.isNone() || (flags & STATE_MASK) == STATE_NONE)
+            return length;
+        int index = start + 1;
+        long timestamp = contexts[context + CONTEXT_TIMESTAMP];
+        if ((flags & HAS_TIMESTAMP) != 0)
+        {
+            timestamp += VIntCoding.decodeZigZag64(unsignedVInt(content, index));
+            index += vintLength(content, index);
+        }
+        if (timestamp > strongest.timestamp)
+            return length;
+        if ((flags & KIND_MASK) == KIND_CELL)
+            return NO_CONTENT;
+
+        // The row is left without a liveness of its own, but still gives its times to what is below it.
+        if ((flags & HAS_TTL) != 0)
+            index += vintLength(content, index);
+        content[start] = (byte) (flags & ~(STATE_MASK | HAS_LOCAL_TIME));
+        return index - start;
+    }
+
+    @Override
+    protected boolean isKeptWithoutChildren(byte[] content, int start)
+    {
+        // See TrieBackedRow.shouldPreserveContentWithoutChildren.
+        return (content[start] & STATE_MASK) != STATE_NONE;
+    }
+
+    @Override
+    protected boolean isMarkerKeptWithoutChildren(byte[] marker, int start)
+    {
+        // One that changes nothing only marks the root of a row.
+        int flags = marker[start];
+        return (flags & MARKER_LEFT_IS_RIGHT) == 0 && (flags & (MARKER_HAS_LEFT | MARKER_HAS_RIGHT)) != 0;
     }
 }

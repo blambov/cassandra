@@ -204,6 +204,19 @@ public class StoredBranchMergerTest
         return Arrays.copyOfRange(merger.mergedBytes(), start, merger.mergedLength());
     }
 
+    /// Merges whole tries that are one piece each, for the tests of the mergers of other packages. `rootContext` is what
+    /// the content at the root of a trie is read with, and `storedFormats` has what the tries give for the form that they
+    /// are stored in. Returns null if they are not merged.
+    public static byte[] mergeWhole(StoredBranchMerger merger, int maxLength, long[] rootContext, Object[] storedFormats, byte[]... tries) throws IOException
+    {
+        merger.start(tries.length);
+        for (int i = 0; i <= tries.length; ++i)
+            System.arraycopy(rootContext, 0, merger.contexts, merger.contextStart(i), rootContext.length);
+        for (int i = 0; i < tries.length; ++i)
+            merger.setSource(i, storedFormats[i]);
+        return mergeStored(merger, maxLength, tries);
+    }
+
     private static byte[] randomContent(Random rand)
     {
         int length;

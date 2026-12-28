@@ -142,7 +142,7 @@ public class TrieTableReader extends SSTableReaderWithFilter implements Partitio
                                                      dfile.dataLength());
             Object storedForm = TrieFormat.storedForm(descriptor.version, header.columns());
             this.trieWithStoredBranches = OnDiskDeletionAwareTrie.open(source,
-                                                                       PartitionTriePayloads.liveDeserializer(helper, metadata().isCounter(), storedForm),
+                                                                       PartitionTriePayloads.liveDeserializer(helper, metadata().isCounter(), storedForm, getMinTimestamp(), getMaxTimestamp()),
                                                                        PartitionTriePayloads.deletionDeserializer(),
                                                                        BYTE_COMPARABLE_VERSION,
                                                                        TrieTableWriter.NODE_WRITER.childOrder(Direction.FORWARD),

@@ -96,21 +96,24 @@ import org.apache.cassandra.utils.Throwables;
 /// run of rows that the other sources have nothing among, or any number of whole partitions; the latter only if the
 /// writer has no use for their keys, and if no writer switch can fall among them. A writer of trie sstables needs
 /// their keys for its filter, unless this can be made of the filters of the sources. The deletions in a partition
-/// that is copied go with it; one that is not copied whole is walked if any source has deletions of more than single
-/// cells in it.
+/// that is copied go with it.
 ///
 /// Where several of these sources have something, e.g. new versions of the same rows, the writer merges the bytes that
 /// they have stored, which takes choosing between the serialized versions of a row's liveness or of a cell and copying
 /// the one that wins ([org.apache.cassandra.db.partitions.PartitionTriePayloads], "Merging stored branches" in
 /// `OnDiskTrie.md`). It does so under the same conditions, except that different versions of a counter are always
-/// walked.
+/// walked. The deletions of the partitions are merged and applied in the same way, where the timestamps that an sstable
+/// has according to its statistics tell what they delete as a whole and what they do not apply to.
+///
+/// A partition that has deletions of more than single cells in any of the sources is only copied or merged as a whole. It
+/// is walked if it takes more than a page, or belongs to a table with counters and is in several sources.
 ///
 /// What is copied or merged like this is not walked, and its statistics in the result are made from the ones of its
 /// sstables (see [org.apache.cassandra.io.sstable.format.SSTableWriter#append(PartitionTrieSections, PartitionTrieSections.SectionEnd)]).
 /// The partitions and rows that are merged are among the ones that the compaction reports as merged from several
-/// sources, but the ones that are copied are not counted. The progress of the compaction, its rate limit and the
-/// requests to stop it are dealt with when a partition is started or ended; when partitions are taken whole, one is
-/// walked every now and then for this.
+/// sources, but the ones that are copied are not counted, and neither are the versions of a row of which a deletion
+/// leaves nothing. The progress of the compaction, its rate limit and the requests to stop it are dealt with when a
+/// partition is started or ended; when partitions are taken whole, one is walked every now and then for this.
 ///
 /// ### Columns
 ///
