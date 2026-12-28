@@ -16,24 +16,48 @@
 
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
+import java.util.function.LongPredicate;
 
+import com.google.common.collect.Iterables;
+import com.google.common.util.concurrent.RateLimiter;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.Slice;
+import org.apache.cassandra.db.compaction.CompactionController;
+import org.apache.cassandra.db.compaction.CompactionTrie;
+import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.partitions.PartitionTrieSections;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.StoredPurger;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
@@ -41,8 +65,8 @@ import org.apache.cassandra.utils.streamhist.TombstoneHistogram;
 
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /// Compactions with tries of sstables that have tombstones and expiring data: where they copy or merge something in the
@@ -399,24 +423,379 @@ public class TrieCompactionDeletionsTest extends TrieCompactionTester
         }
     }
 
-    /// Nothing is copied from an sstable that has a tombstone that can be purged, or data that has expired.
+    /// Tombstones that can be purged are, and expired data becomes tombstones or is purged, in the form that they are stored
+    /// in. As all sstables have some of this, all that they have is looked at, and the statistics are the ones that a walk
+    /// collects.
     @Test
-    public void testNothingCopiedWhereThereIsSomethingToPurge() throws Throwable
+    public void testPurge() throws Throwable
     {
-        for (boolean expired : new boolean[]{ false, true })
+        for (int seed = 0; seed < 12; ++seed)
         {
             createTable();
-            Content content = new Content(200);
-            content.expiring = expired ? 0.01 : 0;
-            content.expirationTimes = new long[]{ YOUNG[0] };
-            content.deletedCells = expired ? 0 : 0.01;
-            content.deletionTimes = OLD;
-            for (int i = 0; i < 2; ++i)
+            Content content = new Content(200 + seed);
+            boolean expired = seed % 2 == 0;
+            content.expiring = expired ? 0.3 : 0;
+            content.expirationTimes = new long[]{ YOUNG[0], OLD[0], LATER[0] };
+            content.deletedCells = 0.1;
+            content.deletedPartitions = seed / 2 % 6 == 1 ? 0.3 : 0;
+            content.deletedRanges = seed / 2 % 6 == 2 ? 0.1 : 0;
+            content.deletedRows = seed / 2 % 6 == 3 ? 0.1 : 0;
+            content.deletedCollections = seed / 2 % 6 == 4 ? 0.1 : 0;
+            if (seed / 2 % 6 == 5)
+                content.deletedPartitions = content.deletedRanges = content.deletedRows = content.deletedCollections = 0.1;
+            content.deletionTimes = new long[]{ OLD[0], YOUNG[0], OLD[1] };
+            for (int i = 0; i < 1 + seed % 3; ++i)
                 content.sstable();
 
             Object[] results = compactCopying();
-            assertArrayEquals(new long[3], (long[]) results[1]);
+            assertThat(((long[]) results[1])[2]).as("rows, seed %d", seed).isGreaterThan(1000);
+            assertStatisticsAreEqual((Result) results[3], (Result) results[0]);
         }
+    }
+
+    private static void assertStatisticsAreEqual(Result expected, Result actual)
+    {
+        assertEquals(expected.statistics, actual.statistics);
+        for (int i = 0; i < expected.metadata.size(); ++i)
+        {
+            StatsMetadata expectedStatistics = expected.metadata.get(i);
+            StatsMetadata actualStatistics = actual.metadata.get(i);
+            assertEquals(expectedStatistics.totalRows, actualStatistics.totalRows);
+            assertEquals(expectedStatistics.totalColumnsSet, actualStatistics.totalColumnsSet);
+            assertEquals(expectedStatistics.estimatedTombstoneDropTime, actualStatistics.estimatedTombstoneDropTime);
+        }
+        assertEquals(expected.partitionsMerged, actual.partitionsMerged);
+    }
+
+    /// Sstables that are not in the compaction keep what they can have older data for from being purged. They cover some of
+    /// the partitions, in ranges that begin and end between ones that are looked at together, and have some of these.
+    @Test
+    public void testPurgeWithOlderDataElsewhere() throws Throwable
+    {
+        for (int seed = 0; seed < 5; ++seed)
+        {
+            createTable();
+            Content content = new Content(700 + seed);
+            content.expiring = 0.2;
+            content.expirationTimes = new long[]{ OLD[0], YOUNG[0], LATER[0] };
+            content.deletedCells = 0.2;
+            content.deletedPartitions = content.deletedRanges = content.deletedRows = content.deletedCollections = seed == 0 ? 0 : 0.1;
+            content.deletionTimes = new long[]{ OLD[0], YOUNG[0] };
+            for (int i = 0; i < 1 + seed % 3; ++i)
+                content.sstable();
+
+            List<Integer> byToken = new ArrayList<>();
+            for (int pk = 0; pk < content.partitions; ++pk)
+                byToken.add(pk);
+            byToken.sort(Comparator.comparing(pk -> cfs().decorateKey(bytes(pk))));
+            long oldest = (now - 3000) * 1_000_000L;
+            int[][] others = { { 0, 10, 0 }, { 200, 400, -1 }, { 350, 600, 1 }, { 500, 501, 0 }, { 700, 700, -1 } };
+            for (int[] other : others)
+            {
+                for (int i = other[0]; i <= other[1]; ++i)
+                    if (i == other[0] || i == other[1] || content.chance(0.5))
+                        execute("INSERT INTO %s (pk, ck, w) VALUES (?, ?, ?) USING TIMESTAMP ?", byToken.get(i), i, i, oldest + other[2]);
+                flush();
+            }
+
+            Object[] results = compactCopying(sstable -> sstable.getMaxTimestamp() > oldest + 1, false);
+            assertThat(((long[]) results[1])[2]).as("rows, seed %d", seed).isGreaterThan(1000);
+            String result = ((Result) results[0]).contents.get(0);
+            assertThat(result).contains(" ldt=" + (now + OLD[0]) + ']');
+            // The last partitions are not in the range of any other sstable.
+            String last = result.substring(result.indexOf("\npk=" + byToken.stream().skip(701).filter(pk -> result.contains("\npk=" + pk + ' ')).findFirst().get() + ' '));
+            assertThat(last).contains("ldt=" + (now + YOUNG[0]) + ']').doesNotContain("" + (now + OLD[0]));
+        }
+    }
+
+    /// Partitions of which the purge leaves nothing, among others or without any, some with more than a page of rows or
+    /// with rows or cells that are larger than a page.
+    @Test
+    public void testNothingLeftOfPartitions() throws Throwable
+    {
+        long timestamp = (now - 3000) * 1_000_000L;
+        for (double share : new double[]{ 0.1, 0.5, 0.97, 1 })
+        {
+            createTable();
+            TableMetadata metadata = cfs().metadata();
+            Content content = new Content(800);
+            content.sstable();
+            int partitions = content.partitions + 40;
+            for (int pk = content.partitions; pk < partitions; ++pk)
+                for (int ck = pk % 5; ck >= 0; --ck)
+                    execute("INSERT INTO %s (pk, ck, v, w) VALUES (?, ?, ?, ?) USING TIMESTAMP ?", pk, ck, "x".repeat(pk % 3 * 2500), pk, timestamp);
+            flush();
+            int deleted = 0;
+            for (int pk = 0; pk < partitions; ++pk)
+            {
+                if (!content.chance(share))
+                    continue;
+                ++deleted;
+                DeletionTime deletion = DeletionTime.build(timestamp + 10_000_000L, now + OLD[0]);
+                PartitionUpdate.Builder update = PartitionUpdate.builder(metadata, bytes(pk), metadata.regularAndStaticColumns(), 0);
+                if (pk % 4 == 0)
+                {
+                    // All rows in two ranges, and the static row.
+                    update.add(new RangeTombstone(Slice.make(ClusteringBound.BOTTOM, ClusteringBound.exclusiveEndOf(Clustering.make(bytes(2)))), deletion));
+                    update.add(new RangeTombstone(Slice.make(ClusteringBound.inclusiveStartOf(Clustering.make(bytes(2))), ClusteringBound.TOP), deletion));
+                    Row.Builder row = PartitionUpdate.rowBuilder(metadata, true, false);
+                    row.newRow(Clustering.STATIC_CLUSTERING);
+                    row.addCell(BufferCell.tombstone(column(metadata, "s"), deletion.markedForDeleteAt(), deletion.localDeletionTime()));
+                    update.add(row.build());
+                }
+                else
+                    update.addPartitionDeletion(deletion);
+                new Mutation(update.build()).applyUnsafe();
+            }
+            flush();
+
+            Object[] results = compactCopying();
+            Result copying = (Result) results[0];
+            assertThat(copying.partitionsDropped()).isEqualTo(deleted);
+            assertThat(((long[]) results[1])[2]).as("rows, share %s", share).isGreaterThan(10);
+            assertEquals(share == 1, copying.contents.isEmpty());
+        }
+    }
+
+    /// A compaction of some partitions for which the time that tombstones are kept is ignored.
+    @Test
+    public void testPurgeIgnoringGcGrace() throws Throwable
+    {
+        createTable();
+        Content content = new Content(900);
+        content.expiring = 0.1;
+        content.expirationTimes = YOUNG;
+        content.deletedCells = 0.3;
+        content.deletedRows = content.deletedPartitions = 0.1;
+        content.density = 1;
+        for (int i = 0; i < 2; ++i)
+            content.sstable();
+        String[] keys = new String[100];
+        for (int i = 0; i < keys.length; ++i)
+            keys[i] = Integer.toString(i);
+
+        snapshotInputs();
+        List<String> contents = new ArrayList<>();
+        for (boolean[] byTriesAndCopying : new boolean[][]{ { false, false }, { true, false }, { true, true } })
+        {
+            CassandraRelevantProperties.ALLOW_TRIE_COMPACTION.setBoolean(byTriesAndCopying[0]);
+            CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(byTriesAndCopying[1]);
+            long before = copied()[2];
+            cfs().forceCompactionKeysIgnoringGcGrace(keys);
+            assertEquals(byTriesAndCopying[1], copied()[2] - before > 1000);
+            contents.add(content(Iterables.getOnlyElement(liveSSTables())));
+            restoreInputs();
+        }
+        assertEquals(contents.get(0), contents.get(1));
+        assertEquals(contents.get(0), contents.get(2));
+        for (String partition : contents.get(0).split("\n(?=pk)"))
+        {
+            boolean ignored = Integer.parseInt(partition.substring(3, partition.indexOf(' '))) < keys.length;
+            assertTrue(partition, !ignored || !partition.contains("ldt=" + (now + YOUNG[0])));
+        }
+        assertThat(contents.get(0)).contains("ldt=" + (now + YOUNG[0]));
+    }
+
+    /// The partitions of what a compaction of all sstables by the given controller gives, which is not put in the table. At
+    /// the start, i.e. before it takes anything, it calls `started`.
+    private Map<String, String> compactWith(Function<Set<SSTableReader>, CompactionController> controllers, Runnable started) throws Throwable
+    {
+        Map<String, String> partitions = new HashMap<>();
+        Set<SSTableReader> sources = cfs().getLiveSSTables();
+        try (LifecycleTransaction txn = cfs().getTracker().tryModify(sources, OperationType.COMPACTION);
+             CompactionController controller = controllers.apply(sources);
+             CompactionTrie trie = new CompactionTrie(OperationType.COMPACTION, sources, null, controller,
+                                                      RateLimiter.create(Double.MAX_VALUE), now, (key, written) -> {});
+             SSTableWriter writer = newWriter(txn, sources))
+        {
+            started.run();
+            writer.append(trie.partitions(), new PartitionTrieSections.SectionEnd()
+            {
+                @Override
+                public boolean endsBefore(DecoratedKey key)
+                {
+                    return false;
+                }
+
+                @Override
+                public boolean needsPartitionsUnder(byte[] path, int length)
+                {
+                    return false;
+                }
+            });
+            trie.complete();
+            SSTableReader result = writer.finish(true, null);
+            for (String partition : content(result).split("\n(?=pk)"))
+                partitions.put(partition.substring(0, partition.indexOf(' ')), partition);
+            result.selfRef().release();
+            txn.abort();
+        }
+        return partitions;
+    }
+
+    /// Older data can be written while a compaction looks at a partition, which is then no longer to be purged. This makes no
+    /// difference to what is purged of it: its deletions are treated alike, and none is left with one end.
+    @Test
+    public void testOlderDataWrittenDuringPurge() throws Throwable
+    {
+        createTable();
+        Content content = new Content(1500);
+        content.deletedRanges = content.deletedRows = 0.5;
+        content.deletedPartitions = 0.2;
+        content.deletionTimes = new long[]{ YOUNG[0], OLD[0] };
+        for (int i = 0; i < 2; ++i)
+            content.sstable();
+
+        Random random = new Random(1);
+        List<Map<String, String>> results = new ArrayList<>();
+        for (BooleanSupplier canPurge : List.<BooleanSupplier>of(() -> false, () -> true, random::nextBoolean))
+        {
+            long before = copied()[2];
+            results.add(compactWith(sources -> new CompactionController(cfs(), sources, now - GC_GRACE)
+            {
+                private LongPredicate next()
+                {
+                    boolean isPurged = canPurge.getAsBoolean();
+                    return time -> isPurged;
+                }
+
+                @Override
+                public LongPredicate getPurgeEvaluator(DecoratedKey key)
+                {
+                    return next();
+                }
+
+                @Override
+                public LongPredicate getPurgeEvaluatorInAnyOrder(DecoratedKey key)
+                {
+                    return next();
+                }
+
+                @Override
+                public LongPredicate getPurgeEvaluatorForAllPartitions()
+                {
+                    return next();
+                }
+            }, () -> {}));
+            assertThat(copied()[2] - before).isGreaterThan(1000);
+        }
+
+        int[] outcomes = new int[2];
+        for (String key : results.get(0).keySet())
+        {
+            String kept = results.get(0).get(key);
+            String purged = results.get(1).get(key);
+            String partition = results.get(2).get(key);
+            if (!Objects.equals(partition, kept))
+                assertEquals(purged, partition);
+            if (!Objects.equals(purged, kept))
+                ++outcomes[Objects.equals(partition, purged) ? 1 : 0];
+        }
+        assertThat(outcomes[0]).isGreaterThan(100);
+        assertThat(outcomes[1]).isGreaterThan(100);
+    }
+
+    /// Where something may have to be purged, the sstables of a table with counters are walked, as their deletions cannot be
+    /// merged in stored form, and so are the ones of a table whose rows are cached, as the cache must not keep partitions
+    /// that nothing is left of.
+    @Test
+    public void testWalkedForPurge() throws Throwable
+    {
+        for (boolean cached : new boolean[]{ false, true })
+            for (int gcGrace : new int[]{ GC_GRACE, 0 })
+            {
+                if (cached)
+                    createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie' AND caching = {'keys': 'ALL', 'rows_per_partition': '10'} AND gc_grace_seconds = " + gcGrace);
+                else
+                    createTable("CREATE TABLE %s (pk int, ck int, c counter, d counter, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND gc_grace_seconds = " + gcGrace);
+                disableCompaction();
+                for (int i = 0; i < 2; ++i)
+                {
+                    for (int pk = i; pk < 1000; pk += 2)
+                        for (int ck = 0; ck < 3; ++ck)
+                            execute(cached ? "UPDATE %s SET w = 1 WHERE pk = ? AND ck = ?" : "UPDATE %s SET c = c + 1 WHERE pk = ? AND ck = ?", pk, ck);
+                    for (int pk = i; pk < 1000; pk += 20)
+                        execute(cached ? "DELETE w FROM %s WHERE pk = ? AND ck = 1" : "DELETE c FROM %s WHERE pk = ? AND ck = 1", pk);
+                    flush();
+                }
+                Uninterruptibles.sleepUninterruptibly(2100, TimeUnit.MILLISECONDS);
+
+                long[] copied = (long[]) compactCopying()[1];
+                if (gcGrace == 0)
+                    assertThat(copied).containsOnly(0);
+                else
+                    assertThat(copied[0]).isGreaterThan(10);
+            }
+    }
+
+    /// The numbers of rows, cells and tombstones of a compaction of sstables of which one may have something to purge, and
+    /// the others not, are close to the ones that a walk counts.
+    @Test
+    public void testCountsWithSomeToPurge() throws Throwable
+    {
+        for (boolean shared : new boolean[]{ false, true })
+        {
+            createTable();
+            Content content = new Content(1000);
+            content.density = 1;
+            content.sstable(0, shared ? 1 : 3);
+            content.deletedCells = 0.2;
+            content.sstable(shared ? 0 : 1, shared ? 1 : 3);
+            content.deletedCells = 0.5;
+            content.deletionTimes = new long[]{ YOUNG[0], OLD[0] };
+            content.sstable(shared ? 0 : 2, shared ? 1 : 3);
+
+            Object[] results = compactCopying();
+            StatsMetadata copying = ((Result) results[0]).metadata.get(0);
+            StatsMetadata walking = ((Result) results[3]).metadata.get(0);
+            assertThat((double) copying.totalRows).isBetween(walking.totalRows * 0.88, walking.totalRows * 1.12);
+            // Cells that are copied without their row are taken to have a share of the size of rows.
+            assertThat((double) copying.totalColumnsSet).isBetween(walking.totalColumnsSet * 0.8, walking.totalColumnsSet * 1.1);
+            double tombstones = count(walking.estimatedTombstoneDropTime);
+            assertThat(tombstones).isGreaterThan(1000);
+            assertThat(count(copying.estimatedTombstoneDropTime)).isBetween(tombstones * 0.88, tombstones * 1.12);
+        }
+    }
+
+    /// What is copied inside a row that is walked, because it is too large to be copied, is not counted as rows.
+    @Test
+    public void testCountsOfLargeRows() throws Throwable
+    {
+        createTable();
+        for (int sstable = 0; sstable < 2; ++sstable)
+        {
+            for (int pk = 0; pk < 20; ++pk)
+                for (int key = sstable * 1000; key < (sstable + 1) * 1000; ++key)
+                    execute("UPDATE %s SET m[?] = ? WHERE pk = ? AND ck = 0", key, "value " + key, pk);
+            flush();
+        }
+
+        Object[] results = compactCopying();
+        assertThat(((long[]) results[1])[1]).isGreaterThan(20);
+        assertEquals(20, ((Result) results[0]).metadata.get(0).totalRows);
+    }
+
+    /// What expires has done so in the second that is its local deletion time.
+    @Test
+    public void testPurgeInSecondOfExpiration() throws Throwable
+    {
+        createTable("CREATE TABLE %s " + COLUMNS + " WITH memtable = 'trie' AND gc_grace_seconds = " + GC_GRACE);
+        disableCompaction();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, '1') USING TTL 100");
+        flush();
+
+        Set<SSTableReader> sources = cfs().getLiveSSTables();
+        long expiration = Iterables.getOnlyElement(sources).getSSTableMetadata().minLocalDeletionTime;
+        for (long time : new long[]{ expiration - 1, expiration })
+            try (CompactionController controller = new CompactionController(cfs(), sources, time - GC_GRACE);
+                 CompactionTrie trie = new CompactionTrie(OperationType.COMPACTION, sources, null, controller,
+                                                          RateLimiter.create(Double.MAX_VALUE), time, (key, written) -> {}))
+            {
+                StoredPurger purger = trie.partitions().storedPurger();
+                assertEquals(time == expiration, purger.mayChange(expiration, 100));
+                // a tombstone of that time
+                assertFalse(purger.mayChange(expiration, Cell.NO_TTL));
+            }
     }
 
     /// The times when the tombstones and the expiring data of the copied parts can be dropped are counted.

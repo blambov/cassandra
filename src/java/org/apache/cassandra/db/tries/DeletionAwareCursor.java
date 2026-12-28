@@ -575,11 +575,11 @@ public interface DeletionAwareCursor<T, D extends RangeState<D>> extends Cursor<
         }
 
         @Override
-        public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+        public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3, boolean anyWritten)
         {
             if (state != State.C1_ONLY)
                 throw new UnsupportedOperationException();
-            c1.storedChildrenTaken(kept0, kept1, kept2, kept3);
+            c1.storedChildrenTaken(kept0, kept1, kept2, kept3, anyWritten);
         }
     }
 

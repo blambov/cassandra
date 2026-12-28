@@ -123,7 +123,7 @@ public class StoredBranchMergerTest
         }
 
         @Override
-        protected void ended(boolean successful)
+        protected void ended(boolean successful, int lengthNotCopied)
         {
             ended.add(successful);
         }
@@ -193,10 +193,15 @@ public class StoredBranchMergerTest
     /// Merges the given units, and returns the result, or null if there is none.
     private static byte[] mergeStored(StoredBranchMerger merger, int maxLength, byte[]... units) throws IOException
     {
+        return mergeStoredAt(new byte[0], merger, maxLength, units);
+    }
+
+    private static byte[] mergeStoredAt(byte[] path, StoredBranchMerger merger, int maxLength, byte[]... units) throws IOException
+    {
         for (int i = 0; i < units.length; ++i)
             System.arraycopy(units[i], 0, merger.add(i, units[i].length), StoredBranchMerger.SLACK, units[i].length);
         int start = merger.mergedLength();
-        if (!merger.merge(maxLength))
+        if (!merger.merge(maxLength, path, path.length))
         {
             assertEquals(start, merger.mergedLength());
             return null;
@@ -204,17 +209,17 @@ public class StoredBranchMergerTest
         return Arrays.copyOfRange(merger.mergedBytes(), start, merger.mergedLength());
     }
 
-    /// Merges whole tries that are one piece each, for the tests of the mergers of other packages. `rootContext` is what
-    /// the content at the root of a trie is read with, and `storedFormats` has what the tries give for the form that they
-    /// are stored in. Returns null if they are not merged.
-    public static byte[] mergeWhole(StoredBranchMerger merger, int maxLength, long[] rootContext, Object[] storedFormats, byte[]... tries) throws IOException
+    /// Merges whole tries that are one piece each and have what is at and below the given path, for the tests of the mergers
+    /// of other packages. `rootContext` is what the content at the root of a trie is read with, and `storedFormats` has
+    /// what the tries give for the form that they are stored in. Returns null if they are not merged.
+    public static byte[] mergeWhole(StoredBranchMerger merger, int maxLength, byte[] path, long[] rootContext, Object[] storedFormats, byte[]... tries) throws IOException
     {
         merger.start(tries.length);
         for (int i = 0; i <= tries.length; ++i)
             System.arraycopy(rootContext, 0, merger.contexts, merger.contextStart(i), rootContext.length);
         for (int i = 0; i < tries.length; ++i)
             merger.setSource(i, storedFormats[i]);
-        return mergeStored(merger, maxLength, tries);
+        return mergeStoredAt(path, merger, maxLength, tries);
     }
 
     private static byte[] randomContent(Random rand)

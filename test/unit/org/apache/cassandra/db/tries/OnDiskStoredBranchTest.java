@@ -17,10 +17,14 @@
 package org.apache.cassandra.db.tries;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
@@ -49,6 +53,7 @@ import static org.apache.cassandra.db.tries.TrieUtil.VERSION;
 import static org.apache.cassandra.db.tries.TrieUtil.assertTriesEqual;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -137,12 +142,109 @@ public class OnDiskStoredBranchTest
         }
 
         @Override
-        protected void ended(boolean success)
+        protected void ended(boolean success, int lengthNotCopied)
         {
             if (success)
                 ++successful;
             else
                 ++failed;
+        }
+    }
+
+    /// Merges live points as [LiveMerger] does, and leaves out the ones before a given time, which only some of the tries
+    /// have. It does not merge deletions.
+    private static class LeavingOut extends StoredDeletionAwareBranchMerger
+    {
+        private final int before;
+        /// The forms that the tries that have such points are stored in.
+        private final Set<Object> formats;
+        /// The number of merges of which nothing was left.
+        int empty;
+
+        LeavingOut(int before, Set<Object> formats)
+        {
+            super(0);
+            this.before = before;
+            this.formats = formats;
+        }
+
+        @Override
+        protected void setSource(int source, Object storedFormat)
+        {
+            setExamined(source, formats.contains(storedFormat));
+            setTimestamps(source, Long.MIN_VALUE, Long.MAX_VALUE);
+        }
+
+        @Override
+        protected int mergeContents(Content[] contents, int count, boolean isAll, long[] contexts, int resultContext, int contextsBelow, byte[] target, int targetStart)
+        {
+            return new LiveMerger().mergeContents(contents, count, isAll, contexts, resultContext, contextsBelow, target, targetStart);
+        }
+
+        @Override
+        protected int applyDeletions(byte[] content, int start, int length, long[] contexts, int context)
+        {
+            return ByteBuffer.wrap(content).getInt(start) < before ? NO_CONTENT : length;
+        }
+
+        @Override
+        protected boolean isKeptWithoutChildren(byte[] content, int start)
+        {
+            return true;
+        }
+
+        @Override
+        protected void nothingLeft(int position, int lengthAbove, int pathLength)
+        {
+            if (position == 0)
+                ++empty;
+        }
+
+        @Override
+        protected boolean mergesDeletions()
+        {
+            return false;
+        }
+
+        @Override
+        protected void startDeletions(int sources)
+        {
+        }
+
+        @Override
+        protected int mergeMarkers(Content[] markers, int count, long[] contexts, int resultContext, byte[] target)
+        {
+            throw new AssertionError();
+        }
+
+        @Override
+        protected boolean passMarker(Content marker, long[] contexts)
+        {
+            throw new AssertionError();
+        }
+
+        @Override
+        protected long deletedUpTo()
+        {
+            return NOT_DELETED;
+        }
+
+        @Override
+        protected long deletedUpToByOthers(int source)
+        {
+            return NOT_DELETED;
+        }
+
+        @Override
+        protected boolean isSameDeletionContext(long[] contexts, int start1, int start2)
+        {
+            throw new AssertionError();
+        }
+
+        @Override
+        protected boolean isMarkerKeptWithoutChildren(byte[] marker, int start)
+        {
+            throw new AssertionError();
         }
     }
 
@@ -160,6 +262,8 @@ public class OnDiskStoredBranchTest
         long storedBytes;
         /// What merges them, null if nothing does.
         private final StoredBranchMerger merger;
+        /// The forms of which the branches can only be given to the merger.
+        private Set<Object> onlyMerged = Set.of();
         /// The longest of what is taken as one piece.
         private final int maxPiece;
         /// The paths of the points that were serialized, and the paths that the writer said it took something as
@@ -184,6 +288,18 @@ public class OnDiskStoredBranchTest
         public StoredBranchMerger storedBranchMerger()
         {
             return merger;
+        }
+
+        @Override
+        public boolean needsMerger(Object storedFormat)
+        {
+            return onlyMerged.contains(storedFormat);
+        }
+
+        /// The number of times that something was taken.
+        int taken()
+        {
+            return units + pieces + spans + merged;
         }
 
         @Override
@@ -1029,6 +1145,133 @@ public class OnDiskStoredBranchTest
         }
         assertTrue("Children across pages: " + crossing, crossing > 30);
         assertTrue("Pages with padding: " + padded, withSpans == OnDiskNodeWriter.Type.PAGE_STRADDLING_WITH_SPANS ? padded == 0 : padded > 100);
+    }
+
+    /// The points of the given trie from a time on, which are made later by the given difference.
+    private static InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> pointsFrom(int time, int later, DeletionAwareTrie<LivePoint, DeletionMarker> trie)
+    {
+        InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> points = InMemoryDeletionAwareTrie.shortLived(VERSION);
+        var mutator = points.mutator(DataPoint::combineLive, DataPoint::combineDeletion, DataPoint::deleteLive, DataPoint::deleteLive, false, v -> false);
+        try
+        {
+            for (LivePoint point : trie.contentOnlyTrie().values())
+                if (point.timestamp >= time)
+                    mutator.apply(DeletionAwareTrie.singleton(point.position, VERSION, new LivePoint(point.position, point.timestamp + later)));
+        }
+        catch (TrieSpaceExhaustedException e)
+        {
+            throw new AssertionError(e);
+        }
+        return points;
+    }
+
+    /// The merge of the given tries without the points before a time. Checks what the cursor is told of the children that
+    /// are taken.
+    private static BasicDeletionAwareTrie<LivePoint, DeletionMarker> mergeFrom(int time, List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources, Live live, int[] takenAndEmpty)
+    {
+        BasicDeletionAwareTrie<LivePoint, DeletionMarker> merged = BasicDeletionAwareTrie.merge(sources,
+                                                                                                 LivePoint::combineCollection,
+                                                                                                 DeletionMarker::combineCollection,
+                                                                                                 DeletionMarker::applyTo);
+        return () ->
+        {
+            BasicDeletionAwareCursor<LivePoint, DeletionMarker> cursor = merged.basicCursor();
+            int[] taken = new int[1];
+            @SuppressWarnings("unchecked")
+            BasicDeletionAwareCursor<LivePoint, DeletionMarker> later = (BasicDeletionAwareCursor<LivePoint, DeletionMarker>)
+                Proxy.newProxyInstance(OnDiskStoredBranchTest.class.getClassLoader(), new Class<?>[]{ BasicDeletionAwareCursor.class }, (proxy, method, args) ->
+                {
+                    if (method.getName().equals("storedChildrenTaken"))
+                    {
+                        assertEquals(live.taken() > taken[0], args[4]);
+                        if (live.taken() == taken[0])
+                            ++takenAndEmpty[0];
+                    }
+                    taken[0] = live.taken();
+                    try
+                    {
+                        Object result = method.invoke(cursor, args);
+                        return result instanceof LivePoint && ((LivePoint) result).timestamp < time ? null : result;
+                    }
+                    catch (InvocationTargetException e)
+                    {
+                        throw e.getCause();
+                    }
+                });
+            return later;
+        };
+    }
+
+    /// What the merger leaves out of the tries whose branches can only be taken through it is not in the result, and what
+    /// it leaves nothing of is not walked either.
+    @Test
+    public void testMergerThatLeavesOut()
+    {
+        int merged = 0;
+        int empty = 0;
+        int serialized = 0;
+        int points = 0;
+        int nothingLeft = 0;
+        int[] takenAndEmpty = new int[1];
+        for (int i = 0; i < 3 * ITERATIONS; ++i)
+        {
+            Random rand = new Random(7000 + i);
+            int page = PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)];
+            int time = new int[]{ 100, 500, 950, 1001 }[rand.nextInt(4)];
+            Set<Object> formats = Collections.newSetFromMap(new IdentityHashMap<>());
+            List<BasicDeletionAwareTrie<LivePoint, DeletionMarker>> sources = new ArrayList<>();
+            List<DeletionAwareTrie<LivePoint, DeletionMarker>> inMemory = new ArrayList<>();
+            for (int s = rand.nextInt(4); s >= 0; --s)
+            {
+                InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> trie = randomTrie(rand);
+                Object format = new String(FORMAT);
+                // The points of the others are all to be in the result.
+                if (rand.nextInt(3) > 0)
+                    formats.add(format);
+                else
+                    trie = pointsFrom(0, 1000, trie);
+                inMemory.add(trie);
+                sources.add(write(trie, withSpans, PAGE_SIZES[rand.nextInt(PAGE_SIZES.length)], format));
+            }
+            InMemoryDeletionAwareTrie<LivePoint, DeletionMarker> expected = pointsFrom(time, 0, DeletionAwareTrie.merge(inMemory,
+                                                                                                                        LivePoint::combineCollection,
+                                                                                                                        DeletionMarker::combineCollection,
+                                                                                                                        DeletionMarker::applyTo,
+                                                                                                                        false));
+
+            LeavingOut merger = new LeavingOut(time, formats);
+            Live live = new Live(FORMAT, page, mergesStored ? merger : null);
+            live.onlyMerged = formats;
+            try (DataOutputBuffer out = output(page))
+            {
+                long root = OnDiskDeletionAwareTrieWriter.write(mergeFrom(time, sources, live, takenAndEmpty), live, OnDiskDeletionAwareTrieTest.MARKER, out, withSpans);
+                if (root == 0)
+                {
+                    ++nothingLeft;
+                    assertEquals(0, out.getLength());
+                    assertFalse(expected.contentOnlyTrie().values().iterator().hasNext());
+                    continue;
+                }
+                OnDiskDeletionAwareTrie<LivePoint, DeletionMarker> result = open(out.asNewBuffer(), root, FORMAT, withSpans.childOrder(Direction.FORWARD));
+                assertTriesEqual(expected, result);
+                points += live.assertAccountsFor(result);
+                checkMarkers(result, false, new long[5]);
+            }
+            catch (IOException e)
+            {
+                throw new AssertionError(e);
+            }
+            merged += live.merged;
+            empty += merger.empty;
+            serialized += live.serialized;
+        }
+        String numbers = String.format("Merged %d children, and %d of which nothing was left, with %d nodes that had no others; of %d points, %d serialized; %d results had nothing",
+                                       merged, empty, takenAndEmpty[0], points, serialized, nothingLeft);
+        if (mergesStored)
+            assertTrue(numbers, merged > 1000 && empty > 1000 && takenAndEmpty[0] > 100 && serialized < points / 50);
+        else
+            assertTrue(numbers, merged == 0 && takenAndEmpty[0] == 0);
+        assertTrue(numbers, nothingLeft > 0);
     }
 
     /// A part of a trie takes the branches that are inside it.

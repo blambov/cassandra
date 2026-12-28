@@ -19,8 +19,13 @@
 package org.apache.cassandra.db.compaction;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -59,6 +64,7 @@ import org.awaitility.Awaitility;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
+import org.mockito.Mockito;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION;
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.UNIT_TESTS;
@@ -162,6 +168,95 @@ public class CompactionControllerTest extends SchemaLoader
             applyMutation(cfs.metadata(), key, timestamp1);
 
             assertPurgeBoundary(controller.getPurgeEvaluator(key), timestamp3);
+        }
+    }
+
+    /**
+     * What can be purged from a partition does not depend on the order in which the partitions come, and what can be purged
+     * from all of them can be purged from each.
+     */
+    @Test
+    public void testPurgeInAnyOrder() throws Exception
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF1);
+        cfs.truncateBlocking();
+        List<DecoratedKey> keys = new ArrayList<>();
+        for (int i = 0; i < 40; ++i)
+            keys.add(Util.dk("k" + i));
+        Collections.sort(keys);
+
+        long base = 1_000_000;
+        for (DecoratedKey key : keys)
+            applyMutation(cfs.metadata(), key, base + 100);
+        cfs.forceBlockingFlush(UNIT_TESTS);
+        Set<SSTableReader> compacting = Sets.newHashSet(cfs.getLiveSSTables());
+
+        // Sstables that have every other key from one to another, with a timestamp. Some keys are in the range of several,
+        // some in that of none.
+        long[][] others = { { 2, 10, base }, { 5, 29, base + 10 }, { 6, 8, base + 10 }, { 28, 34, base - 10 }, { 33, 33, base + 5 } };
+        for (long[] other : others)
+        {
+            for (int i = (int) other[0]; i <= other[1]; i += 2)
+                applyMutation(cfs.metadata(), keys.get(i), other[2]);
+            cfs.forceBlockingFlush(UNIT_TESTS);
+        }
+        applyMutation(cfs.metadata(), keys.get(20), base - 5);
+
+        try (CompactionController inOrder = new CompactionController(cfs, compacting, 0);
+             CompactionController inAnyOrder = new CompactionController(cfs, compacting, 0);
+             CompactionRealm.OverlapTracker tracker = cfs.getOverlapTracker(compacting))
+        {
+            CompactionRealm.OverlapTracker simple = Mockito.mock(CompactionRealm.OverlapTracker.class);
+            Mockito.doReturn(tracker.overlaps()).when(simple).overlaps();
+            Mockito.when(simple.overlapsInAnyOrder(Mockito.any())).thenCallRealMethod();
+
+            List<LongPredicate> evaluators = new ArrayList<>();
+            List<Set<CompactionSSTable>> overlaps = new ArrayList<>();
+            for (DecoratedKey key : keys)
+            {
+                evaluators.add(inOrder.getPurgeEvaluator(key));
+                overlaps.add(new HashSet<>(tracker.overlaps(key)));
+            }
+            assertEquals(3, overlaps.get(7).size());
+            assertEquals(0, overlaps.get(1).size());
+
+            Random random = new Random(1);
+            for (int i = 0; i < 1000; ++i)
+            {
+                int index = random.nextInt(keys.size());
+                DecoratedKey key = keys.get(index);
+                assertEquals(overlaps.get(index), new HashSet<>(tracker.overlapsInAnyOrder(key)));
+                assertEquals(overlaps.get(index), new HashSet<>(simple.overlapsInAnyOrder(key)));
+                long timestamp = base - 12 + random.nextInt(25);
+                boolean canPurge = inAnyOrder.getPurgeEvaluatorInAnyOrder(key).test(timestamp);
+                assertEquals(evaluators.get(index).test(timestamp), canPurge);
+                assertTrue(canPurge || !inAnyOrder.getPurgeEvaluatorForAllPartitions().test(timestamp));
+            }
+
+            // the oldest data is in an sstable, then in a memtable, and then in an sstable that is not known to be there
+            LongPredicate before = inAnyOrder.getPurgeEvaluatorForAllPartitions();
+            assertPurgeBoundary(before, base - 10);
+            applyMutation(cfs.metadata(), keys.get(39), base - 20);
+            assertPurgeBoundary(inAnyOrder.getPurgeEvaluatorForAllPartitions(), base - 20);
+            // what it says does not change
+            assertPurgeBoundary(before, base - 10);
+            assertPurgeBoundary(inAnyOrder.getPurgeEvaluatorInAnyOrder(keys.get(39)), base - 20);
+            cfs.forceBlockingFlush(UNIT_TESTS);
+            assertPurgeBoundary(inAnyOrder.getPurgeEvaluatorForAllPartitions(), base - 10);
+            inAnyOrder.refreshOverlaps();
+            assertPurgeBoundary(inAnyOrder.getPurgeEvaluatorForAllPartitions(), base - 20);
+            assertPurgeBoundary(inAnyOrder.getPurgeEvaluatorInAnyOrder(keys.get(39)), base - 20);
+        }
+
+        cfs.setNeverPurgeTombstones(true);
+        try (CompactionController controller = new CompactionController(cfs, compacting, 0))
+        {
+            assertFalse(controller.getPurgeEvaluatorInAnyOrder(keys.get(0)).test(Long.MIN_VALUE));
+            assertFalse(controller.getPurgeEvaluatorForAllPartitions().test(Long.MIN_VALUE));
+        }
+        finally
+        {
+            cfs.setNeverPurgeTombstones(false);
         }
     }
 

@@ -146,7 +146,10 @@ interface BasicCursor<T> extends Closeable
     /// was taken: it goes on with the first child that is in the set, and from the end of each of these to the
     /// next, as if the position had no other children. Only to be called for a position at which
     /// [#storedSources] has just given the consumer the cursors that it took the children from, in a forward walk.
-    default void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+    ///
+    /// @param anyWritten whether the consumer has written anything for the children that it has taken; it can have left out
+    ///                   all that they have
+    default void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3, boolean anyWritten)
     {
         throw new UnsupportedOperationException();
     }

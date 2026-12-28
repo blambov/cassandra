@@ -640,7 +640,7 @@ public class OnDiskCursor<T> implements Cursor<T>
     private int keptCount;
 
     @Override
-    public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+    public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3, boolean anyWritten)
     {
         if (keptDepths == null)
         {

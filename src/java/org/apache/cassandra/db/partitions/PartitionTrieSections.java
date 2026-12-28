@@ -105,8 +105,7 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     private Marker current;
     /// Whether any of the partitions that precede the current one in its section has data.
     private boolean precedingHaveData;
-    /// Whether anything of the section that is being walked was taken in the form that it is stored in.
-    private boolean storedTaken;
+
     /// @param trie the partitions
     /// @param columns the columns by whose positions the trie numbers its columns
     protected PartitionTrieSections(BasicDeletionAwareTrie<Object, TrieTombstoneMarker> trie,
@@ -139,8 +138,8 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
 
     /// Whether the sections can present what the source has below a position in the form that it is stored in, if
     /// the source has it in one: i.e. whether everything of it would be presented as it is if it were walked, with
-    /// [#mapLive] and [#mapMarker] changing nothing. What a consumer takes in that form is not walked, and none of
-    /// the methods above is called for it. False by default.
+    /// [#mapLive] and [#mapMarker] changing nothing but what the [#storedPurger] tells the consumer to change. What a
+    /// consumer takes in that form is not walked, and none of the methods above is called for it. False by default.
     ///
     /// @param insidePartition whether the position is at or below the root of a partition; if not, what is below
     ///                        it is whole partitions, which are then not started or ended
@@ -149,16 +148,24 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
         return false;
     }
 
+    /// What a consumer must purge of what it takes in the form that it is stored in, null, the default, if nothing. A
+    /// source that this is not about ([StoredPurger#mayChange]) has nothing that would be purged if it were walked.
+    public StoredPurger storedPurger()
+    {
+        return null;
+    }
+
     /// Called when the consumer has taken what is below the position of the walk, whose path is the first `length`
     /// bytes of `path`, in the form that it is stored in.
     protected void storedTaken(boolean insidePartition, byte[] path, int length)
     {
     }
 
-    /// Called by a consumer that merges what several sources have in the form that they have it stored in when it is done
-    /// with a section: the number of partitions and of rows that it has merged from two or more versions, by the
-    /// number of versions. The walk has not seen these. (See [PartitionTriePayloads.Serializers#mergedPartitions].)
-    public void storedMerged(long[] partitionsByVersions, long[] rowsByVersions)
+    /// Called by a consumer that merges what several sources have in the form that they have it stored in, or purges what
+    /// one of them has, when it is done with a section: the number of partitions and of rows that it has merged or looked
+    /// at, by the number of versions that there were of them, and the number of these partitions of which nothing was left.
+    /// The walk has not seen these. (See [PartitionTriePayloads.Serializers#mergedPartitions].)
+    public void storedMerged(long[] partitionsByVersions, long[] rowsByVersions, long partitionsLeftOut)
     {
     }
 
@@ -194,7 +201,6 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     public BasicDeletionAwareTrie<Object, TrieTombstoneMarker> nextSection(SectionEnd end)
     {
         precedingHaveData = false;
-        storedTaken = false;
         return next(new BasicTrieSections.SectionEnd<Object>()
         {
             @Override
@@ -218,13 +224,6 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     {
         Marker marker = current;
         return precedingHaveData || marker != null && marker.hasData;
-    }
-
-    /// Whether anything of the section that is being walked was taken by its consumer in the form that it is stored
-    /// in (see [#presentsStored]), i.e. without being walked.
-    public boolean sectionHasStored()
-    {
-        return storedTaken;
     }
 
     /// Tells whether live content of a section has a meaning when nothing is below it in the live trie: false for
@@ -262,11 +261,17 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     protected final Object mapBoundary(Object content, byte[] path, int length)
     {
         endCurrent();
-        DecoratedKey key = BufferDecoratedKey.fromByteComparable(ByteComparable.preencoded(byteComparableVersion, path, 0, length),
-                                                                 byteComparableVersion,
-                                                                 partitioner);
+        DecoratedKey key = key(path, length);
         partitionStarted(key);
         return current = new Marker(key);
+    }
+
+    /// The key of the partition whose path is the first `length` bytes of `path`.
+    protected final DecoratedKey key(byte[] path, int length)
+    {
+        return BufferDecoratedKey.fromByteComparable(ByteComparable.preencoded(byteComparableVersion, path, 0, length),
+                                                     byteComparableVersion,
+                                                     partitioner);
     }
 
     @Override
@@ -301,16 +306,15 @@ public abstract class PartitionTrieSections extends BasicTrieSections<Object, Tr
     }
 
     @Override
-    protected final void onStoredTaken(boolean insideBranch, byte[] path, int length)
+    protected final void onStoredTaken(boolean insideBranch, byte[] path, int length, boolean anyWritten)
     {
-        storedTaken = true;
         // Only what has a meaning on its own is stored.
         if (insideBranch)
-            current.hasData = true;
+            current.hasData |= anyWritten;
         else
         {
             endCurrent();
-            precedingHaveData = true;
+            precedingHaveData |= anyWritten;
         }
         storedTaken(insideBranch, path, length);
     }

@@ -46,6 +46,7 @@ public abstract class AbstractCompactionController implements AutoCloseable
 
     /**
      * No tombstone with this local deletion time or a later one is purged, whatever its partition and its timestamp are.
+     * A controller whose {@link #getPurgeEvaluator} never lets anything be purged has to give {@link Long#MIN_VALUE}.
      */
     public long purgeableBefore()
     {
@@ -60,4 +61,15 @@ public abstract class AbstractCompactionController implements AutoCloseable
     }
 
     public abstract LongPredicate getPurgeEvaluator(DecoratedKey key);
+
+    /**
+     * As {@link #getPurgeEvaluator}, which must be given the keys in their order, for keys that can come in any order.
+     */
+    public abstract LongPredicate getPurgeEvaluatorInAnyOrder(DecoratedKey key);
+
+    /**
+     * As {@link #getPurgeEvaluator}, for what can be purged from every partition as far as this can be told without looking
+     * at their keys. What it does not accept can still be purged from some, which {@link #getPurgeEvaluatorInAnyOrder} tells.
+     */
+    public abstract LongPredicate getPurgeEvaluatorForAllPartitions();
 }

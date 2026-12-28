@@ -166,9 +166,9 @@ interface VerificationCursor
         }
 
         @Override
-        public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+        public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3, boolean anyWritten)
         {
-            source.storedChildrenTaken(kept0, kept1, kept2, kept3);
+            source.storedChildrenTaken(kept0, kept1, kept2, kept3, anyWritten);
         }
 
         @Override

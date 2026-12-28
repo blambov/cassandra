@@ -45,8 +45,9 @@ public interface PartitionTrieSource
     /// As above, where `storedBranches` says whether the trie is to offer its branches in the form that the sstable
     /// stores them in, for a writer of the same form to copy or merge in place of walking them (see
     /// [SSTableWriter#append(org.apache.cassandra.db.partitions.PartitionTrieSections, org.apache.cassandra.db.partitions.PartitionTrieSections.SectionEnd)]).
-    /// What it takes is not seen by whoever walks the trie, so this is only for the sstables whose content needs
-    /// nothing done to it. A source that has no such form gives the trie as above.
+    /// What it takes is not seen by whoever walks the trie, so if something can have to be purged of the sstable, the
+    /// writer has to do this (see [org.apache.cassandra.db.partitions.StoredPurger]). A source that has no such form gives
+    /// the trie as above.
     @Nullable
     default DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie(@Nullable Range<Token> range, boolean storedBranches)
     {

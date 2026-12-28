@@ -4401,6 +4401,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         final Iterable<SSTableReader> compacting;
         private Refs<SSTableReader> overlappingSSTables;
         private OverlapIterator<PartitionPosition, SSTableReader> overlapIterator;
+        /** Made when it is first needed. */
+        private SSTableIntervalTree overlapTree;
 
         OverlapTracker(Iterable<SSTableReader> compacting)
         {
@@ -4422,6 +4424,14 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
 
         @Override
+        public Collection<? extends CompactionSSTable> overlapsInAnyOrder(DecoratedKey key)
+        {
+            if (overlapTree == null)
+                overlapTree = SSTableIntervalTree.buildSSTableIntervalTree(overlappingSSTables);
+            return overlapTree.search(key);
+        }
+
+        @Override
         public <V> Iterable<V> openSelectedOverlappingSSTables(DecoratedKey key,
                                                                Predicate<CompactionSSTable> filter,
                                                                Function<SSTableReader, V> transformation)
@@ -4439,6 +4449,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         public void close()
         {
             overlapIterator = null;
+            overlapTree = null;
             overlappingSSTables.release();
         }
 

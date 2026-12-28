@@ -412,10 +412,11 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
 
     // What the consumer has kept of the children of the current position, for the sources that are told so.
     private long kept0, kept1, kept2, kept3;
-    private final SourceOp<T, C> tellTaken = cursor -> cursor.storedChildrenTaken(kept0, kept1, kept2, kept3);
+    private boolean anyWritten;
+    private final SourceOp<T, C> tellTaken = cursor -> cursor.storedChildrenTaken(kept0, kept1, kept2, kept3, anyWritten);
 
     @Override
-    public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+    public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3, boolean anyWritten)
     {
         // The sources that are at the position are the stored tries that the children were taken from, and each of
         // them leaves out what was taken of its own children: this cursor is not shown them.
@@ -423,6 +424,7 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
         this.kept1 = kept1;
         this.kept2 = kept2;
         this.kept3 = kept3;
+        this.anyWritten = anyWritten;
         applyToSelectedSources(tellTaken);
     }
 
@@ -598,9 +600,9 @@ abstract class BasicCollectionMergeCursor<T, C extends BasicCursor<T>> implement
             }
 
             @Override
-            public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+            public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3, boolean anyWritten)
             {
-                cursor.storedChildrenTaken(kept0, kept1, kept2, kept3);
+                cursor.storedChildrenTaken(kept0, kept1, kept2, kept3, anyWritten);
             }
 
             @Override

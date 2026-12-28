@@ -349,8 +349,8 @@ public class QuotientFilterTest
     }
 
     /**
-     * What compaction does with keys that it writes one by one, and with ones of which it leaves nothing. The keys can be
-     * among the ones of the sources or not.
+     * What compaction does with keys that it writes one by one, and with ones of which it leaves nothing, some of which it
+     * tells before it gets there. The keys can be among the ones of the sources or not.
      */
     @Test
     public void mergedFilterHasAddedKeysAndNoSkippedOnes() throws IOException
@@ -405,6 +405,8 @@ public class QuotientFilterTest
                 }
                 if (random.nextInt(given.length) < 3)
                     assertThat(builder.tokenCount()).isEqualTo(expected.headSet(truncated, true).size());
+                if (random.nextInt(4) == 0)
+                    skipAhead(random, builder, truncated, sources, expected, added);
             }
             // nothing changes if a key is given that is not the last one
             long count = builder.tokenCount();
@@ -420,6 +422,25 @@ public class QuotientFilterTest
                 assertContainsAll(copy, tokens);
             }
             assertThat(Arrays.equals(tokens(file(serialize(builder))), tokens)).isTrue();
+        }
+    }
+
+    /** Skips some of the tokens from the given one on, which mostly are close to each other, in no particular order. */
+    private static void skipAhead(Random random, QuotientFilterBuilder builder, long from, long[] sources, TreeSet<Long> expected, Set<Long> added)
+    {
+        int first = Arrays.binarySearch(sources, from);
+        first = first < 0 ? -1 - first : first;
+        int range = 1 + random.nextInt(1 << random.nextInt(14));
+        for (int i = random.nextInt(10); i >= 0; --i)
+        {
+            int index = first + random.nextInt(range);
+            long token = index < sources.length ? sources[index] : from + random.nextInt(1000);
+            if (token < from)
+                continue;
+            // The bits that the filter does not have do not matter.
+            builder.skipAhead(QuotientFilter.truncate(token) + random.nextInt(1000));
+            if (!added.contains(QuotientFilter.truncate(token)))
+                expected.remove(QuotientFilter.truncate(token));
         }
     }
 
@@ -552,6 +573,17 @@ public class QuotientFilterTest
             builder.addThrough(key(30 * UNIT + 5));
             assertThat(builder.tokenCount()).isEqualTo(21);
             assertThat(builder.isPresent(key(30 * UNIT))).isTrue();
+
+            // What is skipped ahead of the keys is not there when they get there, unless it is one of them.
+            for (int i : new int[]{ 40, 35, 45, 40, 30, 50 })
+                builder.skipAhead(i * UNIT);
+            assertThat(builder.tokenCount()).isEqualTo(21);
+            builder.addThrough(key(35 * UNIT));
+            assertThat(builder.tokenCount()).isEqualTo(26);
+            builder.addThrough(key(45 * UNIT));
+            assertThat(builder.tokenCount()).isEqualTo(35);
+            for (int i = 30; i <= 45; ++i)
+                assertThat(builder.isPresent(key(i * UNIT))).as("%d", i).isEqualTo(i != 40);
         }
     }
 
@@ -766,10 +798,12 @@ public class QuotientFilterTest
     {
         try (QuotientFilterBuilder builder = builder(0.01))
         {
+            assertThatThrownBy(() -> builder.skipAhead(10 * UNIT)).isInstanceOf(IllegalArgumentException.class);
             builder.add(key(10 * UNIT));
             builder.add(key(10 * UNIT));
             assertThatThrownBy(() -> builder.add(key(9 * UNIT))).isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> builder.skip(key(9 * UNIT))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> builder.skipAhead(9 * UNIT)).isInstanceOf(IllegalArgumentException.class);
             builder.add(key(11 * UNIT));
             builder.complete();
             builder.complete();

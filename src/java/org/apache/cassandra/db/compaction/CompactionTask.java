@@ -1024,7 +1024,7 @@ public class CompactionTask extends AbstractCompactionTask
         void execute0()
         {
             writer.append(compactionTrie.partitions());
-            totalKeysWritten += compactionTrie.storedPartitionsMerged();
+            totalKeysWritten += compactionTrie.storedPartitionsWritten();
             compactionTrie.complete();
         }
 

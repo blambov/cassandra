@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -42,6 +43,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.AbstractCompactionTask;
@@ -54,10 +56,13 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.tries.OnDiskCursor;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
+import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
@@ -229,6 +234,20 @@ public abstract class TrieCompactionTester extends CQLTester
     static File filterFile(SSTableReader sstable)
     {
         return sstable.descriptor.fileFor(SSTableFormat.Components.FILTER);
+    }
+
+    /// A writer for what a compaction of the given sstables gives.
+    SSTableWriter newWriter(LifecycleTransaction txn, Set<SSTableReader> sources) throws IOException
+    {
+        Descriptor descriptor = cfs().newSSTableDescriptor(cfs().getDirectories().getDirectoryForNewSSTables());
+        return descriptor.getFormat().getWriterFactory().builder(descriptor)
+                         .setKeyCount(SSTableReader.getApproximateKeyCount(sources))
+                         .setTableMetadataRef(cfs().metadata)
+                         .setMetadataCollector(new MetadataCollector(sources, cfs().metadata().comparator))
+                         .setSerializationHeader(SerializationHeader.make(cfs().metadata(), sources))
+                         .addDefaultComponents(Collections.emptySet())
+                         .setSecondaryIndexGroups(Collections.emptySet())
+                         .build(txn, cfs());
     }
 
     /// What a compaction made of the sstables of the table.

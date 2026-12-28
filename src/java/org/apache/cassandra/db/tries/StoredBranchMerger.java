@@ -87,6 +87,11 @@ public abstract class StoredBranchMerger
     /// Where the unit that is being made has to end, and whether it was found not to.
     int outLimit;
     private boolean outOfRoom;
+    /// The number of bytes of the result of the merge in progress that were copied without a look at what they are.
+    int copied;
+    /// The path of the root of the units that are merged, see [#merge(int, byte[], int)].
+    byte[] unitPath;
+    int unitPathLength;
     /// The length of the last result that was made of several units as a part of their total length. If something was
     /// found to be too long after that, this is at least what would have made that known.
     private double lengthRatio;
@@ -179,9 +184,16 @@ public abstract class StoredBranchMerger
     }
 
     /// Called at the end of every merge: tells whether it was successful, i.e. whether the result has what was made of
-    /// the contents that [#mergeContents] was given since the last time that this was called.
-    protected void ended(boolean successful)
+    /// the contents that [#mergeContents] was given since the last time that this was called, and the length of the result
+    /// without what was copied to it as a whole.
+    protected void ended(boolean successful, int lengthNotCopied)
     {
+    }
+
+    /// The length of what was copied as a whole to the result of the merge that is in progress so far.
+    protected final int copiedLength()
+    {
+        return copied;
     }
 
     /// The unsigned vint that starts at the given index. (See [#SLACK] for what this reads.)
@@ -301,9 +313,15 @@ public abstract class StoredBranchMerger
 
     /// Merges the units that were added since the last merge, and puts the result after the ones of the merges that
     /// were done since [#start]. Returns false, with nothing added to the results, if the units cannot be merged or if
-    /// the result would be, or [is expected to be][#isExpectedToExceed], longer than `maxLength`.
-    final boolean merge(int maxLength) throws IOException
+    /// the result would be, or [is expected to be][#isExpectedToExceed], longer than `maxLength`. Nothing is added either
+    /// if this returns true but nothing is left of the units.
+    ///
+    /// The first `pathLength` bytes of `path`, which are not changed or kept, are the path of the units.
+    final boolean merge(int maxLength, byte[] path, int pathLength) throws IOException
     {
+        unitPath = path;
+        unitPathLength = pathLength;
+        copied = 0;
         Level top = levels[0];
         int units = top.count;
         int resultStart = outEnd;
@@ -336,7 +354,7 @@ public abstract class StoredBranchMerger
         boolean successful = false;
         try
         {
-            successful = merge(0, contextStart(sourceCount));
+            successful = mergeUnits(contextStart(sourceCount));
         }
         catch (IndexOutOfBoundsException e)
         {
@@ -348,6 +366,7 @@ public abstract class StoredBranchMerger
         {
             top.count = 0;
             contextsEnd = (sourceCount + 1) * contextSize;
+            unitPath = null;
             if (!successful)
                 outEnd = resultStart;
             // One unit that is only made to fit another context does not tell what several have in common.
@@ -355,9 +374,16 @@ public abstract class StoredBranchMerger
                 lengthRatio = (double) (outEnd - resultStart) / total;
             else if (units > 1 && outOfRoom)
                 lengthRatio = Math.max(lengthRatio, (double) (maxLength + 1) / total);
-            ended(successful);
+            ended(successful, outEnd - resultStart - copied);
         }
         return successful;
+    }
+
+    /// Merges the units of the first level, and writes the result, if anything is left, at the end of the output. Returns
+    /// false if this cannot be done.
+    boolean mergeUnits(int resultContext) throws IOException
+    {
+        return merge(0, resultContext);
     }
 
     /// The results of the merges done since [#start], one after the other.
@@ -927,6 +953,7 @@ public abstract class StoredBranchMerger
         System.arraycopy(branch.bytes, start, out, outEnd, length);
         int shift = outEnd - start;
         outEnd += length;
+        copied += length;
         // If the child is the rest of a chain node, its code is not what was copied.
         out[outEnd - 1] = (byte) level.childNodes[first];
         for (int i = last; i >= first; --i)
@@ -947,6 +974,7 @@ public abstract class StoredBranchMerger
             return false;
         System.arraycopy(branch.bytes, branch.start, out, outEnd, length);
         outEnd += length;
+        copied += length;
         // as in copyChildrenAfter
         out[outEnd - 1] = (byte) branch.node;
         return true;

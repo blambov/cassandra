@@ -32,6 +32,7 @@ import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.StoredBranchMerger;
+import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -114,6 +115,9 @@ import org.apache.cassandra.utils.CassandraUInt;
 /// comparing the times at the start of the payloads and copying the one that wins. What it has after its TTL depends on
 /// nothing but its own times, and is always taken as it is; the times are written again only where the result has
 /// another context (see [PartitionTriePayloadMerger]). Their deletions are merged by their times too.
+///
+/// If something may have to be purged ([StoredPurger]), the merger is also given the branches that only one trie has. It
+/// leaves out what is to be purged, and writes a tombstone for every expired cell that has to stay.
 ///
 /// ## Deletions
 ///
@@ -199,7 +203,7 @@ public final class PartitionTriePayloads
 
     /// The local deletion time of a payload with the given timestamp and TTL (0 if it is deleted rather than
     /// expiring) when it is written without a local time, which is what the local time is the difference from.
-    private static long impliedLocalDeletionTime(long timestamp, long ttl)
+    static long impliedLocalDeletionTime(long timestamp, long ttl)
     {
         return Math.floorDiv(timestamp, MICROSECONDS_PER_SECOND) + ttl;
     }
@@ -209,19 +213,30 @@ public final class PartitionTriePayloads
     /// [OnDiskTrieWriter.DataSerializer#reached]).
     public static Serializers serializers()
     {
-        return new Serializers(null, false);
+        return new Serializers(null, false, null, null);
     }
 
     /// As above, for a writer that can take the branches of other tries in the form that they are stored in:
     /// `storedForm` identifies everything other than these payloads that the bytes of a branch depend on, e.g. the
     /// columns that the cells of the trie are keyed by. The branches of the tries whose deserializer was given an
-    /// equal object ([#liveDeserializer(DeserializationHelper, boolean, Object)]) are taken where they can be, and
-    /// merged where several of them have something at the same place ([PartitionTriePayloadMerger]).
+    /// equal object ([#liveDeserializer(DeserializationHelper, boolean, Object, long, long, long, int)]) are taken where
+    /// they can be, and merged where several of them have something at the same place ([PartitionTriePayloadMerger]).
+    /// The bounds of the times in a trie, which that takes too, tell what of it need not be looked at for this.
     ///
     /// @param isCounterTable whether the trie is of a counter table
     public static Serializers serializers(Object storedForm, boolean isCounterTable)
     {
-        return new Serializers(storedForm, isCounterTable);
+        return serializers(storedForm, isCounterTable, null, null);
+    }
+
+    /// As above, for a writer that leaves out what the given object says is to be purged of the branches that it takes.
+    /// The tries of which something may have to be ([StoredPurger#mayChange]) must not be the ones of a counter table.
+    ///
+    /// @param purger tells what is purged, null if nothing is
+    /// @param listener is told what becomes of the branches that something can be purged of, not used if there is no purger
+    public static Serializers serializers(Object storedForm, boolean isCounterTable, StoredPurger purger, PurgeListener listener)
+    {
+        return new Serializers(storedForm, isCounterTable, purger, listener);
     }
 
     /// The deserializer of the payloads of the live branch. Cells are read as [CellData], which do not hold a column:
@@ -239,9 +254,18 @@ public final class PartitionTriePayloads
     /// @param minTimestamp not greater than any timestamp of what the trie has
     /// @param maxTimestamp not less than any of them. Where branches of several tries are merged, these two tell what the
     ///                     deletions of others delete, or do not apply to, as a whole.
-    public static OnDiskCursor.DataDeserializer<Object> liveDeserializer(DeserializationHelper helper, boolean isCounterTable, Object storedForm, long minTimestamp, long maxTimestamp)
+    /// @param minLocalDeletionTime not greater than the time of any deletion in the trie or the expiration of anything in it
+    /// @param maxTTL not less than the TTL of anything in the trie. These two tell whether anything of it can be purged, see
+    ///               [StoredPurger#mayChange].
+    public static OnDiskCursor.DataDeserializer<Object> liveDeserializer(DeserializationHelper helper,
+                                                                         boolean isCounterTable,
+                                                                         Object storedForm,
+                                                                         long minTimestamp,
+                                                                         long maxTimestamp,
+                                                                         long minLocalDeletionTime,
+                                                                         int maxTTL)
     {
-        return new LiveDeserializer(helper, isCounterTable, new StoredFormat(storedForm, minTimestamp, maxTimestamp));
+        return new LiveDeserializer(helper, isCounterTable, new StoredFormat(storedForm, minTimestamp, maxTimestamp, minLocalDeletionTime, maxTTL));
     }
 
     /// What the serializers and deserializers of this class give as the form that their content is stored in, which
@@ -252,12 +276,22 @@ public final class PartitionTriePayloads
         private final Object form;
         final long minTimestamp;
         final long maxTimestamp;
+        final long minLocalDeletionTime;
+        final int maxTTL;
 
-        StoredFormat(Object form, long minTimestamp, long maxTimestamp)
+        StoredFormat(Object form, long minTimestamp, long maxTimestamp, long minLocalDeletionTime, int maxTTL)
         {
             this.form = form;
             this.minTimestamp = minTimestamp;
             this.maxTimestamp = maxTimestamp;
+            this.minLocalDeletionTime = minLocalDeletionTime;
+            this.maxTTL = maxTTL;
+        }
+
+        /// Whether what the trie has must be looked at when it is taken, because some of it may have to be purged.
+        boolean mustBeExamined(StoredPurger purger)
+        {
+            return purger != null && purger.mayChange(minLocalDeletionTime, maxTTL);
         }
 
         @Override
@@ -270,6 +304,118 @@ public final class PartitionTriePayloads
         public int hashCode()
         {
             return form.hashCode();
+        }
+    }
+
+    /// Is told what becomes of the branches that have to be looked at when they are taken in the form that they are stored
+    /// in, because something in them may have to be purged (see [StoredPurger#mayChange]).
+    public interface PurgeListener
+    {
+        /// Called for all that was written of some of these branches, after they were merged with each other and with
+        /// others: with the content and deletions that were looked at, and the size of all but what was copied of the others
+        /// as a whole, which is not among them. `insideRows` is the size of what was copied to rows that are.
+        void purged(Statistics written, long size, long insideRows);
+
+        /// The number of bytes of the beginning of a path that [#leftOut] is given.
+        int prefixLength();
+
+        /// Called where nothing is left of all partitions whose paths begin with the [#prefixLength] bytes of `path` that
+        /// start at `start`, or of some of them. In the latter case some of the others are in the trie that is written, or
+        /// were left out, by the walk. This is called ahead of the walk, for paths after its position in any order.
+        void leftOut(byte[] path, int start);
+    }
+
+    /// What there is to know of content and deletions that were written, for the statistics of an sstable.
+    public static final class Statistics
+    {
+        private long rows;
+        private long cells;
+        private long minTimestamp;
+        private long maxTimestamp;
+        private int minTTL;
+        private int maxTTL;
+        private long minLocalDeletionTime;
+        private long maxLocalDeletionTime;
+        private boolean havePartitionDeletion;
+        /// The local deletion times of everything that has one.
+        private long[] localDeletionTimes = new long[16];
+        private int withLocalDeletionTime;
+
+        Statistics()
+        {
+            clear();
+        }
+
+        void clear()
+        {
+            rows = 0;
+            cells = 0;
+            minTimestamp = Long.MAX_VALUE;
+            maxTimestamp = Long.MIN_VALUE;
+            minTTL = Integer.MAX_VALUE;
+            maxTTL = Integer.MIN_VALUE;
+            minLocalDeletionTime = Long.MAX_VALUE;
+            maxLocalDeletionTime = Long.MIN_VALUE;
+            havePartitionDeletion = false;
+            withLocalDeletionTime = 0;
+        }
+
+        public long rows()
+        {
+            return rows;
+        }
+
+        public long cells()
+        {
+            return cells;
+        }
+
+        void addRow()
+        {
+            ++rows;
+        }
+
+        void addCell()
+        {
+            ++cells;
+        }
+
+        /// Adds the times of a cell, or of the liveness of a row.
+        void addTimes(long timestamp, int ttl, long localDeletionTime)
+        {
+            minTTL = Math.min(minTTL, ttl);
+            maxTTL = Math.max(maxTTL, ttl);
+            addTimes(timestamp, localDeletionTime);
+        }
+
+        void addDeletion(long timestamp, long localDeletionTime, boolean isOfPartition)
+        {
+            havePartitionDeletion |= isOfPartition;
+            addTimes(timestamp, localDeletionTime);
+        }
+
+        private void addTimes(long timestamp, long localDeletionTime)
+        {
+            minTimestamp = Math.min(minTimestamp, timestamp);
+            maxTimestamp = Math.max(maxTimestamp, timestamp);
+            minLocalDeletionTime = Math.min(minLocalDeletionTime, localDeletionTime);
+            maxLocalDeletionTime = Math.max(maxLocalDeletionTime, localDeletionTime);
+            if (localDeletionTime == CellData.NO_DELETION_TIME)
+                return;
+            if (withLocalDeletionTime == localDeletionTimes.length)
+                localDeletionTimes = Arrays.copyOf(localDeletionTimes, withLocalDeletionTime * 2);
+            localDeletionTimes[withLocalDeletionTime++] = localDeletionTime;
+        }
+
+        /// Gives the times to the collector of the statistics of the sstable that has what was written.
+        public void collectTimes(MetadataCollector collector)
+        {
+            if (minTimestamp <= maxTimestamp)
+                collector.updateTimes(minTimestamp, maxTimestamp, minLocalDeletionTime, maxLocalDeletionTime, havePartitionDeletion);
+            if (minTTL <= maxTTL)
+                collector.updateTTLs(minTTL, maxTTL);
+            for (int i = 0; i < withLocalDeletionTime; ++i)
+                collector.addDropTime(localDeletionTimes[i]);
         }
     }
 
@@ -311,6 +457,8 @@ public final class PartitionTriePayloads
         private static final int IS_PARTITION = 16;
         /// A deletion was encoded against the timestamp that the payload carries.
         private static final int USED_BY_DELETIONS = 32;
+        /// The merger was given what the payload carries, but may have left out everything that it would be for.
+        private static final int GIVEN_TO_MERGER = 64;
 
         private long[] timestamps = new long[4];
         private int[] ttls = new int[4];
@@ -322,11 +470,15 @@ public final class PartitionTriePayloads
         private final StoredFormat storedFormat;
         /// Merges the branches that are taken, null if none are.
         private final PartitionTriePayloadMerger merger;
+        private final StoredPurger purger;
 
-        private Serializers(Object storedForm, boolean isCounterTable)
+        private Serializers(Object storedForm, boolean isCounterTable, StoredPurger purger, PurgeListener listener)
         {
-            this.storedFormat = storedForm != null ? new StoredFormat(storedForm, Long.MIN_VALUE, Long.MAX_VALUE) : null;
-            this.merger = storedForm != null ? new PartitionTriePayloadMerger(isCounterTable) : null;
+            this.storedFormat = storedForm != null
+                                ? new StoredFormat(storedForm, Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE, Integer.MAX_VALUE)
+                                : null;
+            this.merger = storedForm != null ? new PartitionTriePayloadMerger(isCounterTable, purger, listener) : null;
+            this.purger = purger;
         }
 
         /// The serializer of the payloads of the live branch: [CellData], [LivenessInfo], and the markers of complex
@@ -343,14 +495,21 @@ public final class PartitionTriePayloads
         }
 
         /// The number of partitions that were merged from the stored forms that several tries have of them, by the
-        /// number of these tries. The serializers were not given these partitions.
+        /// number of these tries. At the index 1 it is the number of ones that only one trie has and that had to be looked
+        /// at. The serializers were not given these partitions.
         public long[] mergedPartitions()
         {
             return merger.mergedPartitions();
         }
 
-        /// The number of rows that were merged from the stored forms that several tries have of them, by the number
-        /// of these tries.
+        /// The number of these partitions of which nothing was left.
+        public long partitionsLeftOut()
+        {
+            return merger.partitionsLeftOut();
+        }
+
+        /// The number of rows that were merged from the stored forms that several tries have of them, or had to be looked
+        /// at, by the number of these tries as in [#mergedPartitions].
         public long[] mergedRows()
         {
             return merger.mergedRows();
@@ -464,11 +623,19 @@ public final class PartitionTriePayloads
             }
 
             @Override
+            public boolean needsMerger(Object storedFormat)
+            {
+                return ((StoredFormat) storedFormat).mustBeExamined(purger);
+            }
+
+            @Override
             public void contextBelow(long[] contexts, int preferred, int offset)
             {
                 // The timestamp of the partition is not needed, see hasContext.
                 contexts[offset + CONTEXT_TIMESTAMP] = timestampAbove(size - 1, contexts[preferred + CONTEXT_TIMESTAMP]);
                 contexts[offset + CONTEXT_TTL] = ttlAbove(size - 1, (int) contexts[preferred + CONTEXT_TTL]);
+                for (int i = 0; purger != null && i < size; ++i)
+                    states[i] |= GIVEN_TO_MERGER;
             }
 
             @Override
@@ -489,6 +656,7 @@ public final class PartitionTriePayloads
                     throw new IllegalStateException("The marker of a partition with deletions is left out: " + content);
                 assert (state & (TIMESTAMP_FROM_BELOW | TIMESTAMP_SET)) != (TIMESTAMP_FROM_BELOW | TIMESTAMP_SET)
                        && (state & (TTL_FROM_BELOW | TTL_SET)) != (TTL_FROM_BELOW | TTL_SET)
+                       || (state & GIVEN_TO_MERGER) != 0
                     : "Something was written below a payload that is left out: " + content;
             }
 

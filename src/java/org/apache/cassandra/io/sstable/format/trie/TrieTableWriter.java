@@ -48,6 +48,7 @@ import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionTriePayloads;
 import org.apache.cassandra.db.partitions.PartitionTrieSections;
 import org.apache.cassandra.db.partitions.PartitionUpdateTrieView;
+import org.apache.cassandra.db.partitions.StoredPurger;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.CellData;
@@ -532,7 +533,7 @@ public class TrieTableWriter extends SSTableWriter
         {
             PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers();
             OnDiskDeletionAwareTrieWriter.write(flushSet.trie(),
-                                                new ContentCollector(serializers.live(), stop),
+                                                new ContentCollector(serializers.live(), stop, null),
                                                 new DeletionCollector(serializers.deletions()),
                                                 dataWriter,
                                                 NODE_WRITER);
@@ -721,28 +722,15 @@ public class TrieTableWriter extends SSTableWriter
 
         /// The number of partitions that the walk is in, i.e. whose markers it has reached and not left: 1 or 0.
         private int partitionsReached;
-        /// The rows and cells that a byte of a stored branch stands for, which is what the sstables that such
-        /// branches are taken from have on average.
-        private final double storedRowsPerByte;
-        private final double storedCellsPerByte;
-        /// The rows and cells that the branches taken for the partition that is being written are counted as.
-        private double storedRows;
-        private double storedCells;
-        /// The total size of the branches that were taken, and of the ones with whole partitions in them.
-        long storedSize;
-        long storedPartitionsSize;
+        private boolean isInsideRow;
+        /// What was taken in stored form, null if nothing can be.
+        private final StoredCollector stored;
 
-        ContentCollector(OnDiskTrieWriter.DataSerializer<Object> serializer, BooleanSupplier stop)
-        {
-            this(serializer, stop, 0, 0);
-        }
-
-        ContentCollector(OnDiskTrieWriter.DataSerializer<Object> serializer, BooleanSupplier stop, double storedRowsPerByte, double storedCellsPerByte)
+        ContentCollector(OnDiskTrieWriter.DataSerializer<Object> serializer, BooleanSupplier stop, StoredCollector stored)
         {
             this.serializer = serializer;
             this.stop = stop;
-            this.storedRowsPerByte = storedRowsPerByte;
-            this.storedCellsPerByte = storedCellsPerByte;
+            this.stored = stored;
         }
 
         // The serializer follows the walk of the trie, and must be told all that this is.
@@ -758,6 +746,8 @@ public class TrieTableWriter extends SSTableWriter
         {
             if (TrieBackedPartition.isPartitionBoundary(content))
                 ++partitionsReached;
+            else if (content instanceof LivenessInfo)
+                isInsideRow = true;
             serializer.reached(content);
         }
 
@@ -771,11 +761,12 @@ public class TrieTableWriter extends SSTableWriter
                 if (content instanceof PartitionTrieSections.Marker)
                     filterWriter.dropped(((PartitionTrieSections.Marker) content).key());
             }
+            else if (content instanceof LivenessInfo)
+                isInsideRow = false;
             serializer.dropped(content);
         }
 
-        // What is taken in the form that its source stores it in is not serialized here. Its times are within the
-        // ones of its source, and it is counted by its size (see collectStored).
+        // What is taken in the form that its source stores it in is not serialized here, see StoredCollector.
 
         @Override
         public Object storedFormat()
@@ -808,6 +799,12 @@ public class TrieTableWriter extends SSTableWriter
         }
 
         @Override
+        public boolean needsMerger(Object storedFormat)
+        {
+            return serializer.needsMerger(storedFormat);
+        }
+
+        @Override
         public void contextBelow(long[] contexts, int preferred, int offset)
         {
             serializer.contextBelow(contexts, preferred, offset);
@@ -831,16 +828,11 @@ public class TrieTableWriter extends SSTableWriter
 
         private void collectStored(boolean isChild, byte[] path, int pathLength, long length)
         {
-            storedSize += length;
+            stored.taken(length, partitionsReached > 0, isInsideRow);
             if (partitionsReached > 0)
-            {
                 partitionSize += length;
-                storedRows += length * storedRowsPerByte;
-                storedCells += length * storedCellsPerByte;
-            }
             else
             {
-                storedPartitionsSize += length;
                 // Whole partitions, whose keys are not seen. The filter has them from the ones of the sources.
                 if (first == null)
                     firstKeyUnknown = true;
@@ -870,6 +862,7 @@ public class TrieTableWriter extends SSTableWriter
                 metadataCollector.updateColumnSetPerRow(cellsInRow);
                 partitionSize += liveness.dataSize();
                 cellsInRow = 0;
+                isInsideRow = false;
             }
             else if (TrieBackedPartition.isPartitionBoundary(content))
             {
@@ -880,12 +873,8 @@ public class TrieTableWriter extends SSTableWriter
                 if (content instanceof PartitionTrieSections.Marker)
                     partitionSize += collectKey(((PartitionTrieSections.Marker) content).key());
 
-                if (storedRows > 0)
-                {
-                    metadataCollector.addUncollected(Math.round(storedRows), Math.round(storedCells));
-                    storedRows = 0;
-                    storedCells = 0;
-                }
+                if (stored != null)
+                    stored.partitionEnded();
                 metadataCollector.addPartitionSizeInBytes(partitionSize);
                 metadataCollector.addCellPerPartitionCount();
                 partitionSize = 0;
@@ -981,11 +970,11 @@ public class TrieTableWriter extends SSTableWriter
     /// The markers that are left with nothing below them are not written (see [PartitionTrieSections]).
     ///
     /// What the sections present in the form that it is stored in is taken in that form (see
-    /// [OnDiskDeletionAwareTrieWriter]), and does not pass through the collectors: see [#collectStored] for what
-    /// the statistics are given in its place. Whole partitions are only taken if the sstable needs no keys for its
-    /// filter: because it has none, or because all sstables that they are taken from have filters that can be merged
-    /// ([QuotientFilterMerger]). If one of these does not, e.g. as it was written when the table had no filter, the
-    /// walk goes into every partition. So it does if the section can end before any of them.
+    /// [OnDiskDeletionAwareTrieWriter]), without what they say is to be purged of it, and does not pass through the
+    /// collectors: see [StoredCollector] for what the statistics are given in its place. Whole partitions are only taken
+    /// if the sstable needs no keys for its filter: because it has none, or because all sstables that they are taken from
+    /// have filters that can be merged ([QuotientFilterMerger]). If one of these does not, e.g. as it was written when the
+    /// table had no filter, the walk goes into every partition. So it does if the section can end before any of them.
     @Override
     public void append(PartitionTrieSections partitions, PartitionTrieSections.SectionEnd end)
     {
@@ -997,50 +986,34 @@ public class TrieTableWriter extends SSTableWriter
             throw new IllegalArgumentException("The partitions number their columns by " + partitions.columns() +
                                                ", and " + descriptor + " by " + header.columns());
 
-        // The share of the rows and cells of the sstables whose branches can be taken as they are stored that a
-        // branch of them is counted as.
-        Collection<SSTableReader> storedSources = partitions.storedSources();
-        long storedSourcesSize = 0;
-        long storedSourcesRows = 0;
-        long storedSourcesCells = 0;
-        for (SSTableReader source : storedSources)
-        {
-            storedSourcesSize += source.uncompressedLength();
-            storedSourcesRows += source.getSSTableMetadata().totalRows;
-            storedSourcesCells += source.getSSTableMetadata().totalColumnsSet;
-        }
-        double rowsPerByte = storedSourcesSize > 0 ? (double) storedSourcesRows / storedSourcesSize : 0;
-        double cellsPerByte = storedSourcesSize > 0 ? (double) storedSourcesCells / storedSourcesSize : 0;
-
         // No section ends before its first partition. If this has to be shown nevertheless, so have all others.
         DecoratedKey nextKey = partitions.nextKey();
         byte[] nextPath = ByteSourceInverse.readBytes(nextKey.asComparableBytes(TrieBackedPartition.BYTE_COMPARABLE_VERSION));
         boolean needsKeys = end.needsPartitionsUnder(nextPath, nextPath.length)
-                            || !filterWriter.mergeFilters(storedSources, nextKey);
+                            || !filterWriter.mergeFilters(partitions.storedSources(), nextKey);
         PartitionTrieSections.SectionEnd sectionEnd = needsKeys ? end::endsBefore : end;
 
         sectionsBeingWritten = partitions;
-        ContentCollector collector;
         try
         {
+            StoredCollector stored = new StoredCollector(partitions);
             PartitionTriePayloads.Serializers serializers = PartitionTriePayloads.serializers(TrieFormat.storedForm(descriptor.version, header.columns()),
-                                                                                              metadata().isCounter());
-            collector = new ContentCollector(serializers.live(), () -> false, rowsPerByte, cellsPerByte);
+                                                                                              metadata().isCounter(),
+                                                                                              partitions.storedPurger(),
+                                                                                              stored);
             OnDiskDeletionAwareTrieWriter.write(partitions.nextSection(sectionEnd),
-                                                collector,
+                                                new ContentCollector(serializers.live(), () -> false, stored),
                                                 new DeletionCollector(serializers.deletions()),
                                                 dataWriter,
                                                 NODE_WRITER,
                                                 PartitionTrieSections::shouldPreserveLiveWithoutChildren,
                                                 PartitionTrieSections::shouldPreserveDeletionWithoutChildren);
-            partitions.storedMerged(serializers.mergedPartitions(), serializers.mergedRows());
-            boolean hasStored = partitions.sectionHasStored();
+            partitions.storedMerged(serializers.mergedPartitions(), serializers.mergedRows(), serializers.partitionsLeftOut());
             if (firstKeyUnknown || lastKeyUnknown)
                 readUnknownKeys();
             if (last != null)
                 filterWriter.sectionEnded(last);
-            if (hasStored)
-                collectStored(storedSources, storedSourcesSize, collector.storedSize, collector.storedPartitionsSize, rowsPerByte, cellsPerByte);
+            stored.sectionEnded();
         }
         catch (IOException e)
         {
@@ -1068,53 +1041,161 @@ public class TrieTableWriter extends SSTableWriter
         trieWriting.wholeTrieWritten(first != null);
     }
 
-    /// Gives the collector of the statistics what stands for the content that was taken in the form that its source
-    /// stores it in, which the collector was not given: the bounds of the times of the sstables that it can come
-    /// from, whatever of them was taken, the share of their tombstones and expiring data that the size of all that was
-    /// taken, `storedSize`, is of theirs, and for the partitions that were taken whole, whose size was
-    /// `storedPartitionsSize` in all, the share of the rows and cells of these sstables that this size is of
-    /// theirs, and all keys of these sstables for the estimator of the number of keys. The partitions are counted by
-    /// what the filter has, and are the same share as the rows if there is no filter that can tell. (The rows and
-    /// cells that were taken as parts of partitions are counted with their partitions.)
-    ///
-    /// The estimator can thus have more keys than the sstable, by no more than these sstables have, and the other
-    /// counts are only as good as the content of these sstables is uniform.
-    private void collectStored(Collection<SSTableReader> sources, long sourcesSize, long storedSize, long storedPartitionsSize, double rowsPerByte, double cellsPerByte)
+    /// Gives the collector of the statistics what stands for the content that a section of a compaction takes in the form
+    /// that its sources store it in, which does not pass through the other collectors:
+    /// - For what was looked at because something could have to be purged, the times, and the number of rows and cells,
+    ///   that it has.
+    /// - For the rest, the bounds of the times of the sstables that it can come from, whatever of them was taken, and the
+    ///   share of their tombstones and expiring data, and of their rows and cells, that its size is of theirs. These are
+    ///   the sstables of which nothing can be purged. The counts are only as good as the content of these sstables is
+    ///   uniform.
+    /// - For the partitions that were taken whole, all keys of all sstables that can be taken from, for the estimator of
+    ///   the number of keys, which can thus have more keys than the sstable, by no more than these sstables have. The
+    ///   partitions are counted by what the filter has, or if there is none that can tell, by their size.
+    private final class StoredCollector implements PartitionTriePayloads.PurgeListener
     {
-        long sourcesKeys = 0;
-        double share = sourcesSize > 0 ? Math.min(1, (double) storedSize / sourcesSize) : 0;
-        for (SSTableReader source : sources)
+        private final Collection<SSTableReader> sources;
+        /// The ones of which nothing can be purged, and the rows and cells that a byte of these has on average.
+        private final List<SSTableReader> unpurgedSources = new ArrayList<>();
+        private final double rowsPerByte;
+        private final double cellsPerByte;
+        private final long unpurgedSourcesSize;
+
+        /// The size of all that was taken that was not looked at, and of the partitions that were taken whole.
+        private long unpurgedSize;
+        private long partitionsSize;
+        /// The rows and cells of these partitions, and of what was taken for the partition that is being written.
+        private double partitionsRows;
+        private double partitionsCells;
+        private double rows;
+        private double cells;
+        /// The rows and cells that were counted in what is to be taken next, less what is counted for its size.
+        private double countedRows;
+        private double countedCells;
+
+        StoredCollector(PartitionTrieSections partitions)
         {
-            metadataCollector.updateBounds(source.getSSTableMetadata());
-            metadataCollector.addUncollectedDropTimes(source.getSSTableMetadata().estimatedTombstoneDropTime, share);
-            sourcesKeys += source.estimatedKeys();
+            sources = partitions.storedSources();
+            StoredPurger purger = partitions.storedPurger();
+            long size = 0;
+            long rows = 0;
+            long cells = 0;
+            for (SSTableReader source : sources)
+            {
+                StatsMetadata statistics = source.getSSTableMetadata();
+                if (purger != null && purger.mayChange(statistics.minLocalDeletionTime, statistics.maxTTL))
+                    continue;
+                unpurgedSources.add(source);
+                size += source.uncompressedLength();
+                rows += statistics.totalRows;
+                cells += statistics.totalColumnsSet;
+            }
+            unpurgedSourcesSize = size;
+            rowsPerByte = size > 0 ? (double) rows / size : 0;
+            cellsPerByte = size > 0 ? (double) cells / size : 0;
         }
-        if (storedPartitionsSize <= 0 || sourcesSize <= 0)
-            return;
 
-        // Different partitions can have one token, so this can be a few less than there are.
-        long filterTokens = filterWriter.mergedTokens();
-        long partitions = Math.max(1, filterTokens >= 0
-                                      ? filterTokens - partitionsAppended
-                                      : Math.round((double) sourcesKeys * storedPartitionsSize / sourcesSize));
-        metadataCollector.addUncollectedPartitions(partitions,
-                                                   storedPartitionsSize,
-                                                   Math.round(storedPartitionsSize * rowsPerByte),
-                                                   Math.round(storedPartitionsSize * cellsPerByte));
-        partitionsAppended += partitions;
-
-        for (SSTableReader source : sources)
+        /// This is called for what was made of a branch before that is [#taken].
+        @Override
+        public void purged(PartitionTriePayloads.Statistics written, long size, long insideRows)
         {
-            try
+            written.collectTimes(metadataCollector);
+            unpurgedSize -= size;
+            countedRows += written.rows() - (size + insideRows) * rowsPerByte;
+            countedCells += written.cells() - size * cellsPerByte;
+        }
+
+        @Override
+        public int prefixLength()
+        {
+            return FilterWriter.TOKEN_END;
+        }
+
+        @Override
+        public void leftOut(byte[] path, int start)
+        {
+            filterWriter.leftOut(path, start);
+        }
+
+        /// Counts a branch with the given size that was taken, as a part of the partition that is being written, and of
+        /// the row, which is counted when it is written, or with whole partitions in it.
+        void taken(long size, boolean insidePartition, boolean insideRow)
+        {
+            unpurgedSize += size;
+            double takenRows = insideRow ? 0 : size * rowsPerByte + countedRows;
+            double takenCells = size * cellsPerByte + countedCells;
+            countedRows = 0;
+            countedCells = 0;
+            if (insidePartition)
             {
-                CompactionMetadata metadata = source.getCompactionMetadata().orElse(null);
-                if (metadata != null)
-                    metadataCollector.mergeCardinality(metadata.cardinalityEstimator);
+                rows += takenRows;
+                cells += takenCells;
             }
-            catch (IOException e)
+            else
             {
-                logger.warn("Could not read the key estimator of {}, the keys of {} will be underestimated", source, descriptor, e);
+                partitionsSize += size;
+                partitionsRows += takenRows;
+                partitionsCells += takenCells;
             }
+        }
+
+        void partitionEnded()
+        {
+            if (rows == 0 && cells == 0)
+                return;
+            metadataCollector.addUncollected(Math.round(rows), Math.round(cells));
+            rows = 0;
+            cells = 0;
+        }
+
+        void sectionEnded()
+        {
+            if (unpurgedSize > 0)
+            {
+                double share = Math.min(1, (double) unpurgedSize / unpurgedSourcesSize);
+                for (SSTableReader source : unpurgedSources)
+                {
+                    metadataCollector.updateBounds(source.getSSTableMetadata());
+                    metadataCollector.addUncollectedDropTimes(source.getSSTableMetadata().estimatedTombstoneDropTime, share);
+                }
+            }
+            if (partitionsSize > 0)
+                collectPartitions();
+        }
+
+        private void collectPartitions()
+        {
+            // Different partitions can have one token, so this can be a few less than there are.
+            long filterTokens = filterWriter.mergedTokens();
+            long partitions = Math.max(1, filterTokens >= 0 ? filterTokens - partitionsAppended : estimatedPartitions());
+            metadataCollector.addUncollectedPartitions(partitions, partitionsSize, Math.round(partitionsRows), Math.round(partitionsCells));
+            partitionsAppended += partitions;
+
+            for (SSTableReader source : sources)
+            {
+                try
+                {
+                    CompactionMetadata metadata = source.getCompactionMetadata().orElse(null);
+                    if (metadata != null)
+                        metadataCollector.mergeCardinality(metadata.cardinalityEstimator);
+                }
+                catch (IOException e)
+                {
+                    logger.warn("Could not read the key estimator of {}, the keys of {} will be underestimated", source, descriptor, e);
+                }
+            }
+        }
+
+        private long estimatedPartitions()
+        {
+            long keys = 0;
+            long size = 0;
+            for (SSTableReader source : sources)
+            {
+                keys += source.estimatedKeys();
+                size += source.uncompressedLength();
+            }
+            return Math.round((double) keys * partitionsSize / size);
         }
     }
 
@@ -1546,13 +1627,26 @@ public class TrieTableWriter extends SSTableWriter
             // A partition with the token that the walk is under can have been dropped, which must not take the token
             // from what is taken here. What is taken where the walk is not under a token yet is all that there is with
             // its tokens, and can be ahead of partitions with lower ones.
-            if (merged == null || depth < TOKEN_END)
-                return;
+            if (merged != null && depth >= TOKEN_END)
+                merged.add(token(path, 0));
+        }
+
+        /// Tells that nothing was left of partitions that were to be taken from the sources, which the walk has not come to
+        /// yet. The first [#TOKEN_END] bytes of their paths are the ones of the given array after `start`.
+        void leftOut(byte[] path, int start)
+        {
+            if (merged != null)
+                merged.skipAhead(token(path, start));
+        }
+
+        /// What quotient filters keep of the token of a partition whose path starts at the given index.
+        private long token(byte[] path, int start)
+        {
             long token = 0;
             for (int i = 1; i < TOKEN_END; ++i)
-                token = (token << Byte.SIZE) | (path[i] & 0xFF);
+                token = (token << Byte.SIZE) | (path[start + i] & 0xFF);
             // The first bit is flipped in paths to make the bytes compare as the signed values do.
-            merged.add((token << (Long.SIZE - QuotientFilter.PRECISION)) ^ Long.MIN_VALUE);
+            return (token << (Long.SIZE - QuotientFilter.PRECISION)) ^ Long.MIN_VALUE;
         }
 
         /// Tells that a section of a compaction is complete, and what its last partition is.

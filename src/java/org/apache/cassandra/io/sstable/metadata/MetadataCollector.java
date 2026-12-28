@@ -405,6 +405,36 @@ public class MetadataCollector implements PartitionStatisticsCollector
     }
 
     /**
+     * Takes the least and the greatest timestamp and local deletion time of content and deletions that are written without
+     * being given to this collector.
+     */
+    public void updateTimes(long minTimestamp, long maxTimestamp, long minLocalDeletionTime, long maxLocalDeletionTime, boolean havePartitionDeletion)
+    {
+        timestampTracker.update(minTimestamp);
+        timestampTracker.update(maxTimestamp);
+        localDeletionTimeTracker.update(minLocalDeletionTime);
+        localDeletionTimeTracker.update(maxLocalDeletionTime);
+        hasPartitionLevelDeletions |= havePartitionDeletion;
+    }
+
+    /**
+     * As {@link #updateTimes}, for the TTLs of the content, which are 0 for the content that does not expire.
+     */
+    public void updateTTLs(int minTTL, int maxTTL)
+    {
+        ttlTracker.update(minTTL);
+        ttlTracker.update(maxTTL);
+    }
+
+    /**
+     * Counts a tombstone or expiring data that is written without being given to this collector.
+     */
+    public void addDropTime(long localDeletionTime)
+    {
+        estimatedTombstoneDropTime.update(localDeletionTime);
+    }
+
+    /**
      * Adds the keys that the given estimator has counted to the ones counted here, for a writer that copies
      * partitions without giving their keys to this collector. The keys can include ones that are not written.
      * Returns false if the two cannot be combined.

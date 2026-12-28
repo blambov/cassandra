@@ -23,6 +23,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongPredicate;
+import java.util.function.Supplier;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.RateLimiter;
@@ -38,6 +39,7 @@ import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.partitions.PartitionTrieSections;
 import org.apache.cassandra.db.partitions.PartitionUpdateTrieView;
+import org.apache.cassandra.db.partitions.StoredPurger;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
@@ -90,9 +92,8 @@ import org.apache.cassandra.utils.Throwables;
 /// Where the merge has something that only one source has, and nothing has to be done to it, the result is that
 /// source's branch as it is. A source that is a trie sstable has it in the form that the result is written in, and
 /// the writer of the result can then copy the bytes in place of walking the branch (see "Copying stored branches" in
-/// `OnDiskTrie.md` and [PartitionTrieSource#partitionTrie(Range, boolean)]). This is done for the sources whose
-/// tombstones and expiring data, if they have any, are all too young for the purge to change something of them, and that
-/// number their columns as the result does ([#canCopyBranches]). What is copied can be a part of a partition, e.g. a
+/// `OnDiskTrie.md` and [PartitionTrieSource#partitionTrie(Range, boolean)]). This is done for the sources that number
+/// their columns as the result does ([#canTakeStored]). What is copied can be a part of a partition, e.g. a
 /// run of rows that the other sources have nothing among, or any number of whole partitions; the latter only if the
 /// writer has no use for their keys, and if no writer switch can fall among them. A writer of trie sstables needs
 /// their keys for its filter, unless this can be made of the filters of the sources. The deletions in a partition
@@ -105,15 +106,22 @@ import org.apache.cassandra.utils.Throwables;
 /// walked. The deletions of the partitions are merged and applied in the same way, where the timestamps that an sstable
 /// has according to its statistics tell what they delete as a whole and what they do not apply to.
 ///
+/// The least local deletion time that an sstable has tells whether anything of it may have to be purged now. If not, as
+/// all of its tombstones and expiring data are too young, what is said above is all that is done with its branches. If so,
+/// what it has goes through the merge also where no other source has anything, and the purge is a part of that
+/// ([org.apache.cassandra.db.partitions.StoredPurger]). An sstable that may need this is walked if the table has counters
+/// or a row cache, from which the partitions that nothing is left of have to be removed.
+///
 /// A partition that has deletions of more than single cells in any of the sources is only copied or merged as a whole. It
 /// is walked if it takes more than a page, or belongs to a table with counters and is in several sources.
 ///
 /// What is copied or merged like this is not walked, and its statistics in the result are made from the ones of its
-/// sstables (see [org.apache.cassandra.io.sstable.format.SSTableWriter#append(PartitionTrieSections, PartitionTrieSections.SectionEnd)]).
-/// The partitions and rows that are merged are among the ones that the compaction reports as merged from several
-/// sources, but the ones that are copied are not counted, and neither are the versions of a row of which a deletion
-/// leaves nothing. The progress of the compaction, its rate limit and the requests to stop it are dealt with when a
-/// partition is started or ended; when partitions are taken whole, one is walked every now and then for this.
+/// sstables, except for what had to be looked at for the purge
+/// (see [org.apache.cassandra.io.sstable.format.SSTableWriter#append(PartitionTrieSections, PartitionTrieSections.SectionEnd)]).
+/// The partitions and rows that are merged or looked at are among the ones that the compaction reports, but the ones that
+/// are copied are not counted, and neither are the versions of a row of which a deletion leaves nothing. The progress of
+/// the compaction, its rate limit and the requests to stop it are dealt with when a partition is started or ended; when
+/// partitions are taken whole, one is walked every now and then for this.
 ///
 /// ### Columns
 ///
@@ -147,12 +155,13 @@ public class CompactionTrie implements AutoCloseable
     private final AbstractCompactionController controller;
     private final RateLimiter limiter;
     private final long nowInSec;
+    /// See [AbstractCompactionController#purgeableBefore].
+    private final long purgeableBefore;
     private final PartitionListener listener;
 
     /// The sources that are tries.
     private final List<PartitionTrieSource> sources;
-    /// The ones of them whose branches the result can take in the form that they are stored in, see
-    /// [#canCopyBranches].
+    /// The ones of them whose branches the result can take in the form that they are stored in, see [#canTakeStored].
     private final List<SSTableReader> storedSources;
     /// For each of the sources, the estimate of the data that precedes what is compacted of it.
     private final long[] dataBeforeStart;
@@ -190,6 +199,7 @@ public class CompactionTrie implements AutoCloseable
         this.controller = controller;
         this.limiter = limiter;
         this.nowInSec = nowInSec;
+        this.purgeableBefore = controller.purgeableBefore();
         this.listener = listener;
         this.mergedPartitionsHistogram = new long[Math.max(sstables.size(), 1)];
         this.mergedRowsHistogram = new long[Math.max(sstables.size(), 1)];
@@ -220,7 +230,7 @@ public class CompactionTrie implements AutoCloseable
                     totalOfTries += Math.max(end - start, 0);
                     sources.add(source);
 
-                    boolean storedBranches = canCopyBranches(sstable, columns);
+                    boolean storedBranches = canTakeStored(sstable, columns);
                     DeletionAwareTrie<Object, TrieTombstoneMarker> trie = source.partitionTrie(tokenRange, storedBranches);
                     if (trie != null)
                     {
@@ -256,30 +266,33 @@ public class CompactionTrie implements AutoCloseable
         this.sections = new Sections(merged, metadata, columns);
     }
 
-    /// Whether the purge may change something of the given source: drop a tombstone, or turn expired data into one. This
-    /// goes by the earliest of the source's local deletion times, which for data that expires is when it does.
-    private boolean mayPurge(SSTableReader sstable)
+    /// Whether the purge may change something of what has no local deletion time before the given one and no TTL greater
+    /// than the given one: drop a tombstone, or turn expired data into one. (The local deletion time of data that expires
+    /// is when it does.)
+    private boolean mayPurge(long minLocalDeletionTime, int maxTTL)
     {
-        StatsMetadata statistics = sstable.getSSTableMetadata();
-        long earliest = statistics.minLocalDeletionTime;
-        return earliest < controller.purgeableBefore() || earliest <= nowInSec && statistics.maxTTL != Cell.NO_TTL;
+        return minLocalDeletionTime < purgeableBefore || minLocalDeletionTime <= nowInSec && maxTTL != Cell.NO_TTL;
     }
 
     /// Whether what the given source has can go to the result in the form that the source stores it in, i.e. without
     /// being walked, where the format of the two is one that can do this (see
     /// [PartitionTrieSource#partitionTrie(Range, boolean)]). This takes a source
-    /// - that the purge changes nothing of, so that the walk would give all of it to the result as it is (see
-    ///   `Sections`);
-    /// - that numbers its columns as the result does, as the numbers are in the keys of the cells.
+    /// - that numbers its columns as the result does, as the numbers are in the keys of the cells;
+    /// - that the purge changes nothing of, or for which the consumer can do what the walk would (see `Sections`): the
+    ///   versions of a counter cannot be merged in this form if some are deleted, and the partitions that nothing is left
+    ///   of have to be removed from the row cache, if there is one, which takes their keys.
     ///
-    /// What only one source has is copied, and what several sources for which this holds have is merged in the form that
-    /// they store it in. What a source for which it does not hold also has something of, or a deletion of one applies to,
-    /// is walked.
-    private boolean canCopyBranches(SSTableReader sstable, RegularAndStaticColumns columns)
+    /// What only one source has is copied if the purge does not change anything of the source. What several sources for
+    /// which this holds have is merged in the form that they store it in, and what is to be purged is left out by this.
+    /// What a source for which it does not hold also has something of, or a deletion of one applies to, is walked.
+    private boolean canTakeStored(SSTableReader sstable, RegularAndStaticColumns columns)
     {
-        return CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.getBoolean()
-               && !mayPurge(sstable)
-               && sstable.header.columns().equals(columns);
+        if (!CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.getBoolean() || !sstable.header.columns().equals(columns))
+            return false;
+        StatsMetadata statistics = sstable.getSSTableMetadata();
+        TableMetadata metadata = metadata();
+        return !mayPurge(statistics.minLocalDeletionTime, statistics.maxTTL)
+               || !metadata.isCounter() && !metadata.params.caching.cacheRows();
     }
 
     /// The partitions of a source that is not a trie, for the view that presents them as one
@@ -622,13 +635,23 @@ public class CompactionTrie implements AutoCloseable
         /// of a partition.
         private long storedPartitionsTaken;
         private long storedInPartitionsTaken;
-        /// The number of partitions and rows that were merged in the form that they are stored in.
-        private long storedPartitionsMerged;
+        /// The number of partitions and rows that were merged or looked at in the form that they are stored in, and of the
+        /// partitions among them of which something was left.
         private long storedRowsMerged;
+        private long storedPartitionsWritten;
+        private final StoredPurge storedPurge = new StoredPurge();
 
         Sections(BasicDeletionAwareTrie<Object, TrieTombstoneMarker> merged, TableMetadata metadata, RegularAndStaticColumns columns)
         {
             super(merged, metadata.partitioner, columns, TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+        }
+
+        /// Whether tombstones are purged from the partition before their time. This can be asked for while the compaction is
+        /// running, and is then ignored: the sources that are not examined because of `purgeableBefore` would keep theirs,
+        /// inside of others that the walk purges.
+        private boolean ignoresGcGrace(DecoratedKey key)
+        {
+            return purgeableBefore > gcBefore && controller.realm.shouldIgnoreGcGraceForKey(key);
         }
 
         private LongPredicate purgeEvaluator()
@@ -645,7 +668,7 @@ public class CompactionTrie implements AutoCloseable
             walkNextPartition = false;
             currentKey = key;
             purgeEvaluator = null;
-            ignoreGcGraceSeconds = controller.realm.shouldIgnoreGcGraceForKey(key);
+            ignoreGcGraceSeconds = ignoresGcGrace(key);
             tombstonePurger.startPartition();
 
             long now = Clock.Global.nanoTime();
@@ -694,26 +717,110 @@ public class CompactionTrie implements AutoCloseable
         }
 
         @Override
-        public void storedMerged(long[] partitionsByVersions, long[] rowsByVersions)
+        public void storedMerged(long[] partitionsByVersions, long[] rowsByVersions, long partitionsLeftOut)
         {
             long mergedPartitions = addMerged(partitionsByVersions, mergedPartitionsHistogram);
             partitions += mergedPartitions;
-            storedPartitionsMerged += mergedPartitions;
+            storedPartitionsWritten += mergedPartitions - partitionsLeftOut;
             long mergedRows = addMerged(rowsByVersions, mergedRowsHistogram);
             rows += mergedRows;
             storedRowsMerged += mergedRows;
         }
 
-        /// Adds the numbers by versions to the given histogram, and returns their sum.
+        /// Adds the numbers by versions to the given histogram, and returns their sum. What there is only one version of
+        /// is not merged, and is in the histogram as what the others leave of the total (see [#completed]).
         private long addMerged(long[] byVersions, long[] histogram)
         {
-            long total = 0;
+            long total = byVersions[1];
             for (int versions = 2; versions < byVersions.length && versions <= histogram.length; ++versions)
             {
                 histogram[versions - 1] += byVersions[versions];
                 total += byVersions[versions];
             }
             return total;
+        }
+
+        @Override
+        public StoredPurger storedPurger()
+        {
+            return storedPurge;
+        }
+
+        /// The purge of what the consumer takes in the form that it is stored in, by the rules of [#purger].
+        private final class StoredPurge implements StoredPurger
+        {
+            /// Tells what can be purged from any partition, null if this was not looked up for the branch.
+            private LongPredicate evaluatorForAll;
+            /// Gives the path of the partition, null for the one that the walk is in.
+            private Supplier<byte[]> path;
+            /// What was looked up for the partition, null and invalid if nothing was.
+            private DecoratedKey key;
+            private boolean ignoresGcGrace;
+            private LongPredicate evaluator;
+
+            @Override
+            public long nowInSec()
+            {
+                return nowInSec;
+            }
+
+            @Override
+            public boolean mayChange(long minLocalDeletionTime, int maxTTL)
+            {
+                return mayPurge(minLocalDeletionTime, maxTTL);
+            }
+
+            @Override
+            public void startBranch()
+            {
+                path = null;
+                evaluatorForAll = null;
+            }
+
+            @Override
+            public void startPartition(Supplier<byte[]> path)
+            {
+                this.path = path;
+                key = null;
+                evaluator = null;
+            }
+
+            @Override
+            public boolean shouldPurge(long timestamp, long localDeletionTime)
+            {
+                if (path == null)
+                    return purger.shouldPurge(timestamp, localDeletionTime);
+                if (localDeletionTime >= purgeableBefore)
+                    return false;
+                if (localDeletionTime >= gcBefore)
+                {
+                    lookUpKey();
+                    if (!ignoresGcGrace)
+                        return false;
+                }
+
+                // Often there is no older data in any partition, which can be told without making the key of this one. As the
+                // memtables can get some at any time, what is found is kept, for both ends of a deletion to be treated alike.
+                if (evaluatorForAll == null)
+                    evaluatorForAll = controller.getPurgeEvaluatorForAllPartitions();
+                if (evaluatorForAll.test(timestamp))
+                    return true;
+                if (evaluator == null)
+                {
+                    lookUpKey();
+                    evaluator = controller.getPurgeEvaluatorInAnyOrder(key);
+                }
+                return evaluator.test(timestamp);
+            }
+
+            private void lookUpKey()
+            {
+                if (key != null)
+                    return;
+                byte[] bytes = path.get();
+                key = key(bytes, bytes.length);
+                ignoresGcGrace = ignoresGcGrace(key);
+            }
         }
 
         @Override
@@ -746,15 +853,15 @@ public class CompactionTrie implements AutoCloseable
         }
     }
 
-    /// The number of partitions of the result that were not walked, but merged in the form that they are stored in. The
-    /// listener is not told of these.
-    long storedPartitionsMerged()
+    /// The number of partitions of the result that were not walked, but merged or looked at in the form that they are
+    /// stored in. The listener is not told of these.
+    long storedPartitionsWritten()
     {
-        return sections.storedPartitionsMerged;
+        return sections.storedPartitionsWritten;
     }
 
     /// Called when the walk is complete.
-    void complete()
+    public void complete()
     {
         bytesRead = totalBytes;
         STORED_TAKEN_WITH_PARTITIONS.addAndGet(sections.storedPartitionsTaken);
@@ -763,13 +870,12 @@ public class CompactionTrie implements AutoCloseable
     }
 
     /// The number of times that the compactions of this node have copied something in the form that a source stores
-    /// it in, in place of walking it: with whole partitions in it, and as a part of a partition (see
-    /// [#canCopyBranches]).
+    /// it in, in place of walking it: with whole partitions in it, and as a part of a partition (see [#canTakeStored]).
     @VisibleForTesting
     public static final AtomicLong STORED_TAKEN_WITH_PARTITIONS = new AtomicLong();
     @VisibleForTesting
     public static final AtomicLong STORED_TAKEN_IN_PARTITIONS = new AtomicLong();
-    /// The number of rows that they have merged in that form.
+    /// The number of rows that they have merged, or looked at for the purge, in that form.
     @VisibleForTesting
     public static final AtomicLong STORED_ROWS_MERGED = new AtomicLong();
 }

@@ -225,12 +225,12 @@ implements Cursor<T>
         }
 
         @Override
-        public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3)
+        public void storedChildrenTaken(long kept0, long kept1, long kept2, long kept3, boolean anyWritten)
         {
             // The set has nothing below the position, so what the source leaves out there is of no concern to it.
             if (state != State.SET_AHEAD)
                 throw new UnsupportedOperationException();
-            source.storedChildrenTaken(kept0, kept1, kept2, kept3);
+            source.storedChildrenTaken(kept0, kept1, kept2, kept3, anyWritten);
         }
     }
 

@@ -78,6 +78,9 @@ public class QuotientFilterBuilder implements IFilter
     /** The truncated token of the last key that was added or skipped. */
     private boolean hasKeys;
     private long lastKeyToken;
+    /** The truncated tokens that are to be skipped when the given keys get there, in descending order. */
+    private long[] toSkip = new long[4];
+    private int toSkipCount;
 
     /** Set if the filter could not be created. It then has all keys. */
     private boolean failed;
@@ -158,8 +161,41 @@ public class QuotientFilterBuilder implements IFilter
         merge(QuotientFilter.truncate(QuotientFilter.token(key)), true);
     }
 
-    /** Adds what the merged filters have below the truncated token of the next given key, and moves past that token if told. */
+    /**
+     * As {@link #skip}, for a token that can be greater than the ones of some of the keys that are still to be given, of
+     * which the first {@link QuotientFilter#PRECISION} bits are enough. Must not be less than the token of any key given so
+     * far, of which there must be one. If no key with this token or a greater one is given after this, it has no effect.
+     */
+    public void skipAhead(long token)
+    {
+        long truncated = QuotientFilter.truncate(token);
+        if (!hasKeys || truncated < lastKeyToken)
+            throw new IllegalArgumentException("Token " + truncated + " to be skipped by a quotient filter after " + (hasKeys ? lastKeyToken : "none"));
+        // The tokens of one call after the other mostly come in descending order, and before all others.
+        int index = toSkipCount;
+        while (index > 0 && toSkip[index - 1] < truncated)
+            --index;
+        if (index > 0 && toSkip[index - 1] == truncated)
+            return;
+        if (toSkipCount == toSkip.length)
+            toSkip = Arrays.copyOf(toSkip, toSkipCount * 2);
+        System.arraycopy(toSkip, index, toSkip, index + 1, toSkipCount - index);
+        toSkip[index] = truncated;
+        ++toSkipCount;
+    }
+
+    /**
+     * Adds what the merged filters have below the truncated token of the next given key, without what is to be skipped, and
+     * moves past that token if told.
+     */
     private void merge(long truncated, boolean skip)
+    {
+        while (toSkipCount > 0 && toSkip[toSkipCount - 1] <= truncated)
+            mergeBelow(toSkip[--toSkipCount], true);
+        mergeBelow(truncated, skip);
+    }
+
+    private void mergeBelow(long truncated, boolean skip)
     {
         if (completed)
             throw new IllegalStateException("The filter is already completed");

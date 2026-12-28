@@ -67,6 +67,8 @@ public class CompactionController extends AbstractCompactionController
     private final RateLimiter limiter;
     private final long minTimestamp;
     private final Map<SSTableReader, FileDataInput> openDataFiles = new HashMap<>();
+    /** The least timestamp that any of the overlapping sstables has, null if it is not known. */
+    private Long minOverlappingTimestamp;
 
     protected CompactionController(CompactionRealm realm, long maxValue)
     {
@@ -108,7 +110,7 @@ public class CompactionController extends AbstractCompactionController
     public void maybeRefreshOverlaps()
     {
         if (overlapTracker != null && overlapTracker.maybeRefresh())
-            closeDataFiles();
+            overlapsRefreshed();
     }
 
     public void refreshOverlaps()
@@ -116,8 +118,14 @@ public class CompactionController extends AbstractCompactionController
         if (overlapTracker != null)
         {
             overlapTracker.refreshOverlaps();
-            closeDataFiles();
+            overlapsRefreshed();
         }
+    }
+
+    private void overlapsRefreshed()
+    {
+        minOverlappingTimestamp = null;
+        closeDataFiles();
     }
 
     void closeDataFiles()
@@ -202,8 +210,9 @@ public class CompactionController extends AbstractCompactionController
         long minTimestamp = Long.MAX_VALUE;
         for (Memtable memtable : memtables)
         {
-            if (memtable.getMinTimestamp() != Memtable.NO_MIN_TIMESTAMP)
-                minTimestamp = Math.min(minTimestamp, memtable.getMinTimestamp());
+            long memtableMinTimestamp = memtable.getMinTimestamp();
+            if (memtableMinTimestamp != Memtable.NO_MIN_TIMESTAMP)
+                minTimestamp = Math.min(minTimestamp, memtableMinTimestamp);
         }
         return minTimestamp;
     }
@@ -245,7 +254,38 @@ public class CompactionController extends AbstractCompactionController
         if (overlapTracker == null || !compactingRepaired())
             return time -> false;
 
-        Collection<? extends CompactionSSTable> filteredSSTables = overlapTracker.overlaps(key);
+        return getPurgeEvaluator(key, overlapTracker.overlaps(key));
+    }
+
+    @Override
+    public LongPredicate getPurgeEvaluatorInAnyOrder(DecoratedKey key)
+    {
+        if (overlapTracker == null || !compactingRepaired())
+            return time -> false;
+
+        return getPurgeEvaluator(key, overlapTracker.overlapsInAnyOrder(key));
+    }
+
+    @Override
+    public LongPredicate getPurgeEvaluatorForAllPartitions()
+    {
+        if (overlapTracker == null || !compactingRepaired())
+            return time -> false;
+
+        if (minOverlappingTimestamp == null)
+        {
+            long min = Long.MAX_VALUE;
+            for (CompactionSSTable sstable : overlapTracker.overlaps())
+                min = Math.min(min, sstable.getMinTimestamp());
+            minOverlappingTimestamp = min;
+        }
+        // Memtables can always get older data.
+        long minTimestamp = Math.min(minOverlappingTimestamp, minTimestamp(realm.getAllMemtables()));
+        return time -> time < minTimestamp;
+    }
+
+    private LongPredicate getPurgeEvaluator(DecoratedKey key, Collection<? extends CompactionSSTable> filteredSSTables)
+    {
         Iterable<Memtable> memtables = realm.getAllMemtables();
         long minTimestampSeen = Long.MAX_VALUE;
         boolean hasTimestamp = false;

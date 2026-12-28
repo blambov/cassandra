@@ -34,6 +34,10 @@ import java.util.Arrays;
 /// deletion. With the least and the greatest timestamp of everything that a source has ([#setTimestamps]), much of what
 /// is inside a range that another source has deleted need not be looked at: it is copied if all of it is newer, and
 /// skipped if all of it is older.
+///
+/// Something of a source may also have to be changed or left out for what it is, whatever the others have, e.g. because
+/// it has expired. If this can be so, nothing of the source is copied ([#setExamined]), and the subclass deals with all
+/// that it has like with the content that deletions can apply to. This can leave nothing of a merge.
 public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
 {
     /// The timestamp that stands for no deletion, see [#deletedUpTo].
@@ -57,6 +61,9 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     /// Whether a deletion branch is being merged, and the index in [#contexts] of the context that the result is read with.
     private boolean mergesDeletionBranch;
     private int deletionContext;
+    /// The sources that have to be examined, and whether what is being merged has something of one of them.
+    private boolean[] examined = new boolean[0];
+    private boolean examines;
     /// For [#passDeletions].
     private final Branch passed = new Branch();
     private final Level passedChildren = new Level(0);
@@ -67,6 +74,9 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     private Output otherOutput = new Output(otherOut);
     private int otherOutEnd;
     private int otherOutLimit;
+
+    /// The depth of the level of the position whose content is given to [#mergeContents].
+    private int positionDepth;
 
     private long[] minTimestamps = new long[0];
     private long[] maxTimestamps = new long[0];
@@ -108,8 +118,10 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     /// Whether the deletions that were written with one of the given contexts mean the same with the other.
     protected abstract boolean isSameDeletionContext(long[] contexts, int start1, int start2);
 
-    /// Applies the deletions to content that [#mergeContents] has put at the start of the given array: changes it to what
-    /// is left of it, which must give the same context to what is below it. Returns the length of that, or [#NO_CONTENT].
+    /// Applies the deletions to content that [#mergeContents] has put at the given place in the array, and does what else
+    /// has to be done to it where a source is examined ([#isExamining]): changes it to what is left of it, which must give
+    /// the same context to what is below it. Returns the length of that, [#NO_CONTENT] if it is nothing, or
+    /// [#CANNOT_MERGE].
     ///
     /// @param context the index in `contexts` of the context that the content is read with
     protected abstract int applyDeletions(byte[] content, int start, int length, long[] contexts, int context);
@@ -125,7 +137,75 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     protected final void setTimestamps(int source, long minTimestamp, long maxTimestamp)
     {
         minTimestamps[source] = minTimestamp;
-        maxTimestamps[source] = maxTimestamp;
+        // Without a deletion nothing is deleted, whatever its timestamp is.
+        maxTimestamps[source] = Math.max(maxTimestamp, NOT_DELETED + 1);
+    }
+
+    /// Sets whether [#applyDeletions] and [#mergeMarkers] have to be given everything of the given source, because they may
+    /// change or leave out something of it even where no other source has anything.
+    protected final void setExamined(int source, boolean isExamined)
+    {
+        examined[source] = isExamined;
+    }
+
+    /// Whether what is being merged has something of a source that has to be examined. If not, content and markers are only
+    /// to be merged and deleted. The methods below are only called if it has.
+    protected final boolean isExamining()
+    {
+        return examines;
+    }
+
+    /// Called at the start of a merge that has something of a source that has to be examined, before [#startDeletions].
+    protected void startExamining()
+    {
+    }
+
+    /// Called for the content of a position, when what is below it has been dealt with, and what [#applyDeletions] has left
+    /// of it is written, or is left out because nothing is below it ([#isKeptWithoutChildren]).
+    protected void contentDone(byte[] content, int start, boolean isWritten)
+    {
+    }
+
+    /// Called for every marker that is written.
+    protected void markerWritten(byte[] marker, long[] contexts, int context)
+    {
+    }
+
+    /// Called where nothing is left of all that the units have at and below the path with the given length that leads to the
+    /// position with the given number (see [#positionNumber]). All paths that begin with the first `lengthAbove` + 1 bytes
+    /// of it begin with all of it in all units.
+    protected void nothingLeft(int position, int lengthAbove, int pathLength)
+    {
+    }
+
+    /// A number for the position whose content is being merged, to ask for its path with while the merge is at or below it.
+    protected final int positionNumber()
+    {
+        return positionDepth;
+    }
+
+    /// The length of the path of the position with the given number.
+    protected final int pathLength(int position)
+    {
+        return deletionLevels[position].pathLength;
+    }
+
+    /// Puts the first `length` bytes of the path of the position with the given number in `target`, starting at the given
+    /// index.
+    protected final void copyPath(int position, byte[] target, int targetStart, int length)
+    {
+        int count = Math.min(length, unitPathLength);
+        System.arraycopy(unitPath, 0, target, targetStart, count);
+        for (int depth = 0; depth <= position && count < length; ++depth)
+        {
+            DeletionLevel level = deletionLevels[depth];
+            if (level.transition >= 0)
+                target[targetStart + count++] = (byte) level.transition;
+            // The first transition of a chain is the last of its bytes.
+            for (int i = 1; i <= level.chainLength && count < length; ++i)
+                target[targetStart + count++] = level.chainBytes[level.chainEnd - i];
+        }
+        assert count == length;
     }
 
     // The merge
@@ -139,6 +219,15 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
 
         /// The merged marker of the ascent path. The one of the descent path is in [#content].
         final byte[] ascentMarker = new byte[MAX_MARKER_LENGTH + SLACK];
+
+        /// How the path of the position goes on from the one of the level above, if something is examined: with the
+        /// transition to a child, unless this is negative, and the `chainLength` ones before `chainEnd` in `chainBytes`,
+        /// starting with the last.
+        int transition;
+        byte[] chainBytes;
+        int chainEnd;
+        int chainLength;
+        int pathLength;
 
         DeletionLevel(int sources)
         {
@@ -155,6 +244,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         ascentMarkers = newContents(sources);
         minTimestamps = new long[sources];
         maxTimestamps = new long[sources];
+        examined = new boolean[sources];
         Arrays.fill(deletionLevels, null);
     }
 
@@ -184,31 +274,51 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     }
 
     @Override
+    boolean mergeUnits(int resultContext) throws IOException
+    {
+        mergesDeletionBranch = false;
+        examines = false;
+        for (int i = 0; i < levels[0].count; ++i)
+            examines |= examined[levels[0].branches[i].source];
+        if (!examines)
+            return super.mergeUnits(resultContext);
+
+        startExamining();
+        startDeletions(sourceCount);
+        DeletionLevel deletions = deletionLevel(0);
+        deletions.count = 0;
+        deletions.transition = -1;
+        return mergeAll(0, resultContext) != FAILED;
+    }
+
+    @Override
     boolean mergeWithAlternateBranches(int depth, int resultContext, int from, int contentCount, int left, int longest) throws IOException
     {
-        if (!mergesDeletions())
-            return false;
-        if (mergesDeletionBranch)
-            throw OnDiskCursor.corrupt("deletion branch inside another");
-        mergesDeletionBranch = true;
-        try
-        {
-            deletionLevel(depth).count = 0;
-            // The deletion branch is a part of the node that is written, and all that it has if nothing is left live.
-            return mergePosition(depth, resultContext, true, from, contentCount, left, longest) == LIVE;
-        }
-        finally
-        {
-            mergesDeletionBranch = false;
-        }
+        deletionLevel(depth).count = 0;
+        // The deletion branch is a part of the node that is written, and all that it has if nothing is left live.
+        return mergePosition(depth, resultContext, from, contentCount, left, longest) == LIVE;
+    }
+
+    /// Merges the branches of the level with the given depth, or what the ones of `above`, the level above it, have below
+    /// their nodes if it is given, as [StoredBranchMerger] does: no deletion applies to them, and none has to be examined.
+    private int mergeUnaffected(Level above, int depth, int resultContext) throws IOException
+    {
+        boolean wasExamining = examines;
+        int copiedBefore = copied;
+        int start = outEnd;
+        examines = false;
+        boolean merged = above != null ? mergeBelow(above, depth, resultContext) : merge(depth, resultContext);
+        examines = wasExamining;
+        copied = copiedBefore + outEnd - start;
+        return merged ? LIVE : FAILED;
     }
 
     /// Merges the branches of the given level, of which there are ones of deletion branches or ones that have content
-    /// that can be deleted, and writes what is left of them at the end of the two outputs.
+    /// that can be deleted or has to be examined, and writes what is left of them at the end of the two outputs.
     private int mergeAll(int depth, int resultContext) throws IOException
     {
         Level level = levels[depth];
-        Level deletions = deletionLevels[depth];
+        DeletionLevel deletions = deletionLevels[depth];
 
         Branch first = level.count > 0 ? level.branches[0] : deletions.branches[0];
         byte[] chainBytes = first.bytes;
@@ -219,8 +329,20 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
             level.passTransitions(0, chainLength);
             deletions.passTransitions(0, chainLength);
         }
+        int lengthAbove = 0;
+        if (examines)
+        {
+            deletions.chainBytes = chainBytes;
+            deletions.chainEnd = chainEnd;
+            deletions.chainLength = chainLength;
+            // The path of the units ends with the transition to them.
+            lengthAbove = depth > 0 ? deletionLevels[depth - 1].pathLength : unitPathLength - 1;
+            deletions.pathLength = lengthAbove + (depth == 0 || deletions.transition >= 0 ? 1 : 0) + chainLength;
+        }
 
-        int result = mergePosition(depth, resultContext, false, 0, 0, 0, 0);
+        int result = mergePosition(depth, resultContext, 0, 0, 0, 0);
+        if (result == NOTHING && examines)
+            nothingLeft(depth, lengthAbove, deletions.pathLength);
         if (result <= NOTHING || chainLength == 0)
             return result;
         if ((result & LIVE) != 0 && !writeTransitions(chainBytes, chainEnd, chainLength))
@@ -253,16 +375,18 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     }
 
     /// Merges what the branches of the given level have at the position that they are at, which is not inside a chain that
-    /// all of them have, and below it. `startsDeletions` tells whether this is the position that has the deletion branches.
+    /// all of them have, and below it.
     ///
     /// The contents of the first `from` of the live branches have been taken already: `contentCount` of them had some, the
     /// longest of which has the length `longest`, and `left` have something below the position.
-    private int mergePosition(int depth, int resultContext, boolean startsDeletions, int from, int contentCount, int left, int longest) throws IOException
+    private int mergePosition(int depth, int resultContext, int from, int contentCount, int left, int longest) throws IOException
     {
         Level level = levels[depth];
         DeletionLevel deletions = deletionLevels[depth];
         Branch[] branches = level.branches;
         int count = level.count;
+        // Whether this is the position that has the deletion branches.
+        boolean startsDeletions = false;
         for (int i = from; i < count; ++i)
         {
             Branch branch = branches[i];
@@ -272,11 +396,13 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                 content.branch = i;
                 if (hasAlternateBranch(branch.node))
                 {
-                    if (!startsDeletions)
+                    if (mergesDeletionBranch && !startsDeletions)
                         throw OnDiskCursor.corrupt("deletion branch inside another");
                     // Without content above it, it is read with another context.
-                    if ((branch.node & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) == 0)
+                    if (!mergesDeletions() || (branch.node & OnDiskWriteNodeType.PREFIX_HAS_DESCENT_CONTENT) == 0)
                         return FAILED;
+                    startsDeletions = true;
+                    mergesDeletionBranch = true;
                     takeContentAndDeletions(branch, content, deletions, contentCount);
                 }
                 else
@@ -305,6 +431,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                 contextsEnd += (contentCount + 1) * contextSize;
                 ensureContexts();
             }
+            positionDepth = depth;
             contentLength = mergeContents(contents, contentCount, contentCount == count, contexts, resultContext, contextsBelow,
                                           inPlace ? out : level.content, inPlace ? outEnd : 0);
             if (contentLength == CANNOT_MERGE)
@@ -368,8 +495,14 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         boolean hasDeletions = (below & DELETIONS) != 0;
 
         // What applies now is what applies after the position on the descent path, i.e. to its content.
+        byte[] content = inPlace ? out : level.content;
+        int contentStart = inPlace ? outEnd : 0;
         if (contentLength != NO_CONTENT)
-            contentLength = applyDeletions(inPlace ? out : level.content, inPlace ? outEnd : 0, contentLength, contexts, contextAbove);
+        {
+            contentLength = applyDeletions(content, contentStart, contentLength, contexts, contextAbove);
+            if (contentLength == CANNOT_MERGE)
+                return FAILED;
+        }
         contextsEnd = contextsBefore;
 
         if (deletions.count > 0)
@@ -396,30 +529,45 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                 if (!written)
                     return FAILED;
                 hasDeletions = true;
+                if (examines && descentLength != NO_CONTENT)
+                    markerWritten(deletions.content, contexts, deletionContext);
+                if (examines && ascentLength != NO_CONTENT)
+                    markerWritten(deletions.ascentMarker, contexts, deletionContext);
             }
         }
 
         if (startsDeletions)
         {
             deletions.count = 0;
+            mergesDeletionBranch = false;
             // Every deletion ends where its branch does. If this is not so the walk will say what it makes of it.
             if (deletedUpTo() != NOT_DELETED || contentLength == NO_CONTENT)
                 return FAILED;
             if (hasDeletions)
-                return writeWithDeletions(level.content, contentLength, start, hasLive) ? LIVE : FAILED;
+            {
+                if (examines)
+                    contentDone(content, contentStart, true);
+                return writeWithDeletions(content, contentLength, start, hasLive) ? LIVE : FAILED;
+            }
         }
 
-        if (contentLength != NO_CONTENT && (hasLive || isKeptWithoutChildren(inPlace ? out : level.content, inPlace ? outEnd : 0)))
+        if (contentLength != NO_CONTENT)
         {
-            if (!inPlace)
+            boolean isWritten = hasLive || isKeptWithoutChildren(content, contentStart);
+            if (examines)
+                contentDone(content, contentStart, isWritten);
+            if (isWritten)
             {
-                if (!hasRoom(contentLength))
+                if (!inPlace)
+                {
+                    if (!hasRoom(contentLength))
+                        return FAILED;
+                    copyFew(content, 0, out, outEnd, contentLength);
+                }
+                if (!completeContent(contentLength, hasLive))
                     return FAILED;
-                copyFew(level.content, 0, out, outEnd, contentLength);
+                hasLive = true;
             }
-            if (!completeContent(contentLength, hasLive))
-                return FAILED;
-            hasLive = true;
         }
         return (hasLive ? LIVE : NOTHING) | (hasDeletions ? DELETIONS : NOTHING);
     }
@@ -601,6 +749,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     private int mergeLiveBelow(Level level, int depth, int resultContext) throws IOException
     {
         int left = 0;
+        // Whether something may have to be done to what is left, other than merging it.
         boolean affected = false;
         long deletedUpTo = deletedUpTo();
         Branch only = null;
@@ -614,7 +763,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                 branch.node = NONE;
                 continue;
             }
-            affected |= minTimestamps[branch.source] <= deletedUpTo;
+            affected |= minTimestamps[branch.source] <= deletedUpTo || examined[branch.source];
             only = branch;
             ++left;
         }
@@ -625,7 +774,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         if (depth == MAX_DEPTH)
             return FAILED;
         if (!affected)
-            return mergeBelow(level, depth, resultContext) ? LIVE : FAILED;
+            return mergeUnaffected(level, depth, resultContext);
         deletionLevel(depth).count = 0;
         return mergeBelow(level, deletionLevel(depth - 1), depth, resultContext);
     }
@@ -636,7 +785,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
     {
         // What only one of the sources has is copied if nothing has to be done to it.
         int source = onlySource(level, deletions);
-        if (source >= 0 && deletedUpToByOthers(source) == NOT_DELETED)
+        if (source >= 0 && !examined[source] && deletedUpToByOthers(source) == NOT_DELETED)
         {
             Branch live = withNode(level.of(source));
             Branch deletion = withNode(deletions.of(source));
@@ -661,13 +810,14 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
             return FAILED;
         // If these are chains that begin with the same transition, they are what is to be merged below.
         Level below = level(depth);
-        Level deletionsBelow = deletionLevel(depth);
+        DeletionLevel deletionsBelow = deletionLevel(depth);
         int transition = below.addChains(level, -1);
         if (transition != Level.NO_COMMON_TRANSITION)
             transition = deletionsBelow.addChains(deletions, transition);
-        if (transition != Level.NO_COMMON_TRANSITION)
-            return mergeSelected(depth, resultContext);
-        return mergeChildren(level, deletions, depth, resultContext);
+        if (transition == Level.NO_COMMON_TRANSITION)
+            return mergeChildren(level, deletions, depth, resultContext);
+        deletionsBelow.transition = -1;
+        return mergeSelected(depth, resultContext);
     }
 
     private static Branch withNode(Branch branch)
@@ -701,7 +851,12 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
             // The same deletion applies to all of it.
             long deletedUpTo = deletedUpTo();
             boolean affected = false;
-            if (deletedUpTo != NOT_DELETED)
+            if (deletedUpTo == NOT_DELETED)
+            {
+                for (int i = 0; examines && i < level.count; ++i)
+                    affected |= examined[level.branches[i].source];
+            }
+            else
             {
                 int kept = 0;
                 for (int i = 0; i < level.count; ++i)
@@ -709,7 +864,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                     Branch branch = level.branches[i];
                     if (maxTimestamps[branch.source] <= deletedUpTo)
                         continue;
-                    affected |= minTimestamps[branch.source] <= deletedUpTo;
+                    affected |= minTimestamps[branch.source] <= deletedUpTo || examined[branch.source];
                     level.branches[i] = level.branches[kept];
                     level.branches[kept++] = branch;
                 }
@@ -718,7 +873,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                     return NOTHING;
             }
             if (!affected)
-                return merge(depth, resultContext) ? LIVE : FAILED;
+                return mergeUnaffected(null, depth, resultContext);
         }
         return mergeAll(depth, resultContext);
     }
@@ -729,7 +884,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         level.listAllChildren();
         deletions.listAllChildren();
         Level below = level(depth);
-        Level deletionsBelow = deletionLevel(depth);
+        DeletionLevel deletionsBelow = deletionLevel(depth);
         while (true)
         {
             int transition = Math.max(level.lastTransitionLeft(-1), deletions.lastTransitionLeft(-1));
@@ -737,7 +892,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                 break;
 
             int source = onlySourceWith(level, deletions, transition);
-            if (source >= 0)
+            if (source >= 0 && (!examined[source] || deletedUpTo() != NOT_DELETED))
             {
                 int passed = passChildren(level, deletions, source, resultContext);
                 if (passed == FAILED)
@@ -748,6 +903,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
 
             below.count = 0;
             deletionsBelow.count = 0;
+            deletionsBelow.transition = transition;
             level.moveChildren(transition, below);
             deletions.moveChildren(transition, deletionsBelow);
             int merged = mergeSelected(depth, resultContext);
@@ -809,6 +965,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
         long deletedByOthers = deletedUpToByOthers(source);
 
         boolean copiesDeletions = deletionNext > before
+                                  && !examined[source]
                                   && deletedByOthers == NOT_DELETED
                                   && isSameDeletionContext(contexts, deletion.context, deletionContext);
         // Without its deletions, the live children that are after them can be.
@@ -822,7 +979,7 @@ public abstract class StoredDeletionAwareBranchMerger extends StoredBranchMerger
                 level.passChildrenAfter(live, before);
                 return LIVE;
             }
-            if (deletedByOthers >= minTimestamps[source] || !isSameContext(contexts, live.context, resultContext))
+            if (examined[source] || deletedByOthers >= minTimestamps[source] || !isSameContext(contexts, live.context, resultContext))
                 return NOTHING;
             if (!copyChildrenAfter(level, live, before))
                 return FAILED;

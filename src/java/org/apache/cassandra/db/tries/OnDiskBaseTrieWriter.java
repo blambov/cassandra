@@ -49,11 +49,16 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     OnDiskNodeWriter.Node<T>[] nodesOnPath = new OnDiskNodeWriter.Node[32];
     int lastNodeOnPath = -1;
 
-    /// The forms of the tries that stored branches have been offered from, and whether each is the one that the
-    /// serializer writes, see [#hasFormatOf].
+    /// The forms of the tries that stored branches have been offered from, and what can be done with each, see
+    /// [#useOf].
     private final Object[] knownFormats = new Object[16];
-    private final boolean[] knownFormatsEqual = new boolean[16];
+    private final byte[] knownFormatUses = new byte[16];
     private int knownFormatCount;
+    /// What can be done with the stored branches of a trie: nothing, or they can only be given to the serializer's merger,
+    /// or they can also be taken as they are.
+    private static final byte NOT_USABLE = 0;
+    private static final byte ONLY_MERGED = 1;
+    private static final byte TAKEN_OR_MERGED = 2;
 
     /// True if the walk has completed and the trie was not empty. An empty trie writes nothing and has no root.
     boolean hasRoot = false;
@@ -203,7 +208,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     boolean takeStoredBranch(OnDiskCursor<?> source) throws IOException
     {
         OnDiskTrieWriter.DataSerializer<T> serializer = nodeWriter.serializer;
-        if (!hasFormatOf(source))
+        if (useOf(source) != TAKEN_OR_MERGED)
             return false;
 
         long alternateBranch = source.contentStyle == OnDiskCursor.ContentStyle.ALTERNATE_BRANCH ? source.alternateBranch() : OnDiskCursor.NO_CHILD;
@@ -298,6 +303,8 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     /// The transitions of the children that the last call of [#takeStoredNode] has left to the walk, as a set of
     /// four words, which is what the cursor is to be told ([BasicCursor#storedChildrenTaken]).
     final long[] storedNodeKept = new long[4];
+    /// Whether anything is left of what that call has taken.
+    boolean storedNodeWritten;
     /// The transitions of the children that more than one source has, in the same form, and of the ones that any
     /// source has.
     private final long[] storedNodeShared = new long[4];
@@ -366,13 +373,16 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     /// that the source has below the position. Where the result has another one there, they are given to the merger as
     /// well, which writes their content for that one, or else are walked. The sources are asked about in the order of how
     /// much there is to take from them, as the first can be what decides the context of the result (see
-    /// [OnDiskTrieWriter.DataSerializer#hasContext]).
+    /// [OnDiskTrieWriter.DataSerializer#hasContext]). The children of a source for which the serializer
+    /// [asks for it][OnDiskTrieWriter.DataSerializer#needsMerger] are always given to the merger.
     ///
-    /// Returns whether something was taken; if not, the walk goes on as if this had not been called. All content of
-    /// the position must have been given beforehand.
+    /// Returns whether something was taken; if not, the walk goes on as if this had not been called. If the merger has
+    /// left out all that was taken, nothing is written ([#storedNodeWritten]). All content of the position must have been
+    /// given beforehand.
     boolean takeStoredNode(OnDiskCursor<?>[] sources, int count) throws IOException
     {
         OnDiskTrieWriter.DataSerializer<T> serializer = nodeWriter.serializer;
+        storedNodeWritten = false;
         if (sourceCounts.length < count)
         {
             sourceEnds = Arrays.copyOf(sourceEnds, count);
@@ -451,7 +461,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             long[] starts = sourceStarts[s];
             byte[] transitions = sourceTransitions[s];
             int children = sourceCounts[s];
-            int maxLength = hasFormatOf(source) && nodeWriter.takesStoredUnits(source.childOrder)
+            int maxLength = useOf(source) != NOT_USABLE && nodeWriter.takesStoredUnits(source.childOrder)
                             ? nodeWriter.maxStoredBranchLength(source.childOrder)
                             : 0;
             anyTakeable |= maxLength > 0;
@@ -510,7 +520,8 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
             byte[] transitions = sourceTransitions[s];
             int children = sourceCounts[s];
 
-            boolean hasContext = source.contexts == null || serializer.hasContext(source.contexts, source.storedBranchContext());
+            boolean isMerged = useOf(source) == ONLY_MERGED
+                               || source.contexts != null && !serializer.hasContext(source.contexts, source.storedBranchContext());
             int units = 0;
             for (int i = 0; i < children; ++i)
             {
@@ -520,7 +531,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
                     continue;
                 if (starts[i] < 0)
                     continue;
-                if (!hasContext)
+                if (isMerged)
                 {
                     kept[transition >> 6] |= 1L << transition;
                     storedNodeMerged[transition >> 6] |= 1L << transition;
@@ -541,6 +552,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
                 resetPathLength(keyPos - 1);
             }
             taken = true;
+            storedNodeWritten = true;
         }
 
         if (merger != null)
@@ -599,13 +611,14 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     }
 
     /// Merges the children of the position that have the transitions in [#storedNodeMerged] from what the sources have
-    /// stored for them, and makes the results children of the node. The ones for which this can be done are taken out
-    /// of [#storedNodeKept]. Returns whether there are any.
+    /// stored for them, and makes the results children of the node, unless nothing is left of them. The ones for which
+    /// this can be done are taken out of [#storedNodeKept]. Returns whether there are any.
     private boolean mergeUnits(StoredBranchMerger merger, OnDiskCursor<?>[] sources, int count, boolean inPlace) throws IOException
     {
         int maxLength = nodeWriter.maxStoredBranchLength(OnDiskCursor.ChildOrder.FIRST_CLOSEST);
         int units = 0;
         boolean started = false;
+        boolean anyMerged = false;
         for (int word = 3; word >= 0; --word)
             for (long left = storedNodeMerged[word]; left != 0; )
             {
@@ -628,15 +641,26 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
                     byte[] target = merger.add(s, (int) (end - start));
                     sources[s].copyStoredBytes(start, end, target, StoredBranchMerger.SLACK);
                 }
-                if (!merger.merge(maxLength))
+                int lengthBefore = merger.mergedLength();
+                addPathByte(transition);
+                boolean merged = merger.merge(maxLength, keyBytes, keyPos);
+                resetPathLength(keyPos - 1);
+                if (!merged)
+                    continue;
+                anyMerged = true;
+                storedNodeKept[word] &= ~(1L << bit);
+                if (merger.mergedLength() == lengthBefore)
                     continue;
                 unitTransitions[units] = (byte) transition;
                 mergedEnds[units++] = merger.mergedLength();
-                storedNodeKept[word] &= ~(1L << bit);
             }
         if (units == 0)
-            return false;
+            return anyMerged;
 
+        // Less can be left than what the sources have.
+        if (!storedNodeWritten)
+            inPlace = nodeWriter.storedUnitsGoInPlace(merger.mergedLength());
+        storedNodeWritten = true;
         nodeWriter.attachUnits(nodeAtCurrentPosition(), merger.mergedBytes(), unitTransitions, mergedEnds, units, inPlace);
         for (int i = 0; i < units; ++i)
         {
@@ -653,7 +677,7 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
     {
         merger.start(count);
         for (int s = 0; s < count; ++s)
-            if (hasFormatOf(sources[s]))
+            if (useOf(sources[s]) != NOT_USABLE)
                 merger.setSource(s, sources[s].storedFormat);
         int contextSize = merger.contextSize;
         if (contextSize == 0)
@@ -661,34 +685,36 @@ abstract class OnDiskBaseTrieWriter<T> extends TriePathReconstructor
         // Nothing is merged of a source that is stored in another form, whose context can be something else. It gets
         // the one of a source that is not.
         int known = 0;
-        while (!hasFormatOf(sources[known]))
+        while (useOf(sources[known]) == NOT_USABLE)
             ++known;
         for (int s = 0; s < count; ++s)
         {
-            OnDiskCursor<?> source = sources[hasFormatOf(sources[s]) ? s : known];
+            OnDiskCursor<?> source = sources[useOf(sources[s]) != NOT_USABLE ? s : known];
             System.arraycopy(source.contexts, source.storedBranchContext(), merger.contexts, merger.contextStart(s), contextSize);
         }
         nodeWriter.serializer.contextBelow(merger.contexts, merger.contextStart(merger.bestContext(merger.contexts, count)), merger.contextStart(count));
     }
 
-    /// Whether the content of the trie that the given cursor reads is stored in the form that the serializer
-    /// writes. The objects that the tries give for their form are compared once: a walk takes branches from the
-    /// same few tries over and over.
-    private boolean hasFormatOf(OnDiskCursor<?> source)
+    /// What can be done with the stored branches of the trie that the given cursor reads: something if its content is
+    /// stored in the form that the serializer writes. The objects that the tries give for their form are compared once: a
+    /// walk takes branches from the same few tries over and over.
+    private byte useOf(OnDiskCursor<?> source)
     {
         Object sourceFormat = source.storedFormat;
         for (int i = 0; i < knownFormatCount; ++i)
             if (knownFormats[i] == sourceFormat)
-                return knownFormatsEqual[i];
+                return knownFormatUses[i];
 
         Object format = nodeWriter.serializer.storedFormat();
-        boolean equal = format != null && source.contentStyle == contentStyle && format.equals(sourceFormat);
+        byte use = format == null || source.contentStyle != contentStyle || !format.equals(sourceFormat) ? NOT_USABLE
+                   : nodeWriter.serializer.needsMerger(sourceFormat) ? ONLY_MERGED
+                   : TAKEN_OR_MERGED;
         if (knownFormatCount < knownFormats.length)
         {
             knownFormats[knownFormatCount] = sourceFormat;
-            knownFormatsEqual[knownFormatCount++] = equal;
+            knownFormatUses[knownFormatCount++] = use;
         }
-        return equal;
+        return use;
     }
 
     private boolean hasContentAtCurrentPosition()

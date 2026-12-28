@@ -143,10 +143,21 @@ public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
         /// What merges the branches that several stored tries have for one child of a position, and writes the branch
         /// that one of them has for the context that there is in the result (see [#hasContext]), if this can be done in
         /// the form that this serializer writes, i.e. without the content passing through the serializer. Null, the
-        /// default, if it cannot: such branches are then walked. The merger serves this serializer's writer only.
+        /// default, if it cannot: such branches are then walked. The merger serves this serializer's writer only. It can
+        /// leave out what it is given; the serializer is then told nothing ([#storedMerged]) of a child of which nothing
+        /// is left.
         default StoredBranchMerger storedBranchMerger()
         {
             return null;
+        }
+
+        /// Whether what a trie has whose content is stored in the given form, which is equal to the one that this
+        /// serializer writes ([OnDiskContentForm#storedFormat]), can only be taken by giving it to the [#storedBranchMerger],
+        /// even where no other trie has something, e.g. because some of it may have to be left out. This is asked once for
+        /// every trie. False by default.
+        default boolean needsMerger(Object storedFormat)
+        {
+            return false;
         }
 
         /// Called before branches of stored tries are merged for the children of a position (see

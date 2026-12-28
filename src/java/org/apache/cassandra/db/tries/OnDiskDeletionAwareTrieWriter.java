@@ -441,7 +441,7 @@ public abstract class OnDiskDeletionAwareTrieWriter<T, D extends RangeState<D>> 
                 triedStoredNode(false);
             // What was taken is not walked.
             else if (count > 0 && takeStoredNode(storedSources, count))
-                c.storedChildrenTaken(storedNodeKept[0], storedNodeKept[1], storedNodeKept[2], storedNodeKept[3]);
+                c.storedChildrenTaken(storedNodeKept[0], storedNodeKept[1], storedNodeKept[2], storedNodeKept[3], storedNodeWritten);
             Arrays.fill(storedSources, 0, Math.max(count, 0), null);
         }
 

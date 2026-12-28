@@ -20,6 +20,7 @@ package org.apache.cassandra.db.compaction;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
@@ -288,9 +289,22 @@ public interface CompactionRealm extends SSTableReader.Owner
         Collection<? extends CompactionSSTable> overlaps();
 
         /**
-         * @return the sstables whose span covers the given key.
+         * @return the sstables whose span covers the given key, which must not be less than the ones that this was called
+         * with before.
          */
         Collection<? extends CompactionSSTable> overlaps(DecoratedKey key);
+
+        /**
+         * @return the sstables whose span covers the given key, which can be any.
+         */
+        default Collection<? extends CompactionSSTable> overlapsInAnyOrder(DecoratedKey key)
+        {
+            List<CompactionSSTable> covering = new ArrayList<>();
+            for (CompactionSSTable sstable : overlaps())
+                if (sstable.getFirst().compareTo(key) <= 0 && sstable.getLast().compareTo(key) >= 0)
+                    covering.add(sstable);
+            return covering;
+        }
 
         /**
          * Get all the sstables whose span covers the given key, open (i.e. convert to SSTableReader) the ones selected

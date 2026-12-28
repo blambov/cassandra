@@ -117,6 +117,12 @@ public class Upgrader
         {
             return time -> false;
         }
+
+        @Override
+        public long purgeableBefore()
+        {
+            return Long.MIN_VALUE;
+        }
     }
 }
 

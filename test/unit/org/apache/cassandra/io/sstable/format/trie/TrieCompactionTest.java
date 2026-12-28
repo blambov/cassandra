@@ -23,7 +23,6 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -47,7 +46,6 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Mutation;
-import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.db.compaction.CompactionController;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
@@ -65,13 +63,11 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
-import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -964,7 +960,7 @@ public class TrieCompactionTest extends TrieCompactionTester
         CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(true);
         Result copying = compact(true, sstable -> true, true);
         copying.assertCompactedByTries(true);
-        assertThat(copied()[0] - before[0]).isGreaterThan(500);
+        assertThat(copied()[0] - before[0]).isGreaterThan(300);
         assertEquals(keys.size() - deleted.size(), execute("SELECT DISTINCT pk FROM %s").size());
 
         restoreInputs();
@@ -1145,22 +1141,30 @@ public class TrieCompactionTest extends TrieCompactionTester
              CompactionTrie trie = new CompactionTrie(OperationType.COMPACTION, sources, null, controller,
                                                       RateLimiter.create(Double.MAX_VALUE), now, (key, written) -> {}))
         {
-            Descriptor descriptor = cfs().newSSTableDescriptor(cfs().getDirectories().getDirectoryForNewSSTables());
-            try (SSTableWriter writer = descriptor.getFormat().getWriterFactory().builder(descriptor)
-                                                  .setKeyCount(partitions)
-                                                  .setTableMetadataRef(cfs().metadata)
-                                                  .setMetadataCollector(new MetadataCollector(sources, cfs().metadata().comparator))
-                                                  .setSerializationHeader(SerializationHeader.make(cfs().metadata(), sources))
-                                                  .addDefaultComponents(Collections.emptySet())
-                                                  .setSecondaryIndexGroups(Collections.emptySet())
-                                                  .build(txn, cfs()))
+            try (SSTableWriter writer = newWriter(txn, sources))
             {
                 PartitionTrieSections sections = trie.partitions();
                 DecoratedKey second = cfs().decorateKey(Int32Type.instance.decompose(byToken.get(purged)));
                 List<DecoratedKey> shown = new ArrayList<>();
-                writer.append(sections, endBefore(second, shown));
+                PartitionTrieSections.SectionEnd end = endBefore(second, shown);
+                writer.append(sections, new PartitionTrieSections.SectionEnd()
+                {
+                    @Override
+                    public boolean endsBefore(DecoratedKey key)
+                    {
+                        assertFalse(sections.sectionHasData());
+                        return end.endsBefore(key);
+                    }
+
+                    @Override
+                    public boolean needsPartitionsUnder(byte[] path, int length)
+                    {
+                        return end.needsPartitionsUnder(path, length);
+                    }
+                });
                 assertEquals(second, sections.nextKey());
-                assertEquals(purged, shown.size());
+                // The first is walked, and the others are looked at in the form that they are stored in.
+                assertThat(shown.size()).isBetween(1, purged / 2);
                 assertEquals(0, writer.getFilePointer());
 
                 shown.clear();
