@@ -26,53 +26,35 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
-import ch.qos.logback.classic.Logger;
-import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
 import com.google.common.util.concurrent.RateLimiter;
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.awaitility.Awaitility;
-import org.junit.After;
-import org.junit.Before;
-import org.junit.BeforeClass;
 import org.junit.Test;
-import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SerializationHeader;
-import org.apache.cassandra.db.Slice;
-import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.db.compaction.CompactionController;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
-import org.apache.cassandra.db.compaction.CompactionProgress;
-import org.apache.cassandra.db.compaction.CompactionTask;
 import org.apache.cassandra.db.compaction.CompactionTasks;
 import org.apache.cassandra.db.compaction.CompactionTrie;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
-import org.apache.cassandra.db.compaction.TableOperationObserver;
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -82,25 +64,17 @@ import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.UnfilteredRowIterator;
-import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.Descriptor;
-import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.FilterComponent;
-import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
-import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
-import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.BloomFilter;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CounterId;
@@ -108,7 +82,6 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.QuotientFilter;
-import org.apache.cassandra.utils.QuotientFilterTest;
 import org.apache.cassandra.utils.MurmurHash;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
@@ -125,46 +98,9 @@ import static org.junit.Assert.assertTrue;
 /// what writes trie sstables when their sources permit it: it must produce what the compaction with iterators makes
 /// of the same sstables, which the tests get by putting the same sstables back and compacting them again with tries
 /// switched off.
-public class TrieCompactionTest extends CQLTester
+public class TrieCompactionTest extends TrieCompactionTester
 {
-    private static final String SNAPSHOT = "inputs";
-
-    private SSTableFormat<?, ?> selectedBefore;
-
-    @BeforeClass
-    public static void registerTrieFormat()
-    {
-        CQLTester.setUpClass();
-        // for the local ranges, which the shards of the unified compaction strategy are made of
-        StorageService.instance.initServer();
-
-        TrieSSTableTest.registerTrieFormat();
-        OnDiskCursor.verifyPieces = true;
-    }
-
-    @Before
-    public void selectTrieFormat()
-    {
-        selectedBefore = DatabaseDescriptor.getSelectedSSTableFormat();
-        DatabaseDescriptor.setSelectedSSTableFormat(TrieFormat.getInstance());
-    }
-
-    @After
-    public void restoreSettings()
-    {
-        DatabaseDescriptor.setSelectedSSTableFormat(selectedBefore);
-        CassandraRelevantProperties.ALLOW_TRIE_COMPACTION.setBoolean(true);
-        CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(true);
-    }
-
-    private static final String COLUMNS = "(pk int, ck int, s int static, v text, w int, m map<int, text>, PRIMARY KEY (pk, ck))";
-    private static final String ALL_ROWS = "SELECT pk, ck, s, v, w, m, writetime(v), writetime(w) FROM %s";
     private static final int PARTITIONS = 40;
-
-    private ColumnFamilyStore cfs()
-    {
-        return getCurrentColumnFamilyStore();
-    }
 
     /// Four sstables whose partitions and rows overlap, with every kind of deletion among them, some of them of data
     /// in an earlier sstable, some of data in a later one, and some of nothing.
@@ -221,295 +157,6 @@ public class TrieCompactionTest extends CQLTester
         execute("INSERT INTO %s (pk, ck, v, w) VALUES (24, 1, 'expiring', 1) USING TIMESTAMP 4000 AND TTL 100000");
         execute("UPDATE %s USING TIMESTAMP 4000 SET m = m - {1} WHERE pk = 11 AND ck = 0");
         flush();
-    }
-
-    private Object[][] allRows() throws Throwable
-    {
-        return getRows(execute(cfs().metadata().isCounter() ? "SELECT * FROM %s" : ALL_ROWS));
-    }
-
-    private List<SSTableReader> liveSSTables()
-    {
-        List<SSTableReader> sstables = new ArrayList<>(cfs().getLiveSSTables());
-        sstables.sort(Comparator.comparing(SSTableReader::getFirst).thenComparing(sstable -> sstable.descriptor.id.toString()));
-        return sstables;
-    }
-
-    /// Everything that an sstable has, with all the details of it.
-    private static String content(SSTableReader sstable)
-    {
-        TableMetadata metadata = sstable.metadata();
-        StringBuilder content = new StringBuilder();
-        try (ISSTableScanner scanner = sstable.getScanner())
-        {
-            while (scanner.hasNext())
-            {
-                try (UnfilteredRowIterator partition = scanner.next())
-                {
-                    content.append("pk=").append(metadata.partitionKeyType.getString(partition.partitionKey().getKey()))
-                           .append(' ').append(partition.partitionLevelDeletion()).append('\n');
-                    if (!partition.staticRow().isEmpty())
-                        content.append("  ").append(partition.staticRow().toString(metadata, true)).append('\n');
-                    while (partition.hasNext())
-                        content.append("  ").append(partition.next().toString(metadata, true)).append('\n');
-                }
-            }
-        }
-        return content.toString();
-    }
-
-    private static List<Integer> keys(SSTableReader sstable)
-    {
-        List<Integer> keys = new ArrayList<>();
-        try (ISSTableScanner scanner = sstable.getScanner())
-        {
-            while (scanner.hasNext())
-            {
-                try (UnfilteredRowIterator partition = scanner.next())
-                {
-                    keys.add(Int32Type.instance.compose(partition.partitionKey().getKey()));
-                }
-            }
-        }
-        return keys;
-    }
-
-    /// What is recorded of the content that does not depend on how it was collected.
-    private static String statistics(SSTableReader sstable)
-    {
-        StatsMetadata stats = sstable.getSSTableMetadata();
-        return String.format("timestamps %d to %d, TTLs %d to %d, deletion times %d to %d, partition deletions %s, %d partitions from %s to %s",
-                             stats.minTimestamp, stats.maxTimestamp,
-                             stats.minTTL, stats.maxTTL,
-                             stats.minLocalDeletionTime, stats.maxLocalDeletionTime,
-                             stats.hasPartitionLevelDeletions,
-                             stats.estimatedPartitionSize.count(),
-                             sstable.getFirst(), sstable.getLast());
-    }
-
-    /// The filter of the sstable, if it has one, has all of its partitions and few others, and what it has for the
-    /// filters of the compactions of the sstable are the tokens of its partitions, and no others.
-    private static void assertFilterHasPartitions(SSTableReader sstable)
-    {
-        IFilter filter = ((SSTableReaderWithFilter) sstable).getFilter();
-        if (!filter.isInformative())
-            return;
-
-        int partitions = 0;
-        Set<Long> tokens = new LinkedHashSet<>();
-        try (ISSTableScanner scanner = sstable.getScanner())
-        {
-            while (scanner.hasNext())
-            {
-                try (UnfilteredRowIterator partition = scanner.next())
-                {
-                    assertTrue("Filter of " + sstable + " lacks " + partition.partitionKey(), filter.isPresent(partition.partitionKey()));
-                    assertTrue(sstable.mayContainAssumingKeyIsInRange(partition.partitionKey()));
-                    ++partitions;
-                    tokens.add(partition.partitionKey().getToken().getLongValue() & (-1L << (Long.SIZE - QuotientFilter.PRECISION)));
-                }
-            }
-        }
-        assertThat(filter).isInstanceOf(QuotientFilter.class);
-        assertArrayEquals(tokens.stream().mapToLong(Long::longValue).toArray(), filterTokens(sstable));
-        // What was copied is counted by its tokens.
-        assertThat(sstable.getSSTableMetadata().estimatedPartitionSize.count()).isBetween((long) tokens.size(), (long) partitions);
-        // What is copied has all keys of its sources counted, but no more than the partitions of the result.
-        assertThat(SSTableReader.getApproximateKeyCount(List.of(sstable))).isBetween(tokens.size() * 9L / 10 - 1, (long) partitions);
-
-        // No table of these tests has keys this large.
-        int others = 2000;
-        int passed = 0;
-        for (int pk = 0; pk < others; ++pk)
-            if (filter.isPresent(sstable.getPartitioner().decorateKey(Int32Type.instance.decompose(1_000_000_000 + pk))))
-                ++passed;
-        assertThat(passed).as("Keys that %s does not have and its filter passes, of %d", sstable, others).isLessThan(others / 10);
-    }
-
-    /// What the filter of the sstable has of the tokens of its partitions for the filters of its compactions.
-    private static long[] filterTokens(SSTableReader sstable)
-    {
-        return QuotientFilterTest.tokens(filterFile(sstable));
-    }
-
-    private static File filterFile(SSTableReader sstable)
-    {
-        return sstable.descriptor.fileFor(SSTableFormat.Components.FILTER);
-    }
-
-    /// What a compaction made of the sstables of the table.
-    private static class Result
-    {
-        final List<String> contents = new ArrayList<>();
-        final List<String> statistics = new ArrayList<>();
-        /// The classes of the operations of the compaction's tasks.
-        final List<String> operations;
-        final Object[][] rows;
-        final Map<Integer, Long> partitionsMerged;
-        /// The number of rows that were in as many sstables as the index plus one.
-        final long[] rowsMerged;
-        /// The number of partitions that the compaction reports to have written.
-        final long partitionsWritten;
-
-        Result(List<SSTableReader> sstables, List<String> operations, Object[][] rows, Map<Integer, Long> partitionsMerged, long[] rowsMerged, long partitionsWritten)
-        {
-            for (SSTableReader sstable : sstables)
-            {
-                assertTrue(sstable instanceof TrieTableReader);
-                assertFilterHasPartitions(sstable);
-                contents.add(content(sstable));
-                statistics.add(TrieCompactionTest.statistics(sstable));
-                // A trie that is written as it is does not show its clusterings
-                if (operations.contains("CompactionOperationTrie"))
-                    assertEquals(Slice.ALL, sstable.getSSTableMetadata().coveredClustering);
-            }
-            this.operations = operations;
-            this.rows = rows;
-            this.partitionsMerged = partitionsMerged;
-            this.rowsMerged = rowsMerged;
-            this.partitionsWritten = partitionsWritten;
-        }
-
-        /// The tasks that are parts of one compaction show the progress that they share, which does not tell.
-        void assertCompactedByTries(boolean byTries)
-        {
-            assertFalse(operations.isEmpty());
-            for (String operation : operations)
-                if (!operation.equals("SharedCompactionProgress"))
-                    assertEquals(operation, byTries, operation.equals("CompactionOperationTrie"));
-        }
-    }
-
-    private void snapshotInputs()
-    {
-        // without what an earlier snapshot of the test has left
-        cfs().clearSnapshot(SNAPSHOT);
-        cfs().snapshot(SNAPSHOT);
-    }
-
-    /// Puts the sstables that [#snapshotInputs] saw in the place of the ones that the table has now.
-    private void restoreInputs()
-    {
-        ColumnFamilyStore cfs = cfs();
-        List<File> inputFiles = cfs.getDirectories().sstableLister(Directories.OnTxnErr.IGNORE).snapshots(SNAPSHOT).listFiles();
-        cfs.truncateBlockingWithoutSnapshot();
-        LifecycleTransaction.waitForDeletions();
-        assertTrue(cfs.getLiveSSTables().isEmpty());
-        for (File directory : cfs.getDirectories().getCFDirectories())
-            for (File file : directory.tryList())
-                if (!file.isDirectory())
-                    FileUtils.delete(file);
-
-        for (File file : inputFiles)
-            FileUtils.createHardLink(file, new File(file.parent().parent().parent(), file.name()));
-        cfs.loadNewSSTables();
-    }
-
-    private Map<Integer, Long> lastPartitionsMerged() throws Throwable
-    {
-        UntypedResultSet history = execute(String.format("SELECT compacted_at, rows_merged FROM %s.%s WHERE keyspace_name = ? AND columnfamily_name = ? ALLOW FILTERING",
-                                                         SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.COMPACTION_HISTORY),
-                                           KEYSPACE, currentTable());
-        Map<Integer, Long> merged = new TreeMap<>();
-        long last = Long.MIN_VALUE;
-        for (UntypedResultSet.Row row : history)
-        {
-            long at = row.getTimestamp("compacted_at").getTime();
-            if (at < last)
-                continue;
-            if (at > last)
-                merged.clear();
-            last = at;
-            if (row.has("rows_merged"))
-                row.getMap("rows_merged", Int32Type.instance, org.apache.cassandra.db.marshal.LongType.instance)
-                   .forEach((sources, count) -> merged.merge(sources, count, Long::sum));
-        }
-        return merged;
-    }
-
-    /// Compacts the sstables that the given predicate accepts, all in one compaction, with or without tries.
-    private Result compact(boolean byTries, Predicate<SSTableReader> which, boolean major) throws Throwable
-    {
-        CassandraRelevantProperties.ALLOW_TRIE_COMPACTION.setBoolean(byTries);
-        ColumnFamilyStore cfs = cfs();
-        List<SSTableReader> before = liveSSTables();
-        List<SSTableReader> inputs = before.stream().filter(which).collect(Collectors.toList());
-        assertFalse(inputs.isEmpty());
-        if (major)
-            assertEquals(before.size(), inputs.size());
-
-        List<String> operations = new ArrayList<>();
-        Set<CompactionProgress> progress = Collections.newSetFromMap(new IdentityHashMap<>());
-        ListAppender<ILoggingEvent> log = new ListAppender<>();
-        log.start();
-        Logger logger = (Logger) LoggerFactory.getLogger(CompactionTask.class);
-        logger.addAppender(log);
-        long gcBefore = cfs.gcBefore(FBUtilities.nowInSeconds());
-        try (CompactionTasks tasks = major ? cfs.getCompactionStrategy().getMaximalTasks(gcBefore, false, Integer.MAX_VALUE)
-                                           : cfs.getCompactionStrategy().getUserDefinedTasks(inputs, gcBefore))
-        {
-            assertFalse(tasks.isEmpty());
-            // the tasks that are parts of one compaction must have the same observer
-            TableOperationObserver observer = operation -> {
-                operations.add(operation.getProgress().getClass().getSimpleName());
-                progress.add((CompactionProgress) operation.getProgress());
-                return () -> {};
-            };
-            for (AbstractCompactionTask task : tasks)
-            {
-                task.setOpObserver(observer);
-                task.execute();
-            }
-        }
-        finally
-        {
-            logger.detachAppender(log);
-        }
-
-        long[] rowsMerged = new long[inputs.size()];
-        for (CompactionProgress operation : progress)
-            for (int i = 0; i < operation.rowsHistogram().length; ++i)
-                rowsMerged[i] += operation.rowsHistogram()[i];
-        // "... total partitions merged to {}. Partition merge counts were {}."
-        long partitionsWritten = 0;
-        for (ILoggingEvent event : log.list)
-            if (event.getMessage().startsWith("Compacted ("))
-                partitionsWritten += (Long) event.getArgumentArray()[event.getArgumentArray().length - 2];
-
-        List<SSTableReader> results = liveSSTables();
-        results.removeAll(before);
-        for (SSTableReader input : inputs)
-            assertFalse(cfs.getLiveSSTables().contains(input));
-        return new Result(results, operations, allRows(), lastPartitionsMerged(), rowsMerged, partitionsWritten);
-    }
-
-    /// Compacts the sstables that the given predicate accepts with tries, and then the same sstables with iterators.
-    /// Checks that the two produce the same, and returns what it is.
-    private Result compactBothWays(Predicate<SSTableReader> which, boolean major) throws Throwable
-    {
-        snapshotInputs();
-        Object[][] rowsBefore = allRows();
-
-        Result fromTries = compact(true, which, major);
-        restoreInputs();
-        assertRowsEqual(rowsBefore, allRows());
-        Result fromIterators = compact(false, which, major);
-
-        assertEquals(fromIterators.contents, fromTries.contents);
-        assertEquals(fromIterators.statistics, fromTries.statistics);
-        assertEquals(fromIterators.partitionsMerged, fromTries.partitionsMerged);
-        assertRowsEqual(rowsBefore, fromIterators.rows);
-        assertRowsEqual(rowsBefore, fromTries.rows);
-        fromTries.assertCompactedByTries(true);
-        fromIterators.assertCompactedByTries(false);
-        return fromTries;
-    }
-
-    private static void assertRowsEqual(Object[][] expected, Object[][] actual)
-    {
-        assertEquals(expected.length, actual.length);
-        for (int i = 0; i < expected.length; ++i)
-            assertThat(actual[i]).as("row %d", i).isEqualTo(expected[i]);
     }
 
     /// Versions of rows, deletions of all kinds and data that they do and do not delete, in four sstables: what the
@@ -844,69 +491,6 @@ public class TrieCompactionTest extends CQLTester
         result.assertCompactedByTries(true);
         assertRowsEqual(rows, result.rows);
         assertNotEquals(inputs, liveSSTables());
-    }
-
-    /// The number of times that the compactions so far have copied something as it is stored: with whole
-    /// partitions in it, and as a part of a partition; and the number of rows that they have merged as they are stored.
-    private static long[] copied()
-    {
-        return new long[]{ CompactionTrie.STORED_TAKEN_WITH_PARTITIONS.get(),
-                           CompactionTrie.STORED_TAKEN_IN_PARTITIONS.get(),
-                           CompactionTrie.STORED_ROWS_MERGED.get() };
-    }
-
-    /// Compacts all sstables of the table three times from the same state: with tries that copy what they can in
-    /// the form that it is stored in, with tries that walk everything, and with iterators. The three must make the
-    /// same of them. Returns the result of the first, the number of times that it copied whole partitions and parts
-    /// of partitions with the number of rows that it merged as they are stored, and the result of the last.
-    private Object[] compactCopying() throws Throwable
-    {
-        for (SSTableReader sstable : liveSSTables())
-            assertFalse(sstable.mayHaveTombstones());
-        snapshotInputs();
-        Object[][] rowsBefore = allRows();
-
-        long[] before = copied();
-        CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(true);
-        Result copying = compact(true, sstable -> true, true);
-        long[] after = copied();
-        copying.assertCompactedByTries(true);
-        assertRowsEqual(rowsBefore, copying.rows);
-        // what is copied can be copied again
-        List<SSTableReader> results = liveSSTables();
-        if (results.size() == 1)
-        {
-            Result again = compact(true, sstable -> true, true);
-            assertEquals(copying.contents, again.contents);
-            assertRowsEqual(rowsBefore, again.rows);
-        }
-
-        restoreInputs();
-        long[] beforeWalking = copied();
-        CassandraRelevantProperties.TRIE_COMPACTION_COPIES_STORED_BRANCHES.setBoolean(false);
-        Result walking = compact(true, sstable -> true, true);
-        walking.assertCompactedByTries(true);
-        assertArrayEquals(beforeWalking, copied());
-
-        restoreInputs();
-        Result fromIterators = compact(false, sstable -> true, true);
-        fromIterators.assertCompactedByTries(false);
-
-        assertEquals(fromIterators.contents, walking.contents);
-        assertEquals(fromIterators.statistics, walking.statistics);
-        assertEquals(fromIterators.contents, copying.contents);
-        assertEquals(fromIterators.partitionsMerged, walking.partitionsMerged);
-        // The same is reported of what several sstables have. What is copied is not counted.
-        for (int versions = 2; versions <= walking.rowsMerged.length; ++versions)
-        {
-            assertEquals(walking.partitionsMerged.get(versions), copying.partitionsMerged.get(versions));
-            assertEquals(walking.rowsMerged[versions - 1], copying.rowsMerged[versions - 1]);
-        }
-        assertThat(copying.partitionsMerged.getOrDefault(1, 0L)).isLessThanOrEqualTo(walking.partitionsMerged.getOrDefault(1, 0L));
-        assertThat(copying.rowsMerged[0]).isLessThanOrEqualTo(walking.rowsMerged[0]);
-        assertEquals(copying.partitionsMerged.values().stream().mapToLong(Long::longValue).sum(), copying.partitionsWritten);
-        assertRowsEqual(rowsBefore, fromIterators.rows);
-        return new Object[]{ copying, new long[]{ after[0] - before[0], after[1] - before[1], after[2] - before[2] }, fromIterators };
     }
 
     /// Sstables without deletions or expiring data whose partitions have many rows: a compaction copies the runs of

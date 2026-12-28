@@ -22,7 +22,6 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Function;
 import java.util.function.LongPredicate;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -33,7 +32,6 @@ import org.apache.cassandra.db.AbstractCompactionController;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionPurger;
-import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.RegularAndStaticColumns;
@@ -46,6 +44,7 @@ import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
+import org.apache.cassandra.db.rows.TrieTombstonePurger;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.tries.BasicDeletionAwareTrie;
@@ -596,7 +595,7 @@ public class CompactionTrie implements AutoCloseable
                                               !(onlyPurgeRepairedTombstones && localDeletionTime >= oldestUnrepairedTombstone)
                                               && (localDeletionTime < gcBefore || ignoreGcGraceSeconds)
                                               && purgeEvaluator().test(timestamp);
-        private final Function<DeletionTime, DeletionTime> deletionPurger = deletion -> purger.shouldPurge(deletion) ? null : deletion;
+        private final TrieTombstonePurger tombstonePurger = new TrieTombstonePurger(purger);
 
         /// Counts the times that whole partitions could be presented as they are stored, to look at the clock only
         /// once in a number of them.
@@ -631,6 +630,7 @@ public class CompactionTrie implements AutoCloseable
             currentKey = key;
             purgeEvaluator = null;
             ignoreGcGraceSeconds = controller.realm.shouldIgnoreGcGraceForKey(key);
+            tombstonePurger.startPartition();
 
             long now = Clock.Global.nanoTime();
             if (now - lastProgressUpdateNanos > NANOS_TO_UPDATE_PROGRESS)
@@ -726,7 +726,7 @@ public class CompactionTrie implements AutoCloseable
         @Override
         protected TrieTombstoneMarker mapMarker(TrieTombstoneMarker marker)
         {
-            return marker.map(deletionPurger);
+            return tombstonePurger.purge(marker);
         }
     }
 
