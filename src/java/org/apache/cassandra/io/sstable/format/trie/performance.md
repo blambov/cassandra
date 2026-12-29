@@ -239,6 +239,141 @@ trials, and compare entries by their ratios to `bti`, which come from the same r
 
 ## Results
 
+### 2026-12-29: deletions and expiring data merged as they are stored
+
+The format as of "Write the nodes of merged branches straight into their array". What changed since the entry below:
+
+- Sstables with tombstones and expiring data are also compacted in the form that they are stored in ("With deletion
+  branches" and "What has to be looked at" in `OnDiskTrie.md`). All that such an sstable had was walked before.
+- The statistics of the sstables tell how much has to be looked at. If by the smallest local deletion time and the
+  greatest TTL nothing in an sstable can be purged or has expired, what only this one has is copied. What a deletion of
+  another sstable applies to is left out unread if the deletion is as new as the greatest timestamp of its sstable, and
+  is copied if the deletion is older than the smallest.
+- What may have to be purged is read in one pass over its bytes, and only what changes is merged.
+
+Setup as in the entry below, with 2,000,000 rows and five iterations where there are deletions or expiring rows. The
+code of that entry ("before"), this one ("after") and `bti` were run in one night. All times are ms per compaction of
+four sstables into one. The deletions in an sstable are of a share of what the one before it has.
+
+#### Compactions that purge nothing
+
+The deletions, and what has expired, are younger than the `gc_grace_seconds` of ten days:
+
+| partitions × rows | each sstable has | before | after | bti, cursors | bti / after |
+|---|---|---|---|---|---|
+| 2,000,000 × 1 | rows deleted, `deleted=0.1` | 4176 (4103 to 5237) | 451 (434 to 502) | 3265 (3231 to 4245) | 7.2 |
+| 2,000 × 1,000 | rows deleted, `deleted=0.1` | 2779 (2412 to 2855) | 393 (362 to 474) | 1469 (1457 to 1606) | 3.7 |
+| 2,000 × 1,000 | the same in ranges of 25 rows, `rowsPerDeletion=25` | 2552 (2154 to 2742) | 347 (297 to 378) | 1516 (1459 to 1803) | 4.4 |
+| 2,000,000 × 1 | cells deleted, `deletedCells=0.1` | 3912 (3872 to 4591) | 410 (406 to 442) | 3578 (3481 to 3671) | 8.7 |
+| 2,000 × 1,000 | cells deleted, `deletedCells=0.1` | 1947 (1945 to 2125) | 280 (246 to 299) | 1721 (1645 to 1953) | 6.1 |
+| 2,000,000 × 1 | partitions deleted, `deletedPartitions=0.1` | 4381 (3993 to 5219) | 432 (403 to 633) | 3536 (3285 to 4010) | 8.2 |
+| 2,000 × 1,000 | partitions deleted, `deletedPartitions=0.1` | 1621 (1599 to 1979) | 212 (128 to 300) | 1443 (1421 to 1914) | 6.8 |
+| 2,000,000 × 1 | a map in every row, `mapEntries=3` | 16441 (16300 to 17826) | 593 (575 to 596) | 6733 (6510 to 7423) | 11.3 |
+| 2,000 × 1,000 | a map in every row, `mapEntries=3` | 13041 (11232 to 15716) | 1119 (1111 to 1128) | 4896 (4548 to 6138) | 4.4 |
+| 500,000 × 1 | the same with the same rows, `overlap=1` | 10182 (9180 to 11291) | 1162 (1153 to 1201) | 3254 (2988 to 3744) | 2.8 |
+| 2,000 × 250 | the same with the same rows, `overlap=1` | 6012 (5689 to 7637) | 1008 (1004 to 1041) | 2103 (2058 to 2343) | 2.1 |
+| 2,000,000 × 1 | rows that expire later, `ttl=864000` | 4561 (4430 to 4608) | 354 (325 to 469) | 3447 (3212 to 3621) | 9.7 |
+| 2,000 × 1,000 | rows that expire later, `ttl=864000` | 2274 (2175 to 2324) | 172 (120 to 399) | 1821 (1709 to 2161) | 10.6 |
+| 2,000 × 1,000 | the same for a tenth of the rows, `expiring=0.1` | 2605 (2221 to 2917) | 118 (113 to 233) | 1601 (1523 to 2140) | 13.6 |
+| 500,000 × 1 | the same rows, all of which expire later, `overlap=1` | 2986 (2848 to 3141) | 466 (446 to 548) | 1415 (1371 to 1751) | 3.0 |
+| 2,000 × 250 | the same rows, all of which expire later, `overlap=1` | 1177 (1089 to 1397) | 261 (237 to 304) | 872 (835 to 1055) | 3.3 |
+| 2,000,000 × 1 | rows that have all expired and become tombstones, `ttl=1` | 4298 (4253 to 4605) | 1348 (1336 to 1371) | 4050 (3540 to 4177) | 3.0 |
+| 2,000 × 1,000 | rows that have all expired and become tombstones, `ttl=1` | 2245 (2185 to 3035) | 762 (744 to 833) | 1733 (1674 to 2062) | 2.3 |
+
+#### Compactions that purge
+
+With `gcGraceSeconds=0`:
+
+| partitions × rows | each sstable has | before | after | bti, cursors | bti / after |
+|---|---|---|---|---|---|
+| 2,000,000 × 1 | rows deleted, `deleted=0.1` | 4400 (3963 to 4774) | 1133 (1130 to 1195) | 3737 (3248 to 4370) | 3.3 |
+| 2,000 × 1,000 | rows deleted, `deleted=0.1` | 2290 (2228 to 2371) | 449 (419 to 501) | 1478 (1412 to 1606) | 3.3 |
+| 2,000,000 × 1 | cells deleted, `deletedCells=0.1` | 4037 (4020 to 4543) | 595 (591 to 674) | 3256 (3193 to 3657) | 5.5 |
+| 2,000 × 1,000 | cells deleted, `deletedCells=0.1` | 1877 (1843 to 2305) | 404 (376 to 443) | 1807 (1733 to 1962) | 4.5 |
+| 2,000,000 × 1 | rows expired, `ttl=1`, `expiring=0.1` | 4149 (4063 to 4683) | 1507 (1408 to 1583) | 3406 (3359 to 3465) | 2.3 |
+| 2,000 × 1,000 | rows expired, `ttl=1`, `expiring=0.1` | 2458 (2158 to 2675) | 514 (458 to 537) | 1560 (1451 to 1693) | 3.0 |
+| 2,000,000 × 1 | few rows deleted, `deleted=0.001` | 3593 (3534 to 4087) | 520 (490 to 546) | 3192 (3183 to 3293) | 6.1 |
+| 2,000 × 1,000 | few rows deleted, `deleted=0.001` | 2159 (2007 to 2730) | 244 (222 to 367) | 1784 (1711 to 1889) | 7.3 |
+| 2,000,000 × 1 | few cells deleted, `deletedCells=0.001` | 3582 (3505 to 4601) | 508 (501 to 586) | 3678 (3385 to 4060) | 7.2 |
+| 2,000 × 1,000 | few cells deleted, `deletedCells=0.001` | 1860 (1714 to 2192) | 210 (187 to 269) | 1463 (1437 to 1963) | 7.0 |
+
+#### Compactions of sstables without deletions
+
+Of 4,000,000 rows; the first four lines and the last but one are of several trials each, in turns:
+
+| partitions × rows of the result | each sstable has | before | after |
+|---|---|---|---|
+| 1,000,000 × 1 | the same rows (`overlap=1`) | 732 (695 to 849) | 733 (704 to 780) |
+| 4,000 × 250 | the same rows | 460 (431 to 542) | 462 (427 to 526) |
+| 2,500,000 × 1 | half of the rows of the one before it (`overlap=0.5`) | 971 (935 to 1097) | 980 (946 to 1046) |
+| 4,000 × 625 | half of the rows of the one before it | 492 (480 to 566) | 493 (463 to 543) |
+| 4,000,000 × 1 | partitions of all tokens | 648 (605 to 682) | 603 (598 to 694) |
+| 4,000 × 1,000 | a run of the rows of every partition | 240 (200 to 360) | 204 (200 to 234) |
+| 4,000,000 × 1 | a range of tokens (`separateRanges`) | 209 (205 to 210) | 209 (205 to 213) |
+| 4,000 × 1,000 | partitions of all tokens (`separatePartitions`) | 150 (141 to 265) | 148 (138 to 226) |
+| 4,000 × 1,000 | a range of tokens | 76 (75 to 90) | 76 (72 to 98) |
+
+#### With assertions
+
+| partitions × rows | each sstable has | after | bti, cursors |
+|---|---|---|---|
+| 2,000,000 × 1 | rows deleted, `deleted=0.1` | 431 (429 to 474) | 3585 (3427 to 3856) |
+| 2,000 × 1,000 | rows deleted, `deleted=0.1` | 383 (366 to 434) | 1483 (1426 to 1790) |
+| 2,000,000 × 1 | a map in every row, `mapEntries=3` | 591 (584 to 633) | 7018 (6945 to 7476) |
+| 2,000,000 × 1 | cells deleted, `deletedCells=0.1`, `gcGraceSeconds=0` | 603 (588 to 651) | 3496 (3482 to 3735) |
+| 2,000 × 1,000 | rows deleted, `deleted=0.1`, `gcGraceSeconds=0` | 483 (443 to 496) | 1452 (1419 to 1569) |
+| 2,000 × 1,000 | rows that expire later, `ttl=864000` | 156 (122 to 238) | 1754 (1544 to 2141) |
+
+#### The size of what is written
+
+The data file, bytes, and for `bti` also the partition and row indexes:
+
+| partitions × rows | each sstable has | before | after | bti |
+|---|---|---|---|---|
+| 2,000,000 × 1 | rows deleted, `deleted=0.1` | 114,730,770 | 106,617,882 | 94,850,408 + 16,825,403 |
+| 2,000 × 1,000 | rows deleted, `deleted=0.1` | 53,004,939 | 52,976,267 | 48,923,888 + 183,590 |
+| 2,000 × 1,000 | the same in ranges of 25 rows, `rowsPerDeletion=25` | 47,210,354 | 48,588,304 | 46,497,179 + 183,590 |
+| 2,000,000 × 1 | a map in every row, `mapEntries=3` | 277,733,154 | 254,307,092 | 221,935,534 + 16,928,574 |
+| 2,000 × 1,000 | a map in every row, `mapEntries=3` | 303,651,620 | 303,651,626 | 175,990,422 + 446,197 |
+| 2,000 × 250 | the same with the same rows, `overlap=1` | 65,873,154 | 65,873,160 | 44,046,000 + 188,901 |
+| 2,000,000 × 1 | rows that expire later, `ttl=864000` | 121,966,370 | 113,736,730 | 99,921,076 + 16,833,595 |
+| 2,000 × 1,000 | rows that expire later, `ttl=864000` | 51,092,010 | 51,338,569 | 53,965,136 + 199,069 |
+| 2,000,000 × 1 | rows that have all expired and become tombstones, `ttl=1` | 97,045,274 | 93,304,850 | 85,917,296 + 16,804,923 |
+| 2,000 × 1,000 | rows that have all expired and become tombstones, `ttl=1` | 35,476,750 | 35,202,576 | 39,980,469 + 169,163 |
+| 2,000,000 × 1 | rows deleted, `deleted=0.1`, `gcGraceSeconds=0` | 105,262,882 | 99,836,938 | 88,702,721 + 15,492,661 |
+| 2,000 × 1,000 | rows deleted, `deleted=0.1`, `gcGraceSeconds=0` | 49,390,783 | 49,376,352 | 46,212,666 + 182,589 |
+
+#### Where the time goes
+
+From CPU profiles of the compaction thread (async-profiler, 1 ms):
+
+- A tenth of the rows of single-row partitions deleted, nothing purged, 0.23 µs per row: 64% to merge the branches (7%
+  for the payloads), 16% to merge the filters, 9% to find where the branches begin, 4% to write the nodes above them.
+- The same with wide partitions, 0.20 µs per row: 67% to merge the branches (14% for the payloads), 15% to walk what is
+  above them, in the partitions and in their deletion branches, 9% to write the nodes there.
+- A thousandth of the cells of wide partitions deleted and the deletions purged, 0.11 µs per row: 34% to scan for what
+  changes, 29% to merge the branches that have it, 11% to walk what is above them, 8% to write the nodes there.
+- Single-row partitions whose rows have all expired, 0.67 µs per row: 83% to merge the branches (24% for the payloads),
+  6% for scans.
+
+#### Observations
+
+- As long as nothing can be purged, a row that only one sstable has takes about the same time in sstables with
+  deletions and expiring rows as in ones without. Rows with a map gain the most: writing one deletes the map that was
+  there before, so that every partition has a deletion branch.
+- The gain is smallest where every row changes, i.e. where all have expired, and where single-row partitions are purged:
+  the branches that are otherwise copied at once have about 30 partitions, and nearly all of them one that goes.
+- To find that something needs no purge takes a scan of it. With a thousandth of the cells deleted, single-row
+  partitions took 348 ms (335 to 435) while the deletions were too young to be purged and 541 (514 to 593) when they
+  were not, and wide partitions 233 (129 to 267) and 243 (197 to 388). With as many rows deleted it was 389 (336 to 452)
+  and 527 (508 to 609), and 253 (206 to 304) and 293 (248 to 400). (Three trials of three iterations each, in turns.)
+  Statistics for the branches of a trie, which would tell where there is nothing to purge, could save no more than that.
+- The checks for deletions made merges of sstables without any 1 to 4% slower. That nearly all nodes of what is merged
+  are now written to its array without calls to an output took as much off them.
+- With a map in every row, a third of the data file of wide partitions is padding: 49.7 of the 151.8 bytes per row.
+- Not covered, and as slow as before: sstables that lack a column of the result, several versions of the same counter,
+  merges in counter tables with deletions, and tables with a row cache if something may be purged.
+
 ### 2026-12-27: overwritten rows merged as they are stored
 
 The format as of "Merge rows and cells in trie compactions without deserializing them". What changed since the entry
