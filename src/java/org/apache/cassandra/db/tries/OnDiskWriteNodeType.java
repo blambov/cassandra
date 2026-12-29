@@ -19,6 +19,9 @@
 package org.apache.cassandra.db.tries;
 
 import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.utils.vint.VIntCoding;
@@ -202,6 +205,8 @@ abstract class OnDiskWriteNodeType
 
     static class Sparse extends OnDiskWriteNodeType
     {
+        private static final VarHandle LITTLE_ENDIAN = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+
         Sparse(int bytesPerPointer)
         {
             super((0b10 << 6) | (bytesPerPointer - 1));
@@ -225,6 +230,25 @@ abstract class OnDiskWriteNodeType
             for (int i = 0; i < count; ++i)
                 out.writeByte(transitions[i]);
             out.writeByte(bits | ((count - 2) << SHIFT_SPARSE_LENGTH));
+        }
+
+        /// Writes the same into an array that has the children too, for positions that are indexes in it. The node is
+        /// written from the index `start` on. Returns the index where it ends.
+        int writeChildren(byte[] out, int start, long[] positions, byte[] transitions, int count)
+        {
+            int index = start;
+            int bytesPerPointer = bpp();
+            for (int i = 0; i < count - 1; ++i)
+            {
+                // The top byte goes last, see writeReversedSized. What is written after it is inside the node, and is
+                // overwritten by what belongs there.
+                LITTLE_ENDIAN.set(out, index, start - (int) positions[i]);
+                index += bytesPerPointer;
+            }
+            for (int i = 0; i < count; ++i)
+                out[index++] = transitions[i];
+            out[index++] = (byte) (bits | ((count - 2) << SHIFT_SPARSE_LENGTH));
+            return index;
         }
 
         @Override

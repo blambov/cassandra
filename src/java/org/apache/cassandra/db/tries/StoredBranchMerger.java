@@ -1025,6 +1025,13 @@ public abstract class StoredBranchMerger
         int size = type.sizeChildren(children);
         if (!hasRoom(size))
             return false;
+        if (type instanceof OnDiskWriteNodeType.Sparse)
+        {
+            // Nearly all nodes are of this type, and the calls to write their few bytes to the output take longer than
+            // everything else that is done for them.
+            outEnd = ((OnDiskWriteNodeType.Sparse) type).writeChildren(out, outEnd, level.positions, level.transitions, children);
+            return true;
+        }
         output.moveTo(outEnd);
         type.writeChildren(output, level.positions, level.transitions, children, outEnd);
         outEnd += size;

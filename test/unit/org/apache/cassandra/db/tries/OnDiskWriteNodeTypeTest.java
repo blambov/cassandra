@@ -196,6 +196,8 @@ public class OnDiskWriteNodeTypeTest
             type.writeChildren(out, positions, transitions, count, base);
             long root = out.position();
             assertEquals(message, type.sizeChildren(count), root - base);
+            if (type instanceof OnDiskWriteNodeType.Sparse)
+                checkWritingToArray(message, (OnDiskWriteNodeType.Sparse) type, out, positions, transitions, count, (int) base);
 
             // A dense node lists the first child like the others. All other types need it, or a relay to it, to end
             // where they start.
@@ -226,6 +228,18 @@ public class OnDiskWriteNodeTypeTest
             }
             return type;
         }
+    }
+
+    /// Checks that a node that is written into an array is the one that was written to the output, which ends with it, and
+    /// that nothing but the node is written, nor anything else of the array needed: it ends with the node.
+    private static void checkWritingToArray(String message, OnDiskWriteNodeType.Sparse type, DataOutputBuffer out,
+                                            long[] positions, byte[] transitions, int count, int start)
+    {
+        byte[] expected = Arrays.copyOf(out.getData(), out.getLength());
+        byte[] written = expected.clone();
+        Arrays.fill(written, start, written.length, (byte) 0x55);
+        assertEquals(message, written.length, type.writeChildren(written, start, positions, transitions, count));
+        assertArrayEquals(message, expected, written);
     }
 
     private static List<String> entries(Trie<Integer> trie, Direction direction)
