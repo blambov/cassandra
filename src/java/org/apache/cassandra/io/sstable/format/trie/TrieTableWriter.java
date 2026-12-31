@@ -132,7 +132,8 @@ import static com.google.common.base.Preconditions.checkState;
 ///   cannot be completed: a scrub that writes this format fails if it comes across such a partition, rather than
 ///   produce an sstable with part of one.
 /// - Opening the sstable before it is complete ([#openEarly]): nothing of a trie can be read before its root is
-///   written, which is the last thing written. A completed sstable is opened early ([#openFinalEarly]).
+///   written, which is the last thing written. A completed sstable can be opened before the operation that writes it
+///   ends ([#openFinalEarly]).
 /// - The guardrails on the sizes of partitions and collections, which the writers of the row formats apply.
 public class TrieTableWriter extends SSTableWriter
 {
@@ -451,7 +452,7 @@ public class TrieTableWriter extends SSTableWriter
     @Override
     public void openEarly(Consumer<SSTableReader> doWhenReady)
     {
-        // Nothing of the trie can be read before its root is written, which is the last thing written.
+        throw new UnsupportedOperationException("Trie sstables cannot be opened before they are complete: " + descriptor);
     }
 
     @Override

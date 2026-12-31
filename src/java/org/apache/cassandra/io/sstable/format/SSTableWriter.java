@@ -262,6 +262,8 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
      * was already prepared but hasn't reached readiness yet).
      * <p>
      * Uses callback instead of future because preparation and callback happen on the same thread.
+     * <p>
+     * Not supported by the writers of formats that do not have {@link SSTableFormat#supportsOpeningIncompleteSSTables()}.
      */
 
     public abstract void openEarly(Consumer<SSTableReader> doWhenReady);

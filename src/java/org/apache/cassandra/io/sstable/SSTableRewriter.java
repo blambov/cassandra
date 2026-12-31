@@ -65,6 +65,21 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
     @VisibleForTesting
     public static boolean disableEarlyOpeningForTests = false;
 
+    /** The {@link #preemptiveOpenInterval} for opening nothing before the whole operation is complete. */
+    private static final long NEVER_OPEN_EARLY = Long.MAX_VALUE;
+
+    /**
+     * The {@link #preemptiveOpenInterval} for opening each sstable when it is complete, but not before that, as no
+     * sstable gets to this size.
+     */
+    @VisibleForTesting
+    static final long OPEN_COMPLETED_EARLY = Long.MAX_VALUE - 1;
+
+    /**
+     * The amount of data after which the sstable that is being written is opened (again) for reads to use what has been
+     * written of it. Each sstable is also opened when it is complete, which is before the operation is, unless this is
+     * {@link #NEVER_OPEN_EARLY}.
+     */
     private final long preemptiveOpenInterval;
     private final long maxAge;
     private long repairedAt = -1;
@@ -124,7 +139,9 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
     {
         long interval = DatabaseDescriptor.getSSTablePreemptiveOpenIntervalInMiB() * (1L << 20);
         if (disableEarlyOpeningForTests || !shouldOpenEarly || interval < 0)
-            interval = Long.MAX_VALUE;
+            return NEVER_OPEN_EARLY;
+        if (!DatabaseDescriptor.getSelectedSSTableFormat().supportsOpeningIncompleteSSTables())
+            return OPEN_COMPLETED_EARLY;
         return interval;
     }
 
@@ -277,7 +294,7 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
      */
     private void moveStarts(DecoratedKey lowerbound)
     {
-        if (transaction.isOffline() || preemptiveOpenInterval == Long.MAX_VALUE)
+        if (transaction.isOffline() || preemptiveOpenInterval == NEVER_OPEN_EARLY)
             return;
 
         for (SSTableReader sstable : transaction.originals())
@@ -342,7 +359,7 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
 
         // Open fully completed sstables early. This is also required for the final sstable in a set (where newWriter
         // is null) to permit the compilation of a canonical set of sstables (see View.select).
-        if (preemptiveOpenInterval != Long.MAX_VALUE)
+        if (preemptiveOpenInterval != NEVER_OPEN_EARLY)
         {
             // Unlike the periodic early open in maybeReopenEarly, a failure here is fatal for the operation: the
             // next writer's early opens will move the starts of the originals past the end of this sstable, so its

@@ -117,6 +117,13 @@ public interface SSTableFormat<R extends SSTableReader, W extends SSTableWriter>
     boolean supportsStreaming();
 
     /**
+     * Whether what has been written of an sstable of this format can be read before the sstable is complete, i.e.
+     * whether its writers support {@link SSTableWriter#openEarly}. If not, the results of an operation are only opened
+     * before its end when they are complete ({@link SSTableWriter#openFinalEarly()}).
+     */
+    boolean supportsOpeningIncompleteSSTables();
+
+    /**
      * Whether the partitions of the sstables of this format are at positions of the data file that they can be read
      * from (see {@link KeyReader#dataPosition()}). If not, there are none to give to the observers of the writers
      * ({@link SSTableFlushObserver#needsPositions()}), and the readers refuse to read at a position.

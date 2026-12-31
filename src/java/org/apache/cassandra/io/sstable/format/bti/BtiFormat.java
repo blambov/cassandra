@@ -230,6 +230,12 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     }
 
     @Override
+    public boolean supportsOpeningIncompleteSSTables()
+    {
+        return true;
+    }
+
+    @Override
     public boolean hasPartitionPositions()
     {
         return true;

@@ -94,6 +94,7 @@ public class EarlyOpenIterationTest extends CQLTester
         AtomicInteger opened = new AtomicInteger(0);
         assertEquals(1, cfs.getLiveSSTables().size());
         SSTableReader source = cfs.getLiveSSTables().iterator().next();
+        long openInterval = format.supportsOpeningIncompleteSSTables() ? 100L << 10 : SSTableRewriter.OPEN_COMPLETED_EARLY;
 
         Consumer<Iterable<SSTableReader>> consumer = current -> {
             for (SSTableReader s : current)
@@ -114,7 +115,7 @@ public class EarlyOpenIterationTest extends CQLTester
                      super.checkpoint();
                  }
              };
-             SSTableRewriter writer = new SSTableRewriter(txn, 1000, 100L << 10, false))
+             SSTableRewriter writer = new SSTableRewriter(txn, 1000, openInterval, false))
         {
             writer.switchWriter(SSTableWriterTestBase.getWriter(format, cfs, cfs.getDirectories().getDirectoryForNewSSTables(), txn));
             try (var iter = source.getScanner())

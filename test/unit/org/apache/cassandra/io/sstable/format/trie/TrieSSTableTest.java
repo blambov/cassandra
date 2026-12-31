@@ -88,6 +88,7 @@ import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.SSTableWriterTestBase;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -111,6 +112,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /// Tests of the trie sstable format as the format selected for a node: written by flushes and compactions through
 /// the interfaces every sstable is written through, and read by queries, scans and compactions.
@@ -180,6 +182,7 @@ public class TrieSSTableTest extends CQLTester
             boolean dataFileOfRows = !TrieFormat.is(format);
             assertEquals(format.name(), dataFileOfRows, format.supportsCursorCompaction());
             assertEquals(format.name(), dataFileOfRows, format.supportsStreaming());
+            assertEquals(format.name(), dataFileOfRows, format.supportsOpeningIncompleteSSTables());
             assertEquals(format.name(), dataFileOfRows, format.hasPartitionPositions());
         }
     }
@@ -590,8 +593,8 @@ public class TrieSSTableTest extends CQLTester
         assertThat(results.get(5)).isDeepEqualTo(results.get(2));
     }
 
-    /// Enough data for the trie to take many pages, with partitions that are larger than a page among them, and a
-    /// compaction that opens its result early, which moves the start of its sources as it goes.
+    /// Enough data for the trie to take many pages, with partitions that are larger than a page among them, a reader
+    /// whose start is moved, and a compaction that would open what it has written early if it could.
     @Test
     public void testManyPagesAndEarlyOpen() throws Throwable
     {
@@ -675,8 +678,9 @@ public class TrieSSTableTest extends CQLTester
             moved.selfRef().release();
         }
 
+        // A compaction of more data than the interval after which it would open what has been written of its result.
         int openInterval = DatabaseDescriptor.getSSTablePreemptiveOpenIntervalInMiB();
-        DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(1);
+        DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(0);
         try
         {
             compact();
@@ -729,6 +733,80 @@ public class TrieSSTableTest extends CQLTester
         finally
         {
             moved.selfRef().release();
+        }
+    }
+
+    /// The sstables that an operation completes before its end are opened then, unless early opening is disabled. The
+    /// one that is being written never is.
+    @Test
+    public void testOnlyCompletedSSTablesAreOpenedEarly() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        int partitions = 40;
+        int partitionsPerSSTable = 15;
+        for (int pk = 0; pk < partitions; ++pk)
+            for (int ck = 0; ck < 5; ++ck)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, "v".repeat(2000) + pk);
+        Object[][] all = getRows(execute("SELECT * FROM %s"));
+        flushToTrie();
+
+        int openInterval = DatabaseDescriptor.getSSTablePreemptiveOpenIntervalInMiB();
+        try
+        {
+            // the smallest interval, for which other formats open what has been written before each partition
+            for (int interval : new int[]{ -1, 0 })
+            {
+                DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(interval);
+                SSTableReader source = liveSSTables().iterator().next();
+                List<DecoratedKey> keys = new ArrayList<>();
+                try (LifecycleTransaction txn = cfs.getTracker().tryModify(source, OperationType.COMPACTION);
+                     ISSTableScanner scanner = source.getScanner();
+                     SSTableRewriter rewriter = SSTableRewriter.construct(cfs, txn, false, 1000))
+                {
+                    for (int i = 0; i < partitions; ++i)
+                    {
+                        if (i % partitionsPerSSTable == 0)
+                            rewriter.switchWriter(SSTableWriterTestBase.getWriter(TrieFormat.getInstance(), cfs, cfs.getDirectories().getDirectoryForNewSSTables(), txn));
+                        try (UnfilteredRowIterator partition = scanner.next())
+                        {
+                            keys.add(partition.partitionKey());
+                            rewriter.append(partition);
+                        }
+
+                        List<SSTableReader> live = new ArrayList<>(liveSSTables());
+                        live.sort(SSTableReader.firstKeyComparator);
+                        int completed = interval < 0 ? 0 : i / partitionsPerSSTable;
+                        assertEquals("Live sstables after " + i, completed + 1, live.size());
+                        for (int j = 0; j < completed; ++j)
+                        {
+                            assertEquals(SSTableReader.OpenReason.EARLY, live.get(j).openReason);
+                            assertEquals(keys.get(j * partitionsPerSSTable), live.get(j).getFirst());
+                            assertEquals(keys.get((j + 1) * partitionsPerSSTable - 1), live.get(j).getLast());
+                        }
+                        // what has been written elsewhere is no longer read from the source
+                        SSTableReader rest = live.get(completed);
+                        assertEquals(source, rest);
+                        assertEquals(completed == 0 ? SSTableReader.OpenReason.NORMAL : SSTableReader.OpenReason.MOVED_START, rest.openReason);
+                        assertEquals(keys.get(completed * partitionsPerSSTable), rest.getFirst());
+                        if (i % 7 == 0)
+                            assertRows(execute("SELECT * FROM %s"), all);
+                    }
+                    rewriter.finish();
+                }
+                assertEquals(3, liveSSTables().size());
+                assertTrieSSTables(liveSSTables());
+                for (SSTableReader sstable : liveSSTables())
+                    assertEquals(SSTableReader.OpenReason.NORMAL, sstable.openReason);
+                assertRows(execute("SELECT * FROM %s"), all);
+                compact();
+                assertEquals(1, liveSSTables().size());
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(openInterval);
         }
     }
 
@@ -837,6 +915,17 @@ public class TrieSSTableTest extends CQLTester
         {
             assertThatThrownBy(() -> TrieFormat.getInstance().getScrubber(cfs, txn, new OutputHandler.LogOutput(), IScrubber.options().build()))
             .isInstanceOf(UnsupportedOperationException.class);
+        }
+
+        // nothing can be read of an sstable that is not complete
+        try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata);
+             ISSTableScanner scanner = sstable.getScanner();
+             UnfilteredRowIterator partition = scanner.next())
+        {
+            SSTableWriter writer = SSTableWriterTestBase.getWriter(TrieFormat.getInstance(), cfs, cfs.getDirectories().getDirectoryForNewSSTables(), txn);
+            writer.append(partition);
+            assertThatThrownBy(() -> writer.openEarly(reader -> fail("Opened " + reader))).isInstanceOf(UnsupportedOperationException.class);
+            writer.abort();
         }
 
         // streaming sends sections of the data file

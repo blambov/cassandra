@@ -17,6 +17,8 @@ package org.apache.cassandra.io.sstable.format.trie;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -30,6 +32,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.sai.SAITester;
@@ -44,6 +47,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.notifications.INotificationConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -393,6 +397,71 @@ public class TrieSSTableIndexTest extends SAITester
         }
     }
 
+    /// Queries while an operation has completed some of its sstables, and after it is completed or aborted.
+    @Test
+    public void testOperationWithSeveralResults() throws Throwable
+    {
+        String[] indexed = INDEXED.toArray(String[]::new);
+        createTableOfVersion(Version.LATEST);
+        INDEXED.forEach(this::index);
+        write(0);
+        write(1);
+        flush();
+
+        for (boolean complete : new boolean[]{ false, true })
+        {
+            rewrite(complete, () -> checkQueries(indexed));
+            checkQueries(indexed);
+            checkSSTables(complete ? 3 : 1, TrieFormat.getInstance(), Version.LATEST);
+        }
+        compact();
+        checkQueries(indexed);
+    }
+
+    /// Compactions that split their result, one after the other, which opens the parts as they are completed, and in
+    /// parallel, which does not allow opening any before the end.
+    @Test
+    public void testCompactionWithSeveralResults() throws Throwable
+    {
+        String[] indexed = INDEXED.toArray(String[]::new);
+        SAIUtil.setCurrentVersion(Version.LATEST);
+        int openInterval = DatabaseDescriptor.getSSTablePreemptiveOpenIntervalInMiB();
+        DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(0);
+        try
+        {
+            for (boolean parallel : new boolean[]{ false, true })
+            {
+                createTable(TABLE + " WITH compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '4', " +
+                            "'min_sstable_size': '0B', 'parallelize_output_shards': '" + parallel + "'}");
+                disableCompaction();
+                INDEXED.forEach(this::index);
+                for (int part = 0; part < 3; ++part)
+                {
+                    write(part);
+                    flush();
+                }
+                Set<SSTableReader.OpenReason> openReasons = Collections.synchronizedSet(EnumSet.noneOf(SSTableReader.OpenReason.class));
+                INotificationConsumer listener = (notification, sender) -> {
+                    for (SSTableReader sstable : liveSSTables())
+                        openReasons.add(sstable.openReason);
+                };
+                Tracker tracker = getCurrentColumnFamilyStore().getTracker();
+                tracker.subscribe(listener);
+                compact();
+                tracker.unsubscribe(listener);
+                checkQueries(indexed);
+                checkSSTables(4, TrieFormat.getInstance(), Version.LATEST);
+                assertEquals(parallel ? EnumSet.of(SSTableReader.OpenReason.NORMAL)
+                                      : EnumSet.of(SSTableReader.OpenReason.NORMAL, SSTableReader.OpenReason.EARLY, SSTableReader.OpenReason.MOVED_START),
+                             openReasons);
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSSTablePreemptiveOpenIntervalInMiB(openInterval);
+        }
+    }
+
     /// An index that is built when what is written elsewhere is no longer read from an sstable has all of it, as the
     /// operation that writes it can still be aborted.
     @Test
@@ -405,7 +474,7 @@ public class TrieSSTableIndexTest extends SAITester
             write(1);
             flush();
             boolean[] indexed = new boolean[1];
-            rewriteAndAbort(() -> {
+            rewrite(false, () -> {
                 if (indexed[0])
                     return;
                 assertThat(liveSSTables()).anyMatch(sstable -> sstable.openReason == SSTableReader.OpenReason.MOVED_START);
@@ -418,10 +487,11 @@ public class TrieSSTableIndexTest extends SAITester
         }
     }
 
-    /// Writes the only sstable of the table as three, opened as they are completed, and then aborts the operation.
+    /// Writes the only sstable of the table as three, opened as they are completed.
     ///
+    /// @param complete whether the operation is completed; aborted if not
     /// @param whenOpened run after each time that one of them has been opened
-    private void rewriteAndAbort(CheckedFunction whenOpened) throws Throwable
+    private void rewrite(boolean complete, CheckedFunction whenOpened) throws Throwable
     {
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         SSTableReader source = liveSSTables().iterator().next();
@@ -446,7 +516,10 @@ public class TrieSSTableIndexTest extends SAITester
                     rewriter.append(partition);
                 }
             }
-            rewriter.abort();
+            if (complete)
+                rewriter.finish();
+            else
+                rewriter.abort();
         }
     }
 

@@ -243,6 +243,12 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
     }
 
     @Override
+    public boolean supportsOpeningIncompleteSSTables()
+    {
+        return true;
+    }
+
+    @Override
     public boolean hasPartitionPositions()
     {
         return true;

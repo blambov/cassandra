@@ -79,6 +79,9 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 ///   the oldest version (`aa`, the later ones do not store positions), scrub and verify, compaction by sstable cursors
 ///   (which falls back to iterators when one of its sources is of this format), and the garbage collection of
 ///   overlapping tombstones.
+/// - Nothing of it can be read before it is complete. An operation that splits what it writes into several sstables
+///   still opens each one when it is done with it, unless early opening is disabled for the operation (see
+///   [org.apache.cassandra.io.sstable.SSTableRewriter]).
 ///
 /// The format is never the one a node selects by default, and is not registered when a storage compatibility mode is
 /// in effect ([org.apache.cassandra.utils.StorageCompatibilityMode#allowsSstableFormat]): no earlier release reads it.
@@ -221,6 +224,13 @@ public class TrieFormat extends AbstractSSTableFormat<TrieTableReader, TrieTable
     public boolean supportsStreaming()
     {
         // What is sent of an sstable is sections of its data file, for the receiver to read as partitions.
+        return false;
+    }
+
+    @Override
+    public boolean supportsOpeningIncompleteSSTables()
+    {
+        // Nothing of the trie can be read before its root is written, which is the last thing written.
         return false;
     }
 
