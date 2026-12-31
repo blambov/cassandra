@@ -1265,6 +1265,19 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     }
 
     /**
+     * A scanner over all that the data file has, as it was written. Unlike {@link #getScanner()}, this includes what
+     * precedes a moved start ({@link OpenReason#MOVED_START}) and the data of columns that have been dropped since. The
+     * rows are thus the ones that the observers of the writer were given, whatever happens to the sstable or the table.
+     * <p>
+     * Only for formats whose partitions cannot be read at their positions, see
+     * {@link SSTableFormat#hasPartitionPositions()}.
+     */
+    public ISSTableScanner getDataFileScanner()
+    {
+        throw new UnsupportedOperationException("Partitions of " + descriptor.getFormat().name() + " sstables are read at their positions: " + descriptor);
+    }
+
+    /**
      * Create a {@link FileDataInput} for the data file of the sstable represented by this reader. This method returns
      * a newly opened resource which must be closed by the caller.
      *

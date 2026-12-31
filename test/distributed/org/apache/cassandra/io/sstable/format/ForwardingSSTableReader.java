@@ -339,6 +339,12 @@ public abstract class ForwardingSSTableReader extends SSTableReader
     }
 
     @Override
+    public ISSTableScanner getDataFileScanner()
+    {
+        return delegate.getDataFileScanner();
+    }
+
+    @Override
     public UnfilteredPartitionIterator partitionIterator(ColumnFilter columns, DataRange dataRange, SSTableReadsListener listener)
     {
         return delegate.partitionIterator(columns, dataRange, listener);

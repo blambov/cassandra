@@ -28,6 +28,7 @@ import java.util.TreeMap;
 import java.util.function.IntConsumer;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.Iterators;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -688,6 +689,47 @@ public class TrieSSTableTest extends CQLTester
         assertTrieSSTables(liveSSTables());
         assertRows(execute("SELECT * FROM %s"), all);
         assertEquals(partitions, liveSSTables().iterator().next().estimatedKeys());
+    }
+
+    /// What is no longer read from an sstable, because its start has been moved or a column has been dropped, is still
+    /// there for a scan of its data file.
+    @Test
+    public void testScanOfDataFile() throws Throwable
+    {
+        createTable(TABLE);
+        disableCompaction();
+        populate();
+        TrieTableReader sstable = flushToTrie();
+        List<String> all = scan(sstable.getScanner());
+        List<String> rows = rowKeys(sstable.getScanner());
+        assertSameContent("Unchanged", all, scan(sstable.getDataFileScanner()));
+
+        DecoratedKey middle;
+        try (KeyIterator keys = sstable.keyIterator())
+        {
+            Iterators.advance(keys, 10);
+            middle = keys.next();
+        }
+        SSTableReader moved = sstable.cloneWithNewStart(middle);
+        try
+        {
+            List<String> rest = scan(moved.getScanner());
+            assertTrue(rest.size() < all.size());
+            assertSameContent("Moved start", all.subList(all.size() - rest.size(), all.size()), rest);
+            assertSameContent("Moved start", all, scan(moved.getDataFileScanner()));
+
+            // rows and static rows that have nothing else
+            execute("ALTER TABLE %s DROP v");
+            execute("ALTER TABLE %s DROP s");
+            assertThat(rows).containsAll(rowKeys(sstable.getScanner()));
+            assertThat(rowKeys(sstable.getScanner())).hasSizeLessThan(rows.size() - 20);
+            assertSameContent("Dropped columns", all, scan(sstable.getDataFileScanner()));
+            assertSameContent("Dropped columns and moved start", all, scan(moved.getDataFileScanner()));
+        }
+        finally
+        {
+            moved.selfRef().release();
+        }
     }
 
     /// The number of items [#scan] lists for the partitions between the two keys, both included.
@@ -1930,8 +1972,13 @@ public class TrieSSTableTest extends CQLTester
     /// Everything the scanner of the sstable presents, as text.
     private static List<String> scan(SSTableReader sstable)
     {
+        return scan(sstable.getScanner());
+    }
+
+    private static List<String> scan(ISSTableScanner sstableScanner)
+    {
         List<String> content = new ArrayList<>();
-        try (ISSTableScanner scanner = sstable.getScanner())
+        try (ISSTableScanner scanner = sstableScanner)
         {
             while (scanner.hasNext())
             {

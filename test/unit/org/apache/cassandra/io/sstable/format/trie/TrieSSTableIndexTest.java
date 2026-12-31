@@ -30,9 +30,14 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.io.sstable.ISSTableScanner;
+import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.SSTableWriterTestBase;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -45,8 +50,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
-/// Storage-attached indexes on trie sstables, which are built from the rows that a flush or a compaction gives to the
-/// writer of an sstable.
+/// Storage-attached indexes on trie sstables. They are built from the rows that a flush or a compaction gives to the
+/// writer of an sstable, or by scanning an sstable that is there already. Both must number the rows of the sstable in
+/// the same way, as an index that is built later uses the primary keys written for the ones before it.
 public class TrieSSTableIndexTest extends SAITester
 {
     private static final String TABLE = "CREATE TABLE %s (pk int, ck int, s int static, v int, t text, m map<int, int>, PRIMARY KEY (pk, ck))";
@@ -86,6 +92,12 @@ public class TrieSSTableIndexTest extends SAITester
         assertTrue(versions.remove(Version.AA));
         assertThat(versions).contains(Version.BA, Version.LATEST);
         return versions;
+    }
+
+    /// The first and last of [#versions], which write the primary keys differently.
+    private static List<Version> mainVersions()
+    {
+        return Arrays.asList(Version.BA, Version.LATEST);
     }
 
     private void createTableOfVersion(Version version)
@@ -213,6 +225,154 @@ public class TrieSSTableIndexTest extends SAITester
         }
     }
 
+    /// Indexes that are built from sstables that are there already.
+    @Test
+    public void testExistingSSTables() throws Throwable
+    {
+        String[] indexed = INDEXED.toArray(String[]::new);
+        for (Version version : mainVersions())
+        {
+            createTableOfVersion(version);
+            for (int part = 0; part < 2; ++part)
+            {
+                write(part);
+                flush();
+            }
+
+            // One by one: all but the first use the primary keys that were written with it.
+            for (int i = 0; i < indexed.length; ++i)
+            {
+                index(indexed[i]);
+                checkQueries(Arrays.copyOf(indexed, i + 1));
+            }
+            checkSSTables(2, TrieFormat.getInstance(), version);
+
+            rebuildTableIndexes();
+            checkQueries(indexed);
+            compact();
+            checkQueries(indexed);
+            checkSSTables(1, TrieFormat.getInstance(), version);
+        }
+    }
+
+    /// Indexes that are added to sstables written with another one use the primary keys written with it, and remain
+    /// usable when that one is rebuilt, which writes the primary keys again.
+    @Test
+    public void testIndexesAddedLater() throws Throwable
+    {
+        String[] indexed = INDEXED.toArray(String[]::new);
+        for (Version version : mainVersions())
+        {
+            createTableOfVersion(version);
+            String first = index(indexed[0]);
+            for (int part = 0; part < 2; ++part)
+            {
+                write(part);
+                flush();
+            }
+            for (boolean compacted : new boolean[]{ false, true })
+            {
+                long longAgo = 1_000_000_000_000L;
+                for (File marker : primaryKeyMarkers())
+                    assertTrue(marker.trySetLastModified(longAgo));
+
+                List<String> added = new ArrayList<>();
+                for (String column : INDEXED.subList(1, INDEXED.size()))
+                    added.add(index(column));
+                checkQueries(indexed);
+                assertThat(primaryKeyMarkers()).allMatch(marker -> marker.lastModified() == longAgo);
+
+                rebuildIndexes(first);
+                checkQueries(indexed);
+                assertThat(primaryKeyMarkers()).noneMatch(marker -> marker.lastModified() == longAgo);
+                checkSSTables(compacted ? 1 : 2, TrieFormat.getInstance(), version);
+
+                for (String index : added)
+                    dropIndex("DROP INDEX %s." + index);
+                if (!compacted)
+                    compact();
+            }
+        }
+    }
+
+    /// The files that were written when the primary keys for the indexes of each sstable were complete.
+    private List<File> primaryKeyMarkers()
+    {
+        List<File> markers = new ArrayList<>();
+        for (SSTableReader sstable : liveSSTables())
+        {
+            File marker = loadDescriptor(sstable, getCurrentColumnFamilyStore()).perSSTableComponents().get(IndexComponentType.GROUP_COMPLETION_MARKER).file();
+            assertTrue(marker.exists());
+            markers.add(marker);
+        }
+        assertThat(markers).isNotEmpty();
+        return markers;
+    }
+
+    /// Rows and static rows that have nothing but data of dropped columns are still in the sstable, and have a number in
+    /// the primary keys that were written with it, but the data is not to be indexed if the columns are added again.
+    @Test
+    public void testDroppedColumns() throws Throwable
+    {
+        for (Version version : mainVersions())
+        {
+            createTableOfVersion(version);
+            String first = index("v");
+            for (int pk = 0; pk < PARTITIONS; ++pk)
+            {
+                if (pk % 3 != 0)
+                    execute("UPDATE %s SET s = ? WHERE pk = ?", pk % VALUES, pk);
+                for (int ck = 0; ck < ROWS; ++ck)
+                {
+                    if (ck % 3 == 0)
+                        execute("UPDATE %s SET t = ? WHERE pk = ? AND ck = ?", "t" + ck % VALUES, pk, ck);
+                    else if (ck % 3 == 1)
+                        execute("UPDATE %s SET m = ? WHERE pk = ? AND ck = ?", map(ck % VALUES, pk), pk, ck);
+                    else
+                        execute("INSERT INTO %s (pk, ck, v, t, m) VALUES (?, ?, ?, 't1', {1: 1})", pk, ck, (pk + ck) % VALUES);
+                }
+            }
+            flush();
+
+            for (String column : new String[]{ "s", "t", "m" })
+                alterTable("ALTER TABLE %s DROP " + column);
+            assertEquals(PARTITIONS * ROWS / 3, execute("SELECT * FROM %s").size());
+            index("ck");
+            for (int i = 0; i < ROWS; ++i)
+                assertRowCount(execute("SELECT * FROM %s WHERE ck = ?", i), i % 3 == 2 ? PARTITIONS : 0);
+
+            alterTable("ALTER TABLE %s ADD t text");
+            alterTable("ALTER TABLE %s ADD m map<int, int>");
+            index("t");
+            index("KEYS(m)");
+            checkDroppedDataIsNotFound();
+            alterTable("ALTER TABLE %s ADD s int static");
+            checkDroppedDataIsNotFound();
+            checkQueries("v", "ck");
+            write(1);
+            flush();
+            index("s");
+            checkQueries(INDEXED.toArray(String[]::new));
+
+            // the primary keys are written again, and used by the others
+            rebuildIndexes(first);
+            reloadSSTableIndex();
+            checkQueries(INDEXED.toArray(String[]::new));
+            checkSSTables(2, TrieFormat.getInstance(), version);
+        }
+    }
+
+    private void checkDroppedDataIsNotFound() throws Throwable
+    {
+        for (int i = 0; i < VALUES; ++i)
+        {
+            assertEmpty(execute("SELECT * FROM %s WHERE t = ?", "t" + i));
+            assertEmpty(execute("SELECT * FROM %s WHERE m CONTAINS KEY ?", i));
+            assertRowCount(execute("SELECT * FROM %s WHERE m NOT CONTAINS KEY ?", i), PARTITIONS * ROWS / 3);
+            assertRowCount(execute("SELECT * FROM %s WHERE v >= 0 AND m NOT CONTAINS KEY ?", i), PARTITIONS * ROWS / 3);
+        }
+    }
+
     /// Compactions to and from the trie format.
     @Test
     public void testOtherFormats() throws Throwable
@@ -230,6 +390,63 @@ public class TrieSSTableIndexTest extends SAITester
             compact();
             checkQueries(indexed);
             checkSSTables(1, formats.get(part % 2), Version.LATEST);
+        }
+    }
+
+    /// An index that is built when what is written elsewhere is no longer read from an sstable has all of it, as the
+    /// operation that writes it can still be aborted.
+    @Test
+    public void testIndexOfSSTableWithMovedStart() throws Throwable
+    {
+        for (Version version : mainVersions())
+        {
+            createTableOfVersion(version);
+            write(0);
+            write(1);
+            flush();
+            boolean[] indexed = new boolean[1];
+            rewriteAndAbort(() -> {
+                if (indexed[0])
+                    return;
+                assertThat(liveSSTables()).anyMatch(sstable -> sstable.openReason == SSTableReader.OpenReason.MOVED_START);
+                index("v");
+                index("s");
+                indexed[0] = true;
+            });
+            checkQueries("v", "s");
+            checkSSTables(1, TrieFormat.getInstance(), version);
+        }
+    }
+
+    /// Writes the only sstable of the table as three, opened as they are completed, and then aborts the operation.
+    ///
+    /// @param whenOpened run after each time that one of them has been opened
+    private void rewriteAndAbort(CheckedFunction whenOpened) throws Throwable
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader source = liveSSTables().iterator().next();
+        long partitions = source.estimatedKeys();
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(source, OperationType.COMPACTION);
+             ISSTableScanner scanner = source.getScanner();
+             SSTableRewriter rewriter = SSTableRewriter.construct(cfs, txn, false, 1000))
+        {
+            for (int i = 0; scanner.hasNext(); ++i)
+            {
+                if (i % (partitions / 3 + 1) == 0)
+                {
+                    rewriter.switchWriter(SSTableWriterTestBase.getWriter(TrieFormat.getInstance(), cfs, cfs.getDirectories().getDirectoryForNewSSTables(), txn));
+                    if (i > 0)
+                    {
+                        assertThat(liveSSTables()).anyMatch(sstable -> sstable.openReason == SSTableReader.OpenReason.EARLY);
+                        whenOpened.apply();
+                    }
+                }
+                try (UnfilteredRowIterator partition = scanner.next())
+                {
+                    rewriter.append(partition);
+                }
+            }
+            rewriter.abort();
         }
     }
 
@@ -261,5 +478,39 @@ public class TrieSSTableIndexTest extends SAITester
                 }
             }
         }
+
+        // building an index of an sstable that is there already
+        createTableOfVersion(Version.AA);
+        write(0);
+        flush();
+        String index = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v"));
+        verifyInitialIndexFailed(index);
+        assertEquals(1, liveSSTables().size());
+
+        // the node is started again with another version
+        SAIUtil.setCurrentVersion(Version.LATEST);
+        simulateNodeRestart();
+        checkQueries("v");
+        checkSSTables(1, TrieFormat.getInstance(), Version.LATEST);
+    }
+
+    /// An index file that has lost its content is found when the files are validated. That only affects the indexes of
+    /// its sstable: index files and tries are read with different byte orders, through buffers that they may share.
+    @Test
+    public void testEmptyIndexFile() throws Throwable
+    {
+        createTableOfVersion(Version.LATEST);
+        index("v");
+        write(0);
+        flush();
+        Object[][] all = getRows(execute("SELECT * FROM %s"));
+
+        corruptIndexComponent(IndexComponentType.GROUP_META, CorruptionType.EMPTY_FILE);
+        reloadSSTableIndex();
+        assertThatThrownBy(() -> execute("SELECT * FROM %s WHERE v = 1")).isInstanceOf(ReadFailureException.class).hasMessageContaining("INDEX_NOT_AVAILABLE");
+        assertRows(execute("SELECT * FROM %s"), all);
+
+        rebuildTableIndexes();
+        checkQueries("v");
     }
 }

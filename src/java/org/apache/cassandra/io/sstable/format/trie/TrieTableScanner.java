@@ -59,7 +59,8 @@ public class TrieTableScanner implements ISSTableScanner
 
     /// @param dataRange what to read of each partition, null for all of it (`columns` is then not used)
     /// @param rangeIterator the ranges of keys to scan, in order and without overlap; none wraps around, but each can
-    ///                      have the minimum as its right bound to stand for no bound
+    ///                      have the minimum as its right bound to stand for no bound; a single null stands for all
+    ///                      that the data file has (see [TrieTableReader#partitions])
     TrieTableScanner(TrieTableReader sstable,
                      ColumnFilter columns,
                      DataRange dataRange,

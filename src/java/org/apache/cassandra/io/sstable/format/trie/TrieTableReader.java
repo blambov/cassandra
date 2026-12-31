@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.function.UnaryOperator;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterators;
@@ -185,9 +186,21 @@ public class TrieTableReader extends SSTableReaderWithFilter
     /// Nothing that the reader does with its partitions, which is to take iterators over their content, asks.
     private final class Partition extends TrieBackedPartition
     {
-        Partition(DecoratedKey key, DeletionAwareTrie<Object, TrieTombstoneMarker> tail, TableMetadata metadata)
+        private final TableMetadata droppedColumnsSource;
+
+        Partition(DecoratedKey key,
+                  DeletionAwareTrie<Object, TrieTombstoneMarker> tail,
+                  TableMetadata metadata,
+                  TableMetadata droppedColumnsSource)
         {
             super(key, header.columns(), header.stats(), 0, 0, tail, metadata);
+            this.droppedColumnsSource = droppedColumnsSource;
+        }
+
+        @Override
+        protected TableMetadata droppedColumnsSource()
+        {
+            return droppedColumnsSource;
         }
 
         @Override
@@ -249,7 +262,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
             }
 
             notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, EQ, updateStats, new IndexEntry(approximatePosition(key)));
-            return new Partition(key, tail, metadata());
+            TableMetadata metadata = metadata();
+            return new Partition(key, tail, metadata, metadata);
         }
         catch (UncheckedIOException e)
         {
@@ -276,16 +290,20 @@ public class TrieTableReader extends SSTableReaderWithFilter
     final class PartitionIterator extends PartitionWalk<TrieBackedPartition>
     {
         private final TableMetadata metadata = metadata();
+        private final TableMetadata droppedColumnsSource;
 
-        PartitionIterator(DeletionAwareTrie<Object, TrieTombstoneMarker> source)
+        /// @param withDroppedColumns whether to return the data of columns that have been dropped too
+        PartitionIterator(DeletionAwareTrie<Object, TrieTombstoneMarker> source, boolean withDroppedColumns)
         {
             super(source);
+            droppedColumnsSource = withDroppedColumns ? metadata.unbuild().droppedColumns(Collections.emptyMap()).build()
+                                                      : metadata;
         }
 
         @Override
         protected TrieBackedPartition mapContent(Object content, DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie, byte[] bytes, int byteLength)
         {
-            return new Partition(key(bytes, byteLength), tailTrie, metadata);
+            return new Partition(key(bytes, byteLength), tailTrie, metadata, droppedColumnsSource);
         }
     }
 
@@ -326,12 +344,15 @@ public class TrieTableReader extends SSTableReaderWithFilter
                               right.isMinimum() ? null : right.asComparableBound(!bounds.inclusiveRight()));
     }
 
-    /// The partitions in the given bounds (see [#subtrie]), in order. The iterator must be closed if it is not
-    /// exhausted.
-    PartitionIterator partitions(AbstractBounds<PartitionPosition> bounds)
+    /// The partitions in the given bounds (see [#subtrie]), in order. If the bounds are null, all that the data file has
+    /// as it was written (see [#getDataFileScanner]). The iterator must be closed if it is not exhausted.
+    PartitionIterator partitions(@Nullable AbstractBounds<PartitionPosition> bounds)
     {
+        if (bounds == null)
+            return new PartitionIterator(trie(), true);
+
         DeletionAwareTrie<Object, TrieTombstoneMarker> subtrie = subtrie(bounds);
-        return subtrie != null ? new PartitionIterator(subtrie) : null;
+        return subtrie != null ? new PartitionIterator(subtrie, false) : null;
     }
 
     /// The first key at or after the given position, or after it if `inclusive` is false. Null if there is none.
@@ -405,6 +426,12 @@ public class TrieTableReader extends SSTableReaderWithFilter
     public ISSTableScanner getScanner(Iterator<AbstractBounds<PartitionPosition>> boundsIterator)
     {
         return new TrieTableScanner(this, null, null, boundsIterator, SSTableReadsListener.NOOP_LISTENER);
+    }
+
+    @Override
+    public ISSTableScanner getDataFileScanner()
+    {
+        return getScanner(Iterators.singletonIterator((AbstractBounds<PartitionPosition>) null));
     }
 
     // Keys and estimates

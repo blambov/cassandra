@@ -21,6 +21,7 @@
 
 package org.apache.cassandra.index.sai;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
@@ -41,8 +42,13 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.Tracker;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
@@ -50,8 +56,11 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.ISSTableScanner;
+import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.schema.TableMetadata;
@@ -151,8 +160,9 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         IndexDescriptor indexDescriptor = group.descriptorFor(sstable);
 
         Set<Component> replacedComponents = new HashSet<>();
+        boolean hasPositions = sstable.descriptor.getFormat().hasPartitionPositions();
 
-        try (RandomAccessReader dataFile = sstable.openDataReaderForScan();
+        try (RandomAccessReader dataFile = hasPositions ? sstable.openDataReaderForScan() : null;
              LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.INDEX_BUILD, sstable))
         {
             perSSTableFileLock = shouldWritePerSSTableFiles(sstable, indexDescriptor, replacedComponents);
@@ -168,46 +178,12 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
             indexWriter.begin();
 
-            long previousBytesRead = 0;
+            if (hasPositions)
+                indexPartitionsAtPositions(sstable, dataFile, indexWriter, indexDescriptor);
+            else
+                indexPartitionsWithoutPositions(sstable, indexWriter, indexDescriptor);
 
-            // The key reader already knows the data position of each partition. Looking it up with
-            // sstable#getPosition would read the key of partitions without a row index entry (BTI) from the
-            // data file through the chunk cache, which a scan must not populate.
-            try (KeyReader keys = sstable.keyReader())
-            {
-                while (!keys.isExhausted())
-                {
-                    if (isStopRequested())
-                    {
-                        logger.debug(indexDescriptor.logMessage("Index build has been stopped. Reason: {}"), trigger());
-                        throw new CompactionInterruptedException(getProgress(), trigger());
-                    }
-
-                    DecoratedKey key = sstable.decorateKey(keys.key());
-                    long position = keys.dataPosition();
-
-                    indexWriter.startPartition(key, position, position);
-
-                    dataFile.seek(position);
-                    ByteBufferUtil.readWithShortLength(dataFile); // key
-
-                    try (SSTableIdentityIterator partition = SSTableIdentityIterator.create(sstable, dataFile, key))
-                    {
-                        // if the row has statics attached, it has to be indexed separately
-                        if (metadata.hasStaticColumns())
-                            indexWriter.nextUnfilteredCluster(partition.staticRow());
-
-                        while (partition.hasNext())
-                            indexWriter.nextUnfilteredCluster(partition.next());
-                    }
-                    bytesProcessed += position - previousBytesRead;
-                    previousBytesRead = position;
-
-                    keys.advance();
-                }
-
-                completeSSTable(txn, indexWriter, indexDescriptor, sstable, indexes, perSSTableFileLock, replacedComponents);
-            }
+            completeSSTable(txn, indexWriter, indexDescriptor, sstable, indexes, perSSTableFileLock, replacedComponents);
             long timeTaken = Clock.Global.nanoTime() - startTimeNanos;
             group.table().metric.updateStorageAttachedIndexBuildTime(timeTaken);
             logger.trace("Completed indexing sstable {} in {} seconds", sstable.descriptor, TimeUnit.NANOSECONDS.toSeconds(timeTaken));
@@ -260,6 +236,109 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 inProgress.remove(sstable);
                 perSSTableFileLock.decrement();
             }
+        }
+    }
+
+    private void indexPartitionsAtPositions(SSTableReader sstable,
+                                            RandomAccessReader dataFile,
+                                            StorageAttachedIndexWriter indexWriter,
+                                            IndexDescriptor indexDescriptor) throws IOException
+    {
+        long previousBytesRead = 0;
+
+        // The key reader already knows the data position of each partition. Looking it up with
+        // sstable#getPosition would read the key of partitions without a row index entry (BTI) from the
+        // data file through the chunk cache, which a scan must not populate.
+        try (KeyReader keys = sstable.keyReader())
+        {
+            while (!keys.isExhausted())
+            {
+                throwIfStopRequested(indexDescriptor);
+
+                DecoratedKey key = sstable.decorateKey(keys.key());
+                long position = keys.dataPosition();
+
+                indexWriter.startPartition(key, position, position);
+
+                dataFile.seek(position);
+                ByteBufferUtil.readWithShortLength(dataFile); // key
+
+                try (SSTableIdentityIterator partition = SSTableIdentityIterator.create(sstable, dataFile, key))
+                {
+                    // if the row has statics attached, it has to be indexed separately
+                    if (metadata.hasStaticColumns())
+                        indexWriter.nextUnfilteredCluster(partition.staticRow());
+
+                    while (partition.hasNext())
+                        indexWriter.nextUnfilteredCluster(partition.next());
+                }
+                bytesProcessed += position - previousBytesRead;
+                previousBytesRead = position;
+
+                keys.advance();
+            }
+        }
+    }
+
+    /**
+     * Indexes an sstable of a format that does not have {@link SSTableFormat#hasPartitionPositions() positions} to give
+     * to the index writer.
+     */
+    private void indexPartitionsWithoutPositions(SSTableReader sstable,
+                                                 StorageAttachedIndexWriter indexWriter,
+                                                 IndexDescriptor indexDescriptor)
+    {
+        if (indexWriter.needsPositions())
+            throw new UnsupportedOperationException(String.format("SAI version %s needs the positions of partitions, which sstables of the %s format do not have",
+                                                                  indexDescriptor.versionForNewComponents(),
+                                                                  sstable.descriptor.getFormat().name()));
+
+        long previousBytesRead = 0;
+        ColumnFilter columns = ColumnFilter.all(metadata);
+
+        // Every row that was written has a row id, also the ones that the table no longer has because the start of this
+        // reader has been moved or a column has been dropped.
+        try (ISSTableScanner scanner = sstable.getDataFileScanner())
+        {
+            while (scanner.hasNext())
+            {
+                throwIfStopRequested(indexDescriptor);
+
+                try (UnfilteredRowIterator partition = scanner.next())
+                {
+                    indexWriter.startPartition(partition.partitionKey(), SSTableFlushObserver.NO_POSITION, SSTableFlushObserver.NO_POSITION);
+
+                    if (!partition.staticRow().isEmpty())
+                        indexWriter.nextUnfilteredCluster(withoutDroppedColumns(partition.staticRow(), columns));
+
+                    while (partition.hasNext())
+                    {
+                        Unfiltered unfiltered = partition.next();
+                        indexWriter.nextUnfilteredCluster(unfiltered.isRow() ? withoutDroppedColumns((Row) unfiltered, columns)
+                                                                             : unfiltered);
+                    }
+                }
+
+                long bytesRead = scanner.getBytesScanned();
+                bytesProcessed += bytesRead - previousBytesRead;
+                previousBytesRead = bytesRead;
+            }
+        }
+    }
+
+    /** What is left of a row without the data of dropped columns, which may be an empty row. */
+    private Row withoutDroppedColumns(Row row, ColumnFilter columns)
+    {
+        Row filtered = row.filter(columns, metadata);
+        return filtered != null ? filtered : BTreeRow.emptyRow(row.clustering());
+    }
+
+    private void throwIfStopRequested(IndexDescriptor indexDescriptor)
+    {
+        if (isStopRequested())
+        {
+            logger.debug(indexDescriptor.logMessage("Index build has been stopped. Reason: {}"), trigger());
+            throw new CompactionInterruptedException(getProgress(), trigger());
         }
     }
 
