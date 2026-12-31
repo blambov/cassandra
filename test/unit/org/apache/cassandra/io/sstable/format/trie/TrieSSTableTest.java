@@ -185,6 +185,7 @@ public class TrieSSTableTest extends CQLTester
             assertEquals(format.name(), dataFileOfRows, format.supportsOpeningIncompleteSSTables());
             assertEquals(format.name(), dataFileOfRows, format.hasPartitionPositions());
         }
+        assertTrue(TrieFormat.getInstance().getLatestVersion().hasIndexComponentsInTOC());
     }
 
     @Before

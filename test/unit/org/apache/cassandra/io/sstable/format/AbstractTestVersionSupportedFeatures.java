@@ -71,6 +71,8 @@ public abstract class AbstractTestVersionSupportedFeatures
 
     protected abstract Stream<String> getOldBfFormatSupportedVersions();
 
+    protected abstract Stream<String> getIndexComponentsInTOCSupportedVersions();
+
     @BeforeClass
     public static void initDD()
     {
@@ -97,6 +99,7 @@ public abstract class AbstractTestVersionSupportedFeatures
         checkPredicateAgainstVersions(Version::hasMisplacedPartitionLevelDeletionsPresenceMarker, getMisplacedPartitionLevelDeletionsPresenceMarkerSupportedVersions(), "hasMisplacedPartitionLevelDeletionsPresenceMarker", assertions);
         checkPredicateAgainstVersions(Version::hasTokenSpaceCoverage, getTokenSpaceCoverageSupportedVersions(), "hasTokenSpaceCoverage", assertions);
         checkPredicateAgainstVersions(Version::hasOldBfFormat, getOldBfFormatSupportedVersions(), "hasOldBfFormat", assertions);
+        checkPredicateAgainstVersions(Version::hasIndexComponentsInTOC, getIndexComponentsInTOCSupportedVersions(), "hasIndexComponentsInTOC", assertions);
 
         checkPredicateAgainstVersions(v -> !(v.hasPartitionLevelDeletionsPresenceMarker() && v.hasMisplacedPartitionLevelDeletionsPresenceMarker()), ALL_VERSIONS.stream(), "hasPartitionLevelDeletionsPresenceMarker and hasMisplacedPartitionLevelDeletionsPresenceMarker", assertions);
 

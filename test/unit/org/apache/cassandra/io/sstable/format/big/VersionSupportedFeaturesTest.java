@@ -126,4 +126,10 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
     {
         return range("aa","mz");
     }
+
+    @Override
+    protected Stream<String> getIndexComponentsInTOCSupportedVersions()
+    {
+        return ALL_VERSIONS.stream();
+    }
 }

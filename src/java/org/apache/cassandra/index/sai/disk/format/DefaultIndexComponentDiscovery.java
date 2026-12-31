@@ -33,8 +33,8 @@ public class DefaultIndexComponentDiscovery extends IndexComponentDiscovery
     @Override
     public SSTableIndexComponentsState discoverComponents(Descriptor descriptor, TableMetadata metadata)
     {
-        // Older versions might not have all components in the TOC, we should not trust it (fix for CNDB-13582):
-        if (descriptor.version.version.compareTo("ca") < 0)
+        // Older versions might not have all components in the TOC (fix for CNDB-13582):
+        if (!descriptor.version.hasIndexComponentsInTOC())
            return discoverComponentsFromDiskFallback(descriptor);
 
         SSTableIndexComponentsState groups = tryDiscoverComponentsFromTOC(descriptor);

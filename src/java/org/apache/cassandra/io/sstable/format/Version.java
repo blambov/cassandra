@@ -183,6 +183,15 @@ public abstract class Version
     public abstract boolean hasImplicitlyFrozenTuples();
 
     /**
+     * Whether the TOC of sstables of this version can be relied on to list the components of all their attached
+     * indexes. The ones written by DSE may miss some.
+     */
+    public boolean hasIndexComponentsInTOC()
+    {
+        return true;
+    }
+
+    /**
      * A version of Cassandra 3.x (big {@code m*}; {@code me} is written in the DSE 5.1 mode), written in the 3.x
      * layout for its 32-bit readers: LIVE deletion times, compression info and ratio, no pending repair. The type
      * names and the tombstone histogram also need the mode, as the statistics of a me sstable are rewritten outside it.

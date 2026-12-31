@@ -71,7 +71,8 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
                                                                   Pair.create("hasTokenSpaceCoverage", Version::hasTokenSpaceCoverage),
                                                                   Pair.create("hasKeyRange", Version::hasKeyRange),
                                                                   Pair.create("hasUIntDeletionTime", Version::hasUIntDeletionTime),
-                                                                  Pair.create("hasImplicitlyFrozenTuples", Version::hasImplicitlyFrozenTuples));
+                                                                  Pair.create("hasImplicitlyFrozenTuples", Version::hasImplicitlyFrozenTuples),
+                                                                  Pair.create("hasIndexComponentsInTOC", Version::hasIndexComponentsInTOC));
         SoftAssertions assertions = new SoftAssertions();
         for (Pair<String, Predicate<Version>> feature : features)
             assertions.assertThat(feature.right.test(ab)).describedAs(feature.left).isEqualTo(feature.right.test(ba));
@@ -190,5 +191,11 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
     protected Stream<String> getOldBfFormatSupportedVersions()
     {
         return withAbAsBa(range("aa", "az"));
+    }
+
+    @Override
+    protected Stream<String> getIndexComponentsInTOCSupportedVersions()
+    {
+        return withAbAsBa(range("ca", "zz"));
     }
 }

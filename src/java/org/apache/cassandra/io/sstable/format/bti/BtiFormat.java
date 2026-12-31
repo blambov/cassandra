@@ -405,6 +405,7 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         private final boolean hasImplicitlyFrozenTuples;
         private final boolean indicesAreEncrypted;
         private final boolean metadataIsEncrypted;
+        private final boolean hasIndexComponentsInTOC;
 
         BtiVersion(BtiFormat format, String version)
         {
@@ -446,6 +447,9 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
             indicesAreEncrypted = bOrLater;
             // metadata encrypted from "ba"
             metadataIsEncrypted = (bOrLater && version.compareTo("ba") >= 0);
+
+            // CNDB-13582: DSE did not always list all of them
+            hasIndexComponentsInTOC = cOrLater;
         }
 
         /**
@@ -617,6 +621,12 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         public boolean hasImplicitlyFrozenTuples()
         {
             return hasImplicitlyFrozenTuples;
+        }
+
+        @Override
+        public boolean hasIndexComponentsInTOC()
+        {
+            return hasIndexComponentsInTOC;
         }
     }
 

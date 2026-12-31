@@ -37,6 +37,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentDiscovery;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
@@ -47,11 +48,13 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.notifications.INotificationConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 /// Storage-attached indexes on trie sstables. They are built from the rows that a flush or a compaction gives to the
@@ -565,6 +568,29 @@ public class TrieSSTableIndexTest extends SAITester
         simulateNodeRestart();
         checkQueries("v");
         checkSSTables(1, TrieFormat.getInstance(), Version.LATEST);
+    }
+
+    /// The index files of an sstable are the ones that its table of contents lists, not whatever is in its directory.
+    @Test
+    public void testIndexFilesAreFoundByTableOfContents() throws Throwable
+    {
+        createTableOfVersion(Version.LATEST);
+        String name = index("v");
+        write(0);
+        flush();
+        SSTableReader sstable = liveSSTables().iterator().next();
+        var found = IndexComponentDiscovery.instance().discoverComponents(sstable);
+        assertThat(found.includedIndexes()).containsExactly(name);
+
+        // as if the build of another index had been interrupted
+        for (File file : indexFiles())
+        {
+            String copy = file.name().replace(name, "other");
+            if (!copy.equals(file.name()))
+                FileUtils.copyWithConfirm(file, new File(file.parent(), copy));
+        }
+        assertNotEquals(found.toString(), 0, indexFiles().stream().filter(file -> file.name().contains("other")).count());
+        assertEquals(found, IndexComponentDiscovery.instance().discoverComponents(sstable));
     }
 
     /// An index file that has lost its content is found when the files are validated. That only affects the indexes of
