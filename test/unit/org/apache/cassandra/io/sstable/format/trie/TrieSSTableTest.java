@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -24,6 +25,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.IntConsumer;
 import java.util.stream.Collectors;
 
 import org.junit.After;
@@ -50,6 +52,7 @@ import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
@@ -63,6 +66,7 @@ import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneBoundaryMarker;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -74,10 +78,14 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.StubIndexGroup;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.KeyIterator;
+import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.SSTableWriterTestBase;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -132,9 +140,15 @@ public class TrieSSTableTest extends CQLTester
         };
     }
 
+    /// Whether this has registered the format, for the test classes that run in the same JVM as another.
+    private static boolean registeredHere;
+
     @BeforeClass
     public static void registerTrieFormat()
     {
+        if (registeredHere)
+            return;
+
         Map<String, SSTableFormat<?, ?>> formats = DatabaseDescriptor.getSSTableFormats();
         boolean registered = formats.containsKey(TrieFormat.NAME);
         assertEquals("The trie format is registered unless a storage compatibility mode is in effect",
@@ -151,6 +165,7 @@ public class TrieSSTableTest extends CQLTester
         DatabaseDescriptor.resetSSTableFormats(factories, config);
         // the same instance as before
         DatabaseDescriptor.setSelectedSSTableFormat(selected);
+        registeredHere = true;
     }
 
     /// What reads data files directly as rows asks the formats whether it can be used with their sstables.
@@ -164,6 +179,7 @@ public class TrieSSTableTest extends CQLTester
             boolean dataFileOfRows = !TrieFormat.is(format);
             assertEquals(format.name(), dataFileOfRows, format.supportsCursorCompaction());
             assertEquals(format.name(), dataFileOfRows, format.supportsStreaming());
+            assertEquals(format.name(), dataFileOfRows, format.hasPartitionPositions());
         }
     }
 
@@ -796,15 +812,251 @@ public class TrieSSTableTest extends CQLTester
             ref.release();
         }
 
-        // an index that is built from what is written to the sstable
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
-        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
-        ColumnFamilyStore indexed = getCurrentColumnFamilyStore();
-        try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, indexed.metadata))
+        // an index that is built as the sstable is written, and refers to the positions of its partitions
+        RecordingObserver observer = new RecordingObserver(true);
+        try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
         {
-            assertThatThrownBy(() -> SSTableWriterTestBase.getWriter(TrieFormat.getInstance(), indexed, indexed.getDirectories().getDirectoryForNewSSTables(), txn))
+            assertThatThrownBy(() -> writer(TrieFormat.getInstance(), cfs, txn, observer))
             .isInstanceOf(UnsupportedOperationException.class)
-            .hasMessageContaining("indexes that are built as an sstable is written");
+            .hasMessageContaining("need the positions of partitions")
+            .hasMessageContaining("RecordingObserver");
+        }
+        assertEquals(Arrays.asList("begin", "abort"), observer.calls);
+    }
+
+    private static SSTableWriter writer(SSTableFormat<?, ?> format, ColumnFamilyStore cfs, LifecycleTransaction txn, SSTableFlushObserver observer)
+    {
+        Index.Group group = new StubIndexGroup()
+        {
+            @Override
+            public SSTableFlushObserver getFlushObserver(Descriptor descriptor, LifecycleNewTracker tracker, TableMetadata tableMetadata, long keyCount)
+            {
+                return observer;
+            }
+        };
+        return SSTableWriterTestBase.getWriter(format, cfs, cfs.getDirectories().getDirectoryForNewSSTables(), txn, Collections.singleton(group));
+    }
+
+    /// Writes all that an sstable has to another one.
+    private static SSTableReader copy(SSTableReader source, SSTableWriter writer)
+    {
+        try (ISSTableScanner scanner = source.getScanner())
+        {
+            while (scanner.hasNext())
+            {
+                try (UnfilteredRowIterator partition = scanner.next())
+                {
+                    writer.append(partition);
+                }
+            }
+        }
+        return writer.finish(true, null);
+    }
+
+    /// Lists what a flush observer is told.
+    private static class RecordingObserver implements SSTableFlushObserver
+    {
+        private final boolean needsPositions;
+        /// Everything but the positions, as text.
+        final List<String> calls = new ArrayList<>();
+        /// The positions that were given for the partitions.
+        final List<Long> positions = new ArrayList<>();
+        /// The keys of the rows, see [#rowKeys].
+        final List<String> rowKeys = new ArrayList<>();
+        /// If this is not null, the first call that contains it fails.
+        String failOn;
+
+        private DecoratedKey key;
+
+        RecordingObserver(boolean needsPositions)
+        {
+            this.needsPositions = needsPositions;
+        }
+
+        private void record(String call)
+        {
+            calls.add(call);
+            if (failOn != null && call.contains(failOn))
+                throw new IllegalArgumentException("Failing on " + failOn);
+        }
+
+        @Override
+        public boolean needsPositions()
+        {
+            return needsPositions;
+        }
+
+        @Override
+        public void begin()
+        {
+            record("begin");
+        }
+
+        @Override
+        public void startPartition(DecoratedKey key, long keyPosition, long keyPositionForSASI)
+        {
+            this.key = key;
+            positions.add(keyPosition);
+            positions.add(keyPositionForSASI);
+            record("partition " + key);
+        }
+
+        @Override
+        public void staticRow(Row staticRow)
+        {
+            assertTrue(staticRow.isStatic());
+            if (!staticRow.isEmpty())
+                rowKeys.add(rowKey(key, staticRow));
+            record("static row " + (staticRow.isEmpty() ? "without content" : staticRow));
+        }
+
+        @Override
+        public void nextUnfilteredCluster(Unfiltered unfiltered)
+        {
+            if (unfiltered.isRow())
+            {
+                assertFalse(((Row) unfiltered).isStatic());
+                rowKeys.add(rowKey(key, (Row) unfiltered));
+            }
+            record((unfiltered.isRow() ? "row " : "marker ") + unfiltered);
+        }
+
+        @Override
+        public void complete(SSTable sstable)
+        {
+            record("complete");
+        }
+
+        @Override
+        public void abort(Throwable accumulate)
+        {
+            calls.add("abort");
+        }
+    }
+
+    private static String rowKey(DecoratedKey key, Row row)
+    {
+        return key + " " + (row.isStatic() ? "static" : Arrays.stream(row.clustering().getBufferArray())
+                                                             .map(ByteBufferUtil::bytesToHex)
+                                                             .collect(Collectors.joining(":")));
+    }
+
+    /// The rows of an sstable in order, i.e. by the numbers that they have in the indexes that are attached to it.
+    private static List<String> rowKeys(ISSTableScanner sstableScanner)
+    {
+        List<String> rows = new ArrayList<>();
+        try (ISSTableScanner scanner = sstableScanner)
+        {
+            while (scanner.hasNext())
+            {
+                try (UnfilteredRowIterator partition = scanner.next())
+                {
+                    if (!partition.staticRow().isEmpty())
+                        rows.add(rowKey(partition.partitionKey(), partition.staticRow()));
+                    while (partition.hasNext())
+                    {
+                        Unfiltered unfiltered = partition.next();
+                        if (unfiltered.isRow())
+                            rows.add(rowKey(partition.partitionKey(), (Row) unfiltered));
+                    }
+                }
+            }
+        }
+        return rows;
+    }
+
+    /// The observers of a writer are told the same as by the writers of the other formats, except for positions.
+    @Test
+    public void testObservers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v text, m map<int, text>, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        for (int pk = 0; pk < 20; ++pk)
+        {
+            if (pk % 3 == 0)
+                execute("DELETE FROM %s USING TIMESTAMP 1000 WHERE pk = ?", pk);
+            if (pk % 4 == 0)
+                execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, pk);
+            if (pk % 5 == 0)
+                execute("DELETE FROM %s USING TIMESTAMP 2000 WHERE pk = ? AND ck > 1 AND ck < 8", pk);
+            for (int ck = 0; ck < pk % 7; ++ck)
+                execute("INSERT INTO %s (pk, ck, v, m) VALUES (?, ?, ?, ?)", pk, ck, "v" + ck, map(ck, "m"));
+        }
+        SSTableReader source = flushToTrie();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        List<List<String>> calls = new ArrayList<>();
+        for (SSTableFormat<?, ?> format : Arrays.asList(BtiFormat.getInstance(), TrieFormat.getInstance()))
+        {
+            RecordingObserver observer = new RecordingObserver(false);
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+            {
+                SSTableReader written = copy(source, writer(format, cfs, txn, observer));
+                try
+                {
+                    assertEquals(rowKeys(written.getScanner()), observer.rowKeys);
+                }
+                finally
+                {
+                    written.selfRef().release();
+                }
+            }
+            for (long position : observer.positions)
+                assertEquals(format.name(), format.hasPartitionPositions(), position != SSTableFlushObserver.NO_POSITION);
+            calls.add(observer.calls);
+        }
+        assertSameContent("Calls", calls.get(0), calls.get(1));
+        for (String call : new String[]{ "begin", "partition ", "static row without content", "static row [", "row [", "marker ", "complete" })
+            assertThat(calls.get(1)).as(call).anyMatch(x -> x.startsWith(call));
+        assertThat(calls.get(1)).doesNotContain("abort");
+    }
+
+    /// A writer cannot be completed without what an observer failed to make.
+    @Test
+    public void testFailingObserver() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        for (int pk = 0; pk < 10; ++pk)
+        {
+            execute("INSERT INTO %s (pk, ck, s, v) VALUES (?, 1, ?, ?)", pk, pk, pk);
+            execute("DELETE FROM %s WHERE pk = ? AND ck > 1", pk);
+        }
+        SSTableReader source = flushToTrie();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        for (String failOn : new String[]{ "partition ", "static row ", "row [", "marker " })
+        {
+            RecordingObserver observer = new RecordingObserver(false);
+            SSTableWriter writer;
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata);
+                 ISSTableScanner scanner = source.getScanner())
+            {
+                writer = writer(TrieFormat.getInstance(), cfs, txn, observer);
+                try (UnfilteredRowIterator partition = scanner.next())
+                {
+                    writer.append(partition);
+                }
+                observer.failOn = failOn;
+                writer.mark();
+                try (UnfilteredRowIterator partition = scanner.next())
+                {
+                    assertThatThrownBy(() -> writer.append(partition)).isInstanceOf(IllegalArgumentException.class).hasMessage("Failing on " + failOn);
+                }
+                observer.failOn = null;
+                assertThatThrownBy(() -> writer.addUnfiltered(Rows.EMPTY_STATIC_ROW)).isInstanceOf(IllegalStateException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+                assertThatThrownBy(writer::resetAndTruncate).isInstanceOf(UnsupportedOperationException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+                assertThatThrownBy(writer::mark).isInstanceOf(IllegalStateException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+                try (UnfilteredRowIterator partition = scanner.next())
+                {
+                    assertThatThrownBy(() -> writer.append(partition)).isInstanceOf(IllegalStateException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+                }
+                assertThatThrownBy(() -> writer.finish(true, null)).isInstanceOf(IllegalStateException.class).hasCauseInstanceOf(IllegalArgumentException.class);
+                writer.abort();
+                assertNoWriterThreads();
+            }
+            assertThat(observer.calls).as(failOn).contains("abort").doesNotContain("complete");
+            LifecycleTransaction.waitForDeletions();
+            assertThat(writer.descriptor.discoverComponents()).as(failOn).isEmpty();
         }
     }
 
@@ -862,9 +1114,17 @@ public class TrieSSTableTest extends CQLTester
     /// partitions or piece by piece, and opens it. The result must be released.
     private static SSTableReader write(ColumnFamilyStore cfs, Iterable<? extends PartitionUpdate> partitions, boolean pieceByPiece) throws Exception
     {
+        return write(cfs, partitions, pieceByPiece, new RecordingObserver(false));
+    }
+
+    private static SSTableReader write(ColumnFamilyStore cfs,
+                                       Iterable<? extends PartitionUpdate> partitions,
+                                       boolean pieceByPiece,
+                                       SSTableFlushObserver observer) throws Exception
+    {
         try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
         {
-            SSTableWriter writer = SSTableWriterTestBase.getWriter(TrieFormat.getInstance(), cfs, cfs.getDirectories().getDirectoryForNewSSTables(), txn);
+            SSTableWriter writer = writer(TrieFormat.getInstance(), cfs, txn, observer);
             for (PartitionUpdate update : partitions)
             {
                 try (UnfilteredRowIterator partition = update.unfilteredIterator())
@@ -985,9 +1245,13 @@ public class TrieSSTableTest extends CQLTester
 
         for (boolean pieceByPiece : new boolean[]{ false, true })
         {
-            SSTableReader written = write(cfs, Collections.singletonList(update), pieceByPiece);
+            RecordingObserver observer = new RecordingObserver(false);
+            SSTableReader written = write(cfs, Collections.singletonList(update), pieceByPiece, observer);
             try
             {
+                assertEquals(3, observer.rowKeys.size());
+                assertEquals(rowKeys(written.getScanner()), observer.rowKeys);
+                assertEquals(3, written.getTotalRows());
                 List<String> content = scan(written);
                 assertEquals(content.toString(), 4, content.size());
                 assertTrue(content.get(0), content.get(0).contains("deletedAt=100"));
@@ -999,6 +1263,130 @@ public class TrieSSTableTest extends CQLTester
             finally
             {
                 written.selfRef().release();
+            }
+        }
+    }
+
+    /// Rows with nothing that is not deleted by the deletion of the partition or of the open range tombstone, whichever
+    /// is newer, are not in the sstable, and are not shown to observers.
+    @Test
+    public void testRowsWithNothingToWrite() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, m map<int, int>, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata metadata = cfs.metadata();
+        ColumnMetadata s = metadata.getColumn(ByteBufferUtil.bytes("s"));
+        ColumnMetadata v = metadata.getColumn(ByteBufferUtil.bytes("v"));
+        ColumnMetadata m = metadata.getColumn(ByteBufferUtil.bytes("m"));
+        CellPath path = CellPath.create(Int32Type.instance.decompose(1));
+        ByteBuffer value = Int32Type.instance.decompose(1);
+        DeletionTime partitionDeletion = DeletionTime.build(100, 1000);
+
+        List<Unfiltered> unfiltereds = new ArrayList<>();
+        List<Integer> written = new ArrayList<>();
+        Row.Builder row = BTreeRow.sortedBuilder();
+        IntConsumer newRow = ck -> row.newRow(metadata.comparator.make(ck));
+
+        // as old as the deletion or older: deleted
+        for (int timestamp : new int[]{ 50, 100, 101 })
+        {
+            newRow.accept(timestamp);
+            row.addPrimaryKeyLivenessInfo(LivenessInfo.create(timestamp, 1000));
+            unfiltereds.add(row.build());
+            newRow.accept(timestamp + 200);
+            row.addCell(BufferCell.live(v, timestamp, value));
+            unfiltereds.add(row.build());
+            newRow.accept(timestamp + 400);
+            row.addCell(BufferCell.live(m, timestamp, value, path));
+            unfiltereds.add(row.build());
+            // deletions of the row and of a column, which can also be newer by their local time
+            for (int localDeletionTime = 999; localDeletionTime <= 1001; ++localDeletionTime)
+            {
+                DeletionTime deletion = DeletionTime.build(timestamp, localDeletionTime);
+                newRow.accept(timestamp + 600 + localDeletionTime * 1000);
+                row.addRowDeletion(Row.Deletion.regular(deletion));
+                unfiltereds.add(row.build());
+                newRow.accept(timestamp + 800 + localDeletionTime * 1000);
+                row.addComplexDeletion(m, deletion);
+                unfiltereds.add(row.build());
+                if (timestamp > 100 || timestamp == 100 && localDeletionTime > 1000)
+                    written.addAll(Arrays.asList(timestamp + 600 + localDeletionTime * 1000, timestamp + 800 + localDeletionTime * 1000));
+            }
+        }
+        written.addAll(Arrays.asList(101, 301, 501));
+        Row emptyRow = BTreeRow.emptyRow(metadata.comparator.make(1));
+        unfiltereds.add(emptyRow);
+
+        // range tombstones that are older and newer than the partition deletion, and what follows them
+        int start = 2_000_000;
+        long[] ranges = { 50, 200, 300, 0 };
+        for (int i = 0; i < ranges.length; ++i)
+        {
+            DeletionTime before = i > 0 ? DeletionTime.build(ranges[i - 1], 1000) : null;
+            DeletionTime after = ranges[i] > 0 ? DeletionTime.build(ranges[i], 1000) : null;
+            Clustering<?> position = metadata.comparator.make(start + i * 1000);
+            if (before == null)
+                unfiltereds.add(RangeTombstoneBoundMarker.inclusiveOpen(false, position, after));
+            else if (after == null)
+                unfiltereds.add(RangeTombstoneBoundMarker.exclusiveClose(false, position, before));
+            else
+                unfiltereds.add(RangeTombstoneBoundaryMarker.exclusiveCloseInclusiveOpen(false, position, before, after));
+            for (int timestamp : new int[]{ 40, 60, 100, 101, 200, 201, 300, 301 })
+            {
+                int ck = start + i * 1000 + timestamp;
+                newRow.accept(ck);
+                row.addCell(BufferCell.live(v, timestamp, value));
+                unfiltereds.add(row.build());
+                if (timestamp > Math.max(100, ranges[i]))
+                    written.add(ck);
+            }
+        }
+        unfiltereds.sort((a, b) -> metadata.comparator.compare(a.clustering(), b.clustering()));
+        Collections.sort(written);
+        newRow.accept(2);
+        row.addCell(BufferCell.live(v, 1, value));
+        Row liveRow = row.build();
+        // the partition with the above, and one without deletions
+        List<DecoratedKey> keys = Arrays.asList(key(1), key(2));
+        Collections.sort(keys);
+
+        for (int timestamp = 99; timestamp <= 101; ++timestamp)
+        {
+            row.newRow(Clustering.STATIC_CLUSTERING);
+            row.addCell(BufferCell.live(s, timestamp, value));
+            Row staticRow = row.build();
+            RecordingObserver observer = new RecordingObserver(false);
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+            {
+                SSTableWriter writer = writer(TrieFormat.getInstance(), cfs, txn, observer);
+                writer.startPartition(keys.get(0), partitionDeletion);
+                writer.addUnfiltered(staticRow);
+                for (Unfiltered unfiltered : unfiltereds)
+                    writer.addUnfiltered(unfiltered);
+                writer.endPartition();
+                writer.startPartition(keys.get(1), DeletionTime.LIVE);
+                writer.addUnfiltered(emptyRow);
+                writer.addUnfiltered(liveRow);
+                writer.endPartition();
+                SSTableReader sstable = writer.finish(true, null);
+                try
+                {
+                    List<String> expected = new ArrayList<>();
+                    if (timestamp > 100)
+                        expected.add(rowKey(keys.get(0), staticRow));
+                    for (int ck : written)
+                        expected.add(rowKey(keys.get(0), BTreeRow.emptyRow(metadata.comparator.make(ck))));
+                    expected.add(rowKey(keys.get(1), liveRow));
+                    assertSameContent("Rows", expected, rowKeys(sstable.getScanner()));
+                    assertSameContent("Rows told", expected, observer.rowKeys);
+                    assertEquals(expected.size(), sstable.getTotalRows());
+                    assertThat(observer.calls.get(2)).startsWith(timestamp > 100 ? "static row [" : "static row without content");
+                    assertNoMarkersWithNothingBelow(sstable);
+                }
+                finally
+                {
+                    sstable.selfRef().release();
+                }
             }
         }
     }
@@ -1058,7 +1446,8 @@ public class TrieSSTableTest extends CQLTester
 
     /// Random partitions with deletions of all kinds, expiring cells and cell tombstones, also ones that shadow other
     /// content of the same partition: what is read of the sstable is what the conversion of the partitions to tries
-    /// presents, whichever way the partitions are given to the writer.
+    /// presents, whichever way the partitions are given to the writer. The rows that observers are told of are the
+    /// ones that the sstable has, as an index that is built from it later must number them in the same way.
     @Test
     public void testRandomPartitions() throws Throwable
     {
@@ -1089,10 +1478,13 @@ public class TrieSSTableTest extends CQLTester
                 }
             }
 
-            SSTableReader written = write(cfs, partitions.values(), round % 2 == 1);
+            RecordingObserver observer = new RecordingObserver(false);
+            SSTableReader written = write(cfs, partitions.values(), round % 2 == 1, observer);
             try
             {
                 assertSameContent("Round " + round + " of " + partitions.values(), expected, scan(written));
+                assertSameContent("Rows in round " + round + " of " + partitions.values(), rowKeys(written.getScanner()), observer.rowKeys);
+                assertEquals("Rows in round " + round, observer.rowKeys.size(), written.getTotalRows());
                 assertNoMarkersWithNothingBelow(written);
                 assertEquals(partitions.size(), written.estimatedKeys());
                 assertEquals(partitions.firstKey(), written.getFirst());

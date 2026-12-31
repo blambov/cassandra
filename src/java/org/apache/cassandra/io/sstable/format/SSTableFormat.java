@@ -32,8 +32,10 @@ import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IScrubber;
+import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.MetricsProviders;
 import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -113,6 +115,13 @@ public interface SSTableFormat<R extends SSTableReader, W extends SSTableWriter>
      * or all of its components, for the receiver to read as a sequence of partitions and rows.
      */
     boolean supportsStreaming();
+
+    /**
+     * Whether the partitions of the sstables of this format are at positions of the data file that they can be read
+     * from (see {@link KeyReader#dataPosition()}). If not, there are none to give to the observers of the writers
+     * ({@link SSTableFlushObserver#needsPositions()}), and the readers refuse to read at a position.
+     */
+    boolean hasPartitionPositions();
 
     void deleteOrphanedComponents(Descriptor descriptor, Set<Component> components);
 

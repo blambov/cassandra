@@ -61,6 +61,13 @@ public class V2SSTableComponentsWriter implements PerSSTableWriter
     }
 
     @Override
+    public boolean needsPositions()
+    {
+        // The primary keys are written in full.
+        return false;
+    }
+
+    @Override
     public void nextRow(PrimaryKey primaryKey) throws IOException
     {
         tokenWriter.add(primaryKey.token().getLongValue());

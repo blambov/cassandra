@@ -75,9 +75,10 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 ///   position among the columns of the sstable's serialization header. It has no metadata of its own, not even
 ///   per partition, and is neither compressed nor encrypted.
 /// - It has no positions in the sense the row formats have. Whatever needs them for more than an estimate, or reads
-///   the data file directly, is not supported: streaming an sstable of this format out, storage-attached and SASI
-///   indexes, scrub and verify, compaction by sstable cursors (which falls back to iterators when one of its sources
-///   is of this format), and the garbage collection of overlapping tombstones.
+///   the data file directly, is not supported: streaming an sstable of this format out, storage-attached indexes of
+///   the oldest version (`aa`, the later ones do not store positions), scrub and verify, compaction by sstable cursors
+///   (which falls back to iterators when one of its sources is of this format), and the garbage collection of
+///   overlapping tombstones.
 ///
 /// The format is never the one a node selects by default, and is not registered when a storage compatibility mode is
 /// in effect ([org.apache.cassandra.utils.StorageCompatibilityMode#allowsSstableFormat]): no earlier release reads it.
@@ -220,6 +221,13 @@ public class TrieFormat extends AbstractSSTableFormat<TrieTableReader, TrieTable
     public boolean supportsStreaming()
     {
         // What is sent of an sstable is sections of its data file, for the receiver to read as partitions.
+        return false;
+    }
+
+    @Override
+    public boolean hasPartitionPositions()
+    {
+        // The content of a partition is spread over nodes, which are read from the root of the trie.
         return false;
     }
 

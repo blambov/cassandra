@@ -136,6 +136,13 @@ public class V9SSTableComponentsWriter implements PerSSTableWriter
     }
 
     @Override
+    public boolean needsPositions()
+    {
+        // The primary keys are written in full.
+        return false;
+    }
+
+    @Override
     public void startPartition(DecoratedKey partitionKey, long position) throws IOException
     {
         if (partitionId >= 0)

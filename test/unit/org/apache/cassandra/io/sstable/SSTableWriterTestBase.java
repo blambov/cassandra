@@ -19,6 +19,7 @@
 package org.apache.cassandra.io.sstable;
 
 import java.nio.ByteBuffer;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
@@ -40,6 +41,7 @@ import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
@@ -178,6 +180,15 @@ public class SSTableWriterTestBase extends SchemaLoader
 
     public static SSTableWriter getWriter(SSTableFormat<?, ?> format, ColumnFamilyStore cfs, File directory, ILifecycleTransaction txn)
     {
+        return getWriter(format, cfs, directory, txn, cfs.indexManager.listIndexGroups());
+    }
+
+    public static SSTableWriter getWriter(SSTableFormat<?, ?> format,
+                                          ColumnFamilyStore cfs,
+                                          File directory,
+                                          ILifecycleTransaction txn,
+                                          Collection<Index.Group> indexGroups)
+    {
         Descriptor desc = cfs.newSSTableDescriptor(directory, format);
         return desc.getFormat().getWriterFactory().builder(desc)
                    .setTableMetadataRef(cfs.metadata)
@@ -186,9 +197,9 @@ public class SSTableWriterTestBase extends SchemaLoader
                    .setPendingRepair(null)
                    .setTransientSSTable(false)
                    .setSerializationHeader(new SerializationHeader(true, cfs.metadata(), cfs.metadata().regularAndStaticColumns(), EncodingStats.NOT_COLLECTED))
-                   .setSecondaryIndexGroups(cfs.indexManager.listIndexGroups())
+                   .setSecondaryIndexGroups(indexGroups)
                    .setMetadataCollector(new MetadataCollector(cfs.metadata().comparator))
-                   .addDefaultComponents(cfs.indexManager.listIndexGroups())
+                   .addDefaultComponents(indexGroups)
                    .build(txn, cfs);
     }
 

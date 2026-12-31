@@ -20,12 +20,29 @@ package org.apache.cassandra.io.sstable;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 
 /**
  * Observer for events in the lifecycle of writing out an sstable -- for compaction as well as for flush!
  */
 public interface SSTableFlushObserver
 {
+    /**
+     * What is given as the position of a partition in an sstable that has no positions to give, see
+     * {@link #needsPositions()}.
+     */
+    long NO_POSITION = -1;
+
+    /**
+     * Whether the observer uses the positions it is given for partitions. If it does, it cannot observe the writing of
+     * sstables of formats that have none ({@link SSTableFormat#hasPartitionPositions()}). If it does not, it is given
+     * {@link #NO_POSITION} for them. The answer must be the same throughout the life of the observer.
+     */
+    default boolean needsPositions()
+    {
+        return true;
+    }
+
     /**
      * Called before writing any data to the sstable.
      */
@@ -36,11 +53,13 @@ public interface SSTableFlushObserver
      * but before any cells are processed (see {@link #nextUnfilteredCluster(Unfiltered)}).
      *
      * @param key                the key being appended to SSTable.
-     * @param keyPosition        the position of the key in the SSTable data file
+     * @param keyPosition        the position of the key in the SSTable data file, or {@link #NO_POSITION} if the
+     *                           observer does not need positions and the sstable has none
      * @param keyPositionForSASI SSTable format specific key position for storage attached indexes, it can be
      *                           in data file or in some index file. It is the same position as returned by
      *                           {@link KeyReader#keyPositionForSecondaryIndex()} for the same format, and the same
      *                           position as expected by {@link IKeyFetcher#apply(long)} when created for SASI.
+     *                           {@link #NO_POSITION} if the sstable has none, as for {@code keyPosition}.
      */
     void startPartition(DecoratedKey key, long keyPosition, long keyPositionForSASI);
 

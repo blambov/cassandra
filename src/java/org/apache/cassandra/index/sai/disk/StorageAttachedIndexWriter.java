@@ -114,6 +114,12 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
     }
 
     @Override
+    public boolean needsPositions()
+    {
+        return perSSTableWriter.needsPositions();
+    }
+
+    @Override
     public void begin()
     {
         logger.trace(indexDescriptor.logMessage("Starting partition iteration for storage attached index flush for SSTable {}..."), indexDescriptor.descriptor);

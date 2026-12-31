@@ -23,19 +23,43 @@ import com.google.common.base.Stopwatch;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 
 /**
  * Writes all SSTable-attached index token and offset structures.
  */
 public interface PerSSTableWriter
 {
-    public static final PerSSTableWriter NONE = (key) -> {};
+    public static final PerSSTableWriter NONE = new PerSSTableWriter()
+    {
+        @Override
+        public boolean needsPositions()
+        {
+            return false;
+        }
+
+        @Override
+        public void nextRow(PrimaryKey primaryKey)
+        {
+        }
+    };
+
+    /**
+     * Whether what is written includes the positions given to {@link #startPartition}. See
+     * {@link SSTableFlushObserver#needsPositions()}.
+     */
+    default boolean needsPositions()
+    {
+        return true;
+    }
 
     /**
      * Allows implementations to perform any necessary setup for a new partition.
      *
      * @param decoratedKey The key being appended to SSTable.
-     * @param position     The position of the key in the component preferred for reading keys
+     * @param position     The position of the key in the component preferred for reading keys, or
+     *                     {@link SSTableFlushObserver#NO_POSITION} if the writer does not need positions and the
+     *                     sstable has none
      */
     default void startPartition(DecoratedKey decoratedKey, long position) throws IOException
     {}

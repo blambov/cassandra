@@ -35,6 +35,9 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.partitions.PartitionUpdateTrieView;
 import org.apache.cassandra.db.partitions.TriePartitionUpdateSerializer;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.ColumnData;
+import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneBoundaryMarker;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
@@ -51,6 +54,7 @@ import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.StorageHandler;
 import org.apache.cassandra.io.sstable.format.DataComponent;
 import org.apache.cassandra.io.sstable.format.FilterComponent;
@@ -94,7 +98,8 @@ import static com.google.common.base.Preconditions.checkState;
 /// ended, only it touches the data file.
 ///
 /// From the partitions as they pass, the appending thread collects what the other components are made of, as the
-/// writers of the row formats do: the statistics, the bloom filter, and the first and last key.
+/// writers of the row formats do: the statistics, the bloom filter, and the first and last key. It also presents them
+/// to the flush observers, i.e. the writers of the indexes that are built as the sstable is written.
 ///
 /// Like the other writers, this one is used by one thread at a time, which need not always be the same (a flush
 /// appends and completes on different threads), with the hand-over between them made visible by their users.
@@ -106,13 +111,19 @@ import static com.google.common.base.Preconditions.checkState;
 /// Nothing follows it in the data file, so its root is at the end of the file. The data file is not compressed,
 /// whatever the parameters of the table are, and has the checksums of an uncompressed data file of the other formats.
 ///
+/// Unlike the row formats, the trie does not have what is deleted by a deletion of the same partition, which flushes
+/// and compactions do not normally append either. A row of which nothing else is left is not in the sstable, and is
+/// thus also not included in the statistics or shown to observers: an index that is built with the sstable numbers
+/// the same rows as one that is later built from it.
+///
 /// ### Positions
 ///
 /// Nodes are written when enough of them have been collected to fill a page, so the data file lags behind what has
 /// been appended, and nothing of it relates to a partition in particular. [#getFilePointer] reports how far the file
 /// had got when the helper thread last finished a partition, and never 0 once a partition has been appended, as
 /// that is how its users tell a writer that has nothing; the size recorded for a partition in the statistics is the
-/// size of its data, and the index entries returned have a position that means nothing.
+/// size of its data, and the index entries returned have a position that means nothing. Observers are given no
+/// positions, and the ones that need them are refused ([SSTableFlushObserver#needsPositions]).
 ///
 /// ### What is not supported
 ///
@@ -122,7 +133,6 @@ import static com.google.common.base.Preconditions.checkState;
 ///   produce an sstable with part of one.
 /// - Opening the sstable before it is complete ([#openEarly]): nothing of a trie can be read before its root is
 ///   written, which is the last thing written. A completed sstable is opened early ([#openFinalEarly]).
-/// - Flush observers, i.e. indexes that are built as the sstable is written: they are given positions.
 /// - The guardrails on the sizes of partitions and collections, which the writers of the row formats apply.
 public class TrieTableWriter extends SSTableWriter
 {
@@ -137,12 +147,16 @@ public class TrieTableWriter extends SSTableWriter
     private DecoratedKey currentKey;
     /// The size of the data given so far for the partition that is being appended.
     private long currentPartitionSize;
+    private DeletionTime currentPartitionDeletion;
+    /// The deletion that applies to the rows that are appended next: the one of the partition or, if that is newer, of
+    /// the range tombstone that is open.
+    private DeletionTime activeDeletion;
     private DecoratedKey lastWrittenKey;
     private long partitionsAppended;
     /// The number of partitions appended when [#mark] was last called.
     private long partitionsAppendedAtMark = -1;
-    /// Set when the writer was asked to take back what it cannot, which leaves it unusable.
-    private UnsupportedOperationException broken;
+    /// What left the writer unusable: being asked to take back what it cannot, or an observer that failed.
+    private Throwable broken;
 
     public TrieTableWriter(Builder builder, LifecycleNewTracker lifecycleNewTracker, SSTable.Owner owner)
     {
@@ -152,9 +166,12 @@ public class TrieTableWriter extends SSTableWriter
         FilterWriter filterWriter = null;
         try
         {
-            if (!observers.isEmpty())
-                throw new UnsupportedOperationException("Trie sstables cannot be written for tables with indexes that are built as " +
-                                                        "an sstable is written (" + observers.get(0).getClass().getSimpleName() + ')');
+            for (SSTableFlushObserver observer : observers)
+            {
+                if (observer.needsPositions())
+                    throw new UnsupportedOperationException("Trie sstables cannot be written for tables with indexes that need the positions of " +
+                                                            "partitions (" + observer.getClass().getSimpleName() + ')');
+            }
 
             dataWriter = builder.openDataWriter();
             checkNotNull(dataWriter);
@@ -184,14 +201,29 @@ public class TrieTableWriter extends SSTableWriter
         if (!startPartition(partition.partitionKey(), partition.partitionLevelDeletion()))
             return null;
 
+        // Observers are told also when a partition of a table with static columns has no static row.
         Row staticRow = partition.staticRow();
-        if (!staticRow.isEmpty())
+        if (header.hasStatic() || !staticRow.isEmpty())
             addUnfiltered(staticRow);
 
         while (partition.hasNext())
             addUnfiltered(partition.next());
 
         return endPartition();
+    }
+
+    private void notifyObservers(Consumer<SSTableFlushObserver> action)
+    {
+        try
+        {
+            observers.forEach(action);
+        }
+        catch (Throwable t)
+        {
+            // What the observer was making for the sstable will not be there.
+            broken = t;
+            throw t;
+        }
     }
 
     private void checkUsable()
@@ -215,6 +247,9 @@ public class TrieTableWriter extends SSTableWriter
 
         currentKey = key;
         currentPartitionSize = key.getKey().remaining();
+        currentPartitionDeletion = partitionLevelDeletion;
+        activeDeletion = partitionLevelDeletion;
+        notifyObservers(observer -> observer.startPartition(key, SSTableFlushObserver.NO_POSITION, SSTableFlushObserver.NO_POSITION));
         return true;
     }
 
@@ -240,41 +275,93 @@ public class TrieTableWriter extends SSTableWriter
     @Override
     public void addUnfiltered(Unfiltered unfiltered)
     {
+        checkUsable();
         checkState(currentKey != null, "No partition has been started");
 
-        // What follows is what the writers of the row formats collect as they write a partition.
-        if (unfiltered.isRow())
+        // What is collected is what the writers of the row formats collect as they write a partition.
+        if (!unfiltered.isRow())
+            addMarker((RangeTombstoneMarker) unfiltered);
+        else if (((Row) unfiltered).isStatic())
+            addStaticRow((Row) unfiltered);
+        else
+            addRow((Row) unfiltered);
+    }
+
+    private void addStaticRow(Row row)
+    {
+        // An empty static row is how the row formats are told that a partition has none.
+        if (hasNothingToWrite(row))
         {
-            Row row = (Row) unfiltered;
-            if (row.isStatic())
-            {
-                // An empty static row is how the row formats are told that a partition has none.
-                if (row.isEmpty())
-                    return;
-            }
-            else
-                metadataCollector.updateClusteringValues(row.clustering());
-            Rows.collectStats(row, metadataCollector);
-            currentPartitionSize += row.dataSize();
+            notifyObservers(observer -> observer.staticRow(Rows.EMPTY_STATIC_ROW));
+            return;
+        }
+
+        Rows.collectStats(row, metadataCollector);
+        currentPartitionSize += row.dataSize();
+        trieWriting.pipe().add(row);
+        notifyObservers(observer -> observer.staticRow(row));
+    }
+
+    private void addRow(Row row)
+    {
+        if (hasNothingToWrite(row))
+            return;
+
+        metadataCollector.updateClusteringValues(row.clustering());
+        Rows.collectStats(row, metadataCollector);
+        currentPartitionSize += row.dataSize();
+        trieWriting.pipe().add(row);
+        notifyObservers(observer -> observer.nextUnfilteredCluster(row));
+    }
+
+    private void addMarker(RangeTombstoneMarker marker)
+    {
+        metadataCollector.updateClusteringValuesByBoundOrBoundary(marker.clustering());
+        if (marker.isBoundary())
+        {
+            RangeTombstoneBoundaryMarker boundary = (RangeTombstoneBoundaryMarker) marker;
+            metadataCollector.update(boundary.endDeletionTime());
+            metadataCollector.update(boundary.startDeletionTime());
         }
         else
         {
-            RangeTombstoneMarker marker = (RangeTombstoneMarker) unfiltered;
-            metadataCollector.updateClusteringValuesByBoundOrBoundary(marker.clustering());
-            if (marker.isBoundary())
+            metadataCollector.update(((RangeTombstoneBoundMarker) marker).deletionTime());
+        }
+        currentPartitionSize += marker.clustering().dataSize();
+        activeDeletion = marker.isOpen(false) ? DeletionTime.merge(currentPartitionDeletion, marker.openDeletionTime(false))
+                                              : currentPartitionDeletion;
+        trieWriting.pipe().add(marker);
+        notifyObservers(observer -> observer.nextUnfilteredCluster(marker));
+    }
+
+    /// Whether nothing of the given row gets into the trie, because all that it has is deleted by the deletion that is
+    /// active. A deletion that the row has is part of what gets there if it is newer than the active one.
+    private boolean hasNothingToWrite(Row row)
+    {
+        DeletionTime deletion = activeDeletion;
+        if (!deletion.deletes(row.primaryKeyLivenessInfo()) || row.deletion().time().supersedes(deletion))
+            return false;
+
+        for (ColumnData data : row)
+        {
+            if (data.column().isSimple())
             {
-                RangeTombstoneBoundaryMarker boundary = (RangeTombstoneBoundaryMarker) marker;
-                metadataCollector.update(boundary.endDeletionTime());
-                metadataCollector.update(boundary.startDeletionTime());
+                if (!deletion.deletes((Cell<?>) data))
+                    return false;
             }
             else
             {
-                metadataCollector.update(((RangeTombstoneBoundMarker) marker).deletionTime());
+                ComplexColumnData complexData = (ComplexColumnData) data;
+                if (complexData.complexDeletion().supersedes(deletion))
+                    return false;
+                for (Cell<?> cell : complexData)
+                {
+                    if (!deletion.deletes(cell))
+                        return false;
+                }
             }
-            currentPartitionSize += marker.clustering().dataSize();
         }
-
-        trieWriting.pipe().add(unfiltered);
+        return true;
     }
 
     @Override
@@ -320,8 +407,10 @@ public class TrieTableWriter extends SSTableWriter
         if (currentKey == null && partitionsAppended == partitionsAppendedAtMark)
             return;
 
-        broken = new UnsupportedOperationException("What has been appended to a trie sstable cannot be taken back: " + descriptor);
-        throw broken;
+        UnsupportedOperationException e = new UnsupportedOperationException("What has been appended to a trie sstable cannot be taken back: " + descriptor, broken);
+        if (broken == null)
+            broken = e;
+        throw e;
     }
 
     // Positions
