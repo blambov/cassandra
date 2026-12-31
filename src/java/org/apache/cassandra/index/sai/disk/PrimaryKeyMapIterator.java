@@ -26,7 +26,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
-import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 
 /**
  * Iterates keys in the {@link PrimaryKeyMap} of a SSTable.
@@ -68,10 +68,12 @@ public final class PrimaryKeyMapIterator extends KeyRangeIterator
     public static KeyRangeIterator create(SSTableContext ctx, AbstractBounds<PartitionPosition> keyRange) throws IOException
     {
         KeyFilter filter;
-        TableMetadata metadata = ctx.sstable().metadata();
+        SSTableReader sstable = ctx.sstable();
+        // the keys of static rows are still there when the static columns were dropped after the sstable was written
+        boolean mayHaveStaticRows = sstable.metadata().hasStaticColumns() || sstable.header.hasStatic();
         // if not row-aware, we don't have clustering
         var perSSTableComponents = ctx.usedPerSSTableComponents();
-        if (perSSTableComponents.onDiskFormat().indexFeatureSet().isRowAware() && metadata.hasStaticColumns())
+        if (perSSTableComponents.onDiskFormat().indexFeatureSet().isRowAware() && mayHaveStaticRows)
             filter = KeyFilter.KEYS_WITH_CLUSTERING;
         else // the table doesn't consist anything we want to filter out, so let's use the cheap option
             filter = KeyFilter.ALL;

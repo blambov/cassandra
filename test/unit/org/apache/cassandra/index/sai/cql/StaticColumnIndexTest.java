@@ -79,6 +79,30 @@ public class StaticColumnIndexTest extends SAITester
         beforeAndAfterFlush(() -> assertRowCount(execute("SELECT * FROM %s WHERE pk = ? AND v1 > ? AND s1 = ?", 0, 2, 100), 3));
     }
 
+    /**
+     * The indexes still have the keys of static rows after the static columns of a table are dropped.
+     */
+    @Test
+    public void queriesAfterStaticColumnIsDropped() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk1 int, pk2 int, ck int, s int static, m map<int, int>, PRIMARY KEY((pk1, pk2), ck))");
+        disableCompaction(KEYSPACE);
+        createIndex("CREATE INDEX ON %s(pk1) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(KEYS(m)) USING 'sai'");
+
+        execute("INSERT INTO %s (pk1, pk2, ck, s, m) VALUES (1, 1, 1, 10, {1: 1})");
+        execute("INSERT INTO %s (pk1, pk2, ck, m) VALUES (1, 1, 2, {2: 2})");
+        execute("INSERT INTO %s (pk1, pk2, s) VALUES (2, 1, 20)");
+        execute("INSERT INTO %s (pk1, pk2, ck, m) VALUES (3, 1, 1, {2: 2})");
+        alterTable("ALTER TABLE %s DROP s");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk1, ck FROM %s WHERE pk1 = 1"), row(1, 1), row(1, 2));
+            assertEmpty(execute("SELECT pk1, ck FROM %s WHERE pk1 = 2"));
+            assertRowsIgnoringOrder(execute("SELECT pk1, ck FROM %s WHERE m NOT CONTAINS KEY 1"), row(1, 2), row(3, 1));
+        });
+    }
+
     @Test
     public void testTupleAndBlobFiltering() throws Throwable
     {

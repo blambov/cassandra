@@ -1072,9 +1072,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         PrimaryKey firstKey = keys.get(0);
 
-        assert !indexFeatureSet.isRowAware() ||
-               !cfs.metadata().hasClustering() && !firstKey.hasClustering() ||
-               cfs.metadata().hasClustering() && (firstKey.hasClustering() || cfs.metadata().hasStaticColumns()) :
+        // Keys without a clustering are also those of static rows, which can remain when static columns are dropped.
+        assert !indexFeatureSet.isRowAware() || cfs.metadata().hasClustering() || !firstKey.hasClustering() :
         "PrimaryKey " + firstKey + " clustering does not match table. There should be a clustering of size " + cfs.metadata().comparator.size();
 
         ClusteringIndexFilter clusteringIndexFilter = command.clusteringIndexFilter(firstKey.partitionKey());

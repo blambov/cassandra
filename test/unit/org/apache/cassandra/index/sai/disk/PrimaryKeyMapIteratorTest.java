@@ -22,6 +22,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
 import org.junit.Test;
 
+import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
@@ -68,6 +69,33 @@ public class PrimaryKeyMapIteratorTest extends SAITester.Versioned.RowAware
             {
                 keys.skipTo(context.primaryKeyFactory().createTokenOnly(start));
                 assertThat(Iterators.size(keys)).isEqualTo(rows);
+            }
+        }
+    }
+
+    /**
+     * The keys of static rows are not returned, also if the static columns were dropped after the sstable was written.
+     */
+    @Test
+    public void testDroppedStaticColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck))");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, ck, s, v) VALUES (1, 1, 1, 1)");
+        execute("INSERT INTO %s (pk, s) VALUES (2, 2)");
+        flush();
+
+        for (boolean dropped : new boolean[]{ false, true })
+        {
+            if (dropped)
+                alterTable("ALTER TABLE %s DROP s");
+
+            SSTableReader sstable = Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+            IndexDescriptor indexDescriptor = IndexDescriptor.load(sstable, Set.of(createIndexContext(index, Int32Type.instance)));
+            try (SSTableContext context = SSTableContext.create(sstable, indexDescriptor.perSSTableComponents());
+                 KeyRangeIterator keys = PrimaryKeyMapIterator.create(context, DataRange.allData(sstable.getPartitioner()).keyRange()))
+            {
+                assertThat(Iterators.size(keys)).isEqualTo(1);
             }
         }
     }
