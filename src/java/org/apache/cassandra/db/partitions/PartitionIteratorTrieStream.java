@@ -372,11 +372,12 @@ class PartitionIteratorTrieStream implements EntryStreamTrie.EntryStream<Object,
 
         TrieTombstoneMarker.Covering prevRange = activeRowLevelDeletion;
         DeletionTime newRange = marker.isOpen(false) ? marker.openDeletionTime(false) : null;
-        if (supersedes(newRange, partitionDeletion))
-            activeRowLevelDeletion = TrieTombstoneMarker.covering(marker.openDeletionTime(false), TrieTombstoneMarker.Kind.RANGE);
-        else
+        // Sstables written before CASSANDRA-14894 can have boundaries with the same deletion on both sides.
+        if (!supersedes(newRange, partitionDeletion))
             activeRowLevelDeletion = partitionDeletion;
-        // prevRange and activeRowLevelDeletion may now become the same. If so, the call below will report null.
+        else if (!newRange.equals(activeRowLevelDeletion))
+            activeRowLevelDeletion = TrieTombstoneMarker.covering(newRange, TrieTombstoneMarker.Kind.RANGE);
+        // prevRange and activeRowLevelDeletion may now be the same. If so, the call below will report null.
         return issueBoundary(prevRange, activeRowLevelDeletion, null, 0, Stage.GET_UNFILTERED);
     }
 

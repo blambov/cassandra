@@ -16,6 +16,7 @@
 package org.apache.cassandra.io.sstable.format.trie;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -36,6 +37,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
@@ -58,8 +60,11 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.CellPath;
+import org.apache.cassandra.db.rows.RangeTombstoneBoundMarker;
+import org.apache.cassandra.db.rows.RangeTombstoneBoundaryMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.streaming.CassandraOutgoingFile;
 import org.apache.cassandra.db.tries.BasicCursorWalks;
@@ -995,6 +1000,59 @@ public class TrieSSTableTest extends CQLTester
             {
                 written.selfRef().release();
             }
+        }
+    }
+
+    /// Sstables written before CASSANDRA-14894 can have range tombstone boundaries with the same deletion on both sides,
+    /// which a scrub gives to the writer. What is written is the same as without them.
+    @Test
+    public void testBoundariesThatChangeNothing() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ClusteringComparator comparator = cfs.metadata().comparator;
+        DeletionTime first = DeletionTime.build(200, 1000);
+        DeletionTime second = DeletionTime.build(300, 1000);
+        Row row = BTreeRow.singleCellRow(comparator.make(6), BufferCell.live(cfs.metadata().getColumn(ByteBufferUtil.bytes("v")), 400, Int32Type.instance.decompose(6)));
+        List<Unfiltered> unfiltereds = Arrays.asList(RangeTombstoneBoundMarker.inclusiveOpen(false, comparator.make(1), first),
+                                                     RangeTombstoneBoundaryMarker.exclusiveCloseInclusiveOpen(false, comparator.make(3), first, first),
+                                                     RangeTombstoneBoundaryMarker.inclusiveCloseExclusiveOpen(false, comparator.make(5), first, first),
+                                                     row,
+                                                     RangeTombstoneBoundaryMarker.exclusiveCloseInclusiveOpen(false, comparator.make(7), first, second),
+                                                     RangeTombstoneBoundaryMarker.exclusiveCloseInclusiveOpen(false, comparator.make(8), second, second),
+                                                     RangeTombstoneBoundMarker.exclusiveClose(false, comparator.make(9), second));
+
+        // the deletion of the partition is not there, older than the ranges, as old as one of them, and newer
+        for (long partitionDeletion : new long[]{ Long.MIN_VALUE, 100, 200, 300, 350 })
+        {
+            List<List<String>> written = new ArrayList<>();
+            for (boolean withAll : new boolean[]{ true, false })
+            {
+                try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata))
+                {
+                    SSTableWriter writer = SSTableWriterTestBase.getWriter(TrieFormat.getInstance(), cfs, cfs.getDirectories().getDirectoryForNewSSTables(), txn);
+                    writer.startPartition(key(1), partitionDeletion == Long.MIN_VALUE ? DeletionTime.LIVE : DeletionTime.build(partitionDeletion, 1000));
+                    for (Unfiltered unfiltered : unfiltereds)
+                    {
+                        if (withAll || !(unfiltered instanceof RangeTombstoneBoundaryMarker) || unfiltered == unfiltereds.get(4))
+                            writer.addUnfiltered(unfiltered);
+                    }
+                    writer.endPartition();
+                    SSTableReader sstable = writer.finish(true, null);
+                    try
+                    {
+                        written.add(scan(sstable));
+                        assertNoMarkersWithNothingBelow(sstable);
+                    }
+                    finally
+                    {
+                        sstable.selfRef().release();
+                    }
+                }
+            }
+            assertSameContent("Partition deletion " + partitionDeletion, written.get(1), written.get(0));
+            // the partition, the row, and the markers of the ranges that are newer
+            assertEquals(2 + (partitionDeletion < 200 ? 3 : partitionDeletion < 300 ? 2 : 0), written.get(0).size());
         }
     }
 
