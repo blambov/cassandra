@@ -114,8 +114,9 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
                 throw new IllegalArgumentException(String.format("Unable to seek to position %d in %s (%d bytes) in read-only mode: past the end of the data at %d",
                                                                  position, getFile(), length(), bufferHolder.offset() + buffer.limit()));
             buffer.position(Ints.checkedCast(positionInBuffer));
+            // Not to be done for the empty buffer that is used above, as it is shared by all readers.
+            buffer.order(order);
         }
-        buffer.order(order);
     }
 
     public ByteOrder order()

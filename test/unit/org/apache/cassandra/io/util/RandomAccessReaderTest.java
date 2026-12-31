@@ -1133,6 +1133,34 @@ public class RandomAccessReaderTest
     }
 
     /**
+     * All readers share the buffer that stands for the end of a file, thus the byte order of one is not to be set on it.
+     */
+    @Test
+    public void testByteOrderAtEndOfFile() throws IOException
+    {
+        final File f = FileUtils.createTempFile("testByteOrderAtEndOfFile", "1");
+        try (SequentialWriter writer = new SequentialWriter(f))
+        {
+            writer.writeLong(Long.reverseBytes(0x123456789L));
+            writer.finish();
+        }
+
+        try (FileHandle fh = new FileHandle.Builder(f).order(ByteOrder.LITTLE_ENDIAN).complete();
+             RandomAccessReader reader = fh.createReader())
+        {
+            for (int i = 0; i < 2; ++i)
+            {
+                reader.seek(0);
+                assertEquals(0x123456789L, reader.readLong());
+                reader.seek(reader.length());
+                assertTrue(reader.isEOF());
+                assertEquals(-1, reader.read());
+                assertEquals(ByteOrder.BIG_ENDIAN, Rebufferer.EMPTY.buffer().order());
+            }
+        }
+    }
+
+    /**
      * A skip over a file without holes must not load more chunks than a seek to its end: exactly one when it ends
      * on a chunk boundary (the chunk the next read needs), none when it ends at length().
      */
